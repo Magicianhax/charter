@@ -620,7 +620,7 @@ path or a version that Docker does not have, any other answer, and none at all a
 | `ready` | 30 s for its two questions together, as in TypeScript | 4 MiB |
 | `running`, `volume_device`, and the log in `run_once` | 30 s | 4 MiB, and 1 MiB for the log |
 | `create`, `start`, `remove`, `volume_make`, `volume_remove` | 120 s | 4 MiB |
-| `wait`, and the run in `run_once` | What the caller says. A `wait` that is over says that the box still runs. The copy of the system folders has 120 s | 4 MiB |
+| `wait`, and the run in `run_once` | What the caller says. A `wait` that is over says that the box still runs, if the head of Docker's answer had come, and is `Unavailable` if not. The copy of the system folders has 120 s | 4 MiB |
 | `copy_out` | What the caller says, as for `docker cp` in `src/host/site.ts` | The same |
 
 Each call has a connection of its own, so a `wait` of days holds up no other.
@@ -629,6 +629,8 @@ Each call has a connection of its own, so a `wait` of days holds up no other.
 |---|---|---|
 | A call to Docker, but `ready` and the copy of a home's files | Waits without end, and takes 64 MiB | The limits above |
 | Docker older than 26, whose API is below 1.45, or one so new that it dropped 1.45 | Tried, and it may fail when a home is made | The host does not start, and `ready` refuses it. If Docker does not answer within 5 seconds at start, the host goes on |
+| An image of `CHARTER_ALLOW_IMAGES` that is not on the machine | The `docker` command pulls it when a box is made | Nothing is pulled: the box is `boot_failed`. **Build or pull every image before the host starts** |
+| `DOCKER_HOST`, `DOCKER_CONTEXT` and the context in `~/.docker/config.json`, which name another Docker, and `proxies` in that file, which adds proxy variables to every box | Read by the `docker` command | Not read: Docker is the one at `/var/run/docker.sock`, and a box gets the variables of `boxes::spec` and no others but its image's |
 | A root home, when `CHARTER_RUNTIME` is not `runsc` | Refused when the home is made. One that was made before is started with the runtime that is set | Refused both times, as `boot_failed` |
 | The copy of the system folders for a root home | Part of `create` | A call of its own before it, `boxes::seed`, so that no lock is held meanwhile. `create` without it is `boot_failed` |
 | The container that makes this copy | Has no name of ours, and Docker removes it (`--rm`) | Is `charter-seed-<home>`, and the host removes it. If the host is stopped in the middle, the next copy for that home does |

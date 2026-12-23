@@ -27,7 +27,9 @@ const MOST_KEYS: u32 = 8;
 const LONGEST_KEY: usize = 1024;
 /// The wrapper in a job's image ends it after this. The paid time does that, so it is far past any lease: 30 days.
 const WALL_SECONDS: &str = "CHARTER_WALL_SECONDS=2592000";
-/// The port in a home that its web name reaches, and how far its port on the host is above that for SSH.
+/// The port in a home that its web name reaches.
+const WEB_PORT: &str = "8080/tcp";
+/// How far the port of the host for `WEB_PORT` is above the home's port for SSH.
 const WEB_PORT_OFFSET: u32 = 1000;
 /// How long the copy of an image's system folders may take. It is about 3 seconds.
 const SEED_MS: u64 = 120000;
@@ -184,7 +186,7 @@ fn profile_of(image: &str) -> Profile {
 pub fn spec(lease: &Lease, home: Option<&HomeRecord>, c: &Config) -> Result<Json, BoxBad> {
     let image = lease.job.image.as_str();
     if !has(c.allow_images.as_slice(), image) {
-        return Err(bad(BoxCode::ImageNotAllowed, image));
+        return Err(bad(BoxCode::ImageNotAllowed, docker::clean(image.as_bytes()).as_str()));
     }
     container_name(lease.id.as_str())?;
     let profile = profile_of(image);
@@ -306,7 +308,7 @@ pub fn spec(lease: &Lease, home: Option<&HomeRecord>, c: &Config) -> Result<Json
 pub fn seed_spec(home_id: &str, image: &str) -> Result<Json, BoxBad> {
     let volume = volume_name(home_id)?;
     if !is_home_image(image) {
-        return Err(bad(BoxCode::ImageNotAllowed, image));
+        return Err(bad(BoxCode::ImageNotAllowed, docker::clean(image.as_bytes()).as_str()));
     }
     let mut top: Members = Vec::new();
     add(&mut top, "Image", word(image));
@@ -364,7 +366,7 @@ fn arguments(job: &Job, profile: &Profile, is_home: bool) -> Result<Vec<Json>, B
             continue;
         }
         if name.len() == 0 || !profile.args.contains(&name) {
-            return Err(bad(BoxCode::ArgNotAllowed, name));
+            return Err(bad(BoxCode::ArgNotAllowed, docker::clean(name.as_bytes()).as_str()));
         }
         if value.as_bytes().contains(&0) {
             return Err(bad(BoxCode::BadInput, joined(name, " has a NUL").as_str()));
@@ -528,7 +530,7 @@ fn published(home: &HomeRecord, it: &Home) -> Members {
     let mut out: Members = Vec::new();
     add(&mut out, "2222/tcp", at_port(it.public_host.as_str(), port));
     if it.has_web {
-        add(&mut out, "8080/tcp", at_port("127.0.0.1", port.saturating_add(WEB_PORT_OFFSET)));
+        add(&mut out, WEB_PORT, at_port("127.0.0.1", port.saturating_add(WEB_PORT_OFFSET)));
     }
     out
 }
@@ -626,7 +628,8 @@ fn is_plain_host(host: &str) -> bool {
 /// Makes the box of a lease, and does not start it. First comes the folder that a job writes its result in.
 ///
 /// For a root home `needs_seed` is asked before this, and if so `seed` is run and the image added to the record's `sys`, and saved.
-/// After an error there may be a box all the same: remove it.
+/// After an error there may be a box all the same: remove it. **One removal is not enough after a call that ran out of time**: Docker can still
+/// be at it, so the removal finds nothing, and the box comes after it. So remove it again before the next try with this lease.
 #[unconfined]
 pub fn create(socket: &str, lease: &Lease, home: Option<&HomeRecord>, c: &Config) -> Result<(), BoxBad> {
     let body = spec(lease, home, c)?;

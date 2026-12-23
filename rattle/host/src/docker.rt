@@ -85,23 +85,23 @@ pub fn start(socket: &str, name: &str) -> Result<(), DockerBad> {
 /// Waits at most `ms` until it does not run, and gives the status that it ended with. None if it still runs then. **One that was made and
 /// never started does not run**, so its status comes at once.
 ///
-/// When Docker stops while this waits it gives `Unavailable`, and says nothing of the container.
+/// None needs the head of Docker's answer, which comes at once, and the rest is still to come when the time is over. Without a head, or when
+/// Docker stops while this waits, it is `Unavailable`, and says nothing of the container.
 #[unconfined]
 pub fn wait(socket: &str, name: &str, ms: u64) -> Result<Option<i64>, DockerBad> {
     let path = container(name, "/wait")?;
     let began = Instant::try_now();
-    let answer = match ask(socket, "POST", path.as_str(), None, ms, LONGEST, Some(no_container(name))) {
-        Err(DockerBad::Unavailable(why)) => {
-            // Docker sends the head of its answer at once and the rest when the container has ended, so a wait that is over looks like an
-            // answer that was cut. Only the time tells the two apart.
-            if let Ok(began) = began {
+    let answer = match send(socket, "POST", path.as_str(), None, ms, LONGEST) {
+        Ok(answer) => judged(answer, Some(no_container(name)))?,
+        Err(bad) => {
+            // An answer that was cut gives `Body` too. Only the time tells the two apart.
+            if let (CallBad::Body, Ok(began)) = (bad, began) {
                 if left(began, ms) == 0 {
                     return Ok(None);
                 }
             }
-            return Err(DockerBad::Unavailable(why));
+            return Err(DockerBad::Unavailable(unanswered(bad).to_string()));
         }
-        other => other?,
     };
     let v = value(&answer)?;
     if let Some(error) = json::get(&v, "Error") {

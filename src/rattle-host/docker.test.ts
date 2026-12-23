@@ -2,6 +2,7 @@
 // CHARTER_REAL_DOCKER=1. boxes.test.ts has what a real Docker can't be made to do.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { request } from 'node:http';
 import { coreRunsHere } from '../door/test-core.js';
 import { parseSite } from '../host/site.js';
 import { callDocker, realDocker, realSkip, type Said } from './fake-docker.js';
@@ -32,6 +33,24 @@ test('the life of a container', { skip, timeout: 90_000 }, async (t) => {
   ], JSON.stringify(said));
   // The command says the same of what is gone.
   assert.match((await cli(['inspect', '-f', '{{.State.Running}}', a], {})).stderr, /no such object/i);
+});
+
+test('Docker sends the head of its answer to a wait at once, and the rest when the container has ended', { skip, timeout: 60_000 }, async (t) => {
+  const { socket, name } = realDocker(t);
+  const a = name('head');
+  assert.deepEqual((await callDocker(socket, [['create', a, small('sleep 4; exit 5')], ['start', a]])).map(ok), [true, true]);
+  const began = Date.now();
+  const [head, end, body] = await new Promise<[number, number, string]>((resolve, reject) => {
+    request({ socketPath: socket, method: 'POST', path: `/v1.45/containers/${a}/wait` }, (res) => {
+      const head = Date.now() - began;
+      let body = '';
+      res.on('data', (part: Buffer) => { body += part.toString(); });
+      res.on('end', () => resolve([head, Date.now() - began, body]));
+    }).on('error', reject).end();
+  });
+  t.diagnostic(`head after ${head} ms, end after ${end} ms`);
+  assert.ok(head < 1_000 && end > 2_000, `${head} ${end}`);
+  assert.equal((JSON.parse(body) as { StatusCode: number }).StatusCode, 5);
 });
 
 test('run_once gives the status and both outputs, and leaves nothing', { skip, timeout: 90_000 }, async (t) => {

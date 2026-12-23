@@ -95,11 +95,18 @@ export function realDocker(t: TestContext): { socket: string; dir: string; cli: 
     if (containers.length > 0) await cli(['rm', '-f', ...containers], {});
     if (volumes.length > 0) await cli(['volume', 'rm', '-f', ...volumes], {});
     rmSync(dir, { recursive: true, force: true });
-    const left = await cli(['ps', '-a', '--filter', `name=-${run}`, '--format', '{{.Names}}'], {});
-    const kept = await cli(['volume', 'ls', '--filter', `name=-${run}`, '--format', '{{.Name}}'], {});
-    if (left.stdout + kept.stdout !== '') throw new Error(`still there: ${left.stdout} ${kept.stdout}`);
+    await nothingLeft(cli, run);
   });
   return { socket, dir, cli, name: named(containers), volume: named(volumes) };
+}
+
+/** Fails if Docker still has a container or a volume of this run, or does not say. */
+export async function nothingLeft(cli: Exec, run: string): Promise<void> {
+  for (const args of [['ps', '-a', '--filter', `name=-${run}`, '--format', '{{.Names}}'], ['volume', 'ls', '--filter', `name=-${run}`, '--format', '{{.Name}}']]) {
+    const { code, stdout, stderr } = await cli(args, {});
+    if (code !== 0) throw new Error(`docker ${args[0]} ended with ${code}: ${stderr}`);
+    if (stdout !== '') throw new Error(`still there: ${stdout}`);
+  }
 }
 
 /** Why a test with a real Docker is skipped here, or false. */

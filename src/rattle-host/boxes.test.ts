@@ -14,7 +14,7 @@ import { homeIdOf, homeJob, normalizeSshKeys } from '../jobs.js';
 import type { JobSpec } from '../types.js';
 import { askHost } from './ask.js';
 import { BOX_ENV, bodyOf, leaseOf, specQuestion, theirRunner, type Env } from './boxes.js';
-import { callDocker, fakeDocker, noContainer, VERSION, type Reply, type Said } from './fake-docker.js';
+import { callDocker, fakeDocker, noContainer, nothingLeft, VERSION, type Reply, type Said } from './fake-docker.js';
 import { KEYS, pick } from './leases.js';
 import { ENV, startProgram } from './programs.js';
 
@@ -347,8 +347,8 @@ test('Docker that is slow: each call gives up in its time', { skip, timeout: 180
   };
   await Promise.all([
     timed(CALLS.ready!, 29, 34), timed(CALLS.running!, 29, 34), timed(CALLS.volumeDevice!, 29, 34), timed(CALLS.copyOut!, 2.9, 6),
-    // The one that waits for a box says that the box still runs.
-    timed(CALLS.wait!, 2.9, 6, 'ok null'),
+    // With no head of an answer nothing is known of the box, so this is not `it still runs`.
+    timed(CALLS.wait!, 2.9, 6),
     timed(CALLS.create!, 119, 126), timed(CALLS.start!, 119, 126), timed(CALLS.remove!, 119, 126), timed(CALLS.volumeMake!, 119, 126), timed(CALLS.volumeRemove!, 119, 126),
   ]);
 });
@@ -362,6 +362,8 @@ test('a wait ends when Docker does, and holds up no other call', { skip }, async
     // As Docker does: the head at once, and the rest when the box has ended.
     return { text: 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n', stays: true };
   });
+  // The head came and the box did not end in time: it still runs.
+  assert.deepEqual(await callDocker(socket, [['wait', NAME, 1_000]]), [{ ok: null }]);
   const wait = callDocker(socket, [['wait', NAME, 50_000]]);
   await waiting;
   assert.deepEqual(await callDocker(socket, [CALLS.running!]), [{ ok: true }]);
@@ -417,12 +419,55 @@ test('to make a box: the folder for the result, the name, and what goes wrong is
   assert.equal(bad(refused!), 'image_not_allowed');
   assert.deepEqual([asked.length, existsSync(join(dir, 'out'))], [1, false]);
   reply = { status: 404, json: { message: 'No such image: charter-job-python:latest' } };
+  // DIFFERENT: the `docker` command pulls an image that is not there, since the other host's line does not tell it not to. Here nothing more is asked.
+  asked.length = 0;
   assert.deepEqual(await callDocker(socket, [box(python)]), [{ bad: 'boot_failed', why: 'create: No such image: charter-job-python:latest' }]);
+  assert.deepEqual(asked.map(({ path }) => path), [`/v1.45/containers/create?name=${NAME}`]);
+  const their = await theirs(Object.fromEntries(env), ID, python);
+  assert.ok('argvs' in their && !their.argvs[0]!.some((arg) => arg.startsWith('--pull')));
   // The copy of the system folders, with its own words when it fails.
   reply = { status: 201, json: {} };
   asked.length = 0;
   assert.deepEqual(await callDocker(socket, [['seed', homeIdOf(KEYS[0]!), 'charter-home']]), [{ bad: 'boot_failed', why: 'seed: no' }]);
   assert.equal(asked[1]!.path, `/v1.45/containers/create?name=charter-seed-${homeIdOf(KEYS[0]!)}`);
+});
+
+test('what goes to the log is one line, whatever an image or an argument is named', { skip }, async (t) => {
+  const env = Object.entries({ ...BOX_ENV, CHARTER_DATA_DIR: folder(t) });
+  const { socket, asked } = await fakeDocker(t, () => ({ status: 201, json: {} }));
+  const box = (job: JobSpec): unknown[] => ['box', env, false, leaseOf(ID, job), null];
+  assert.deepEqual(await callDocker(socket, [box({ image: 'a\nb\u001b[2J', args: {} }), box({ image: 'charter-job-python', args: { 'A\nB': 'x' } }), ['seed', homeIdOf(KEYS[0]!), 'a\nb']]), [
+    { bad: 'image_not_allowed', why: 'a b [2J' }, { bad: 'arg_not_allowed', why: 'A B' }, { bad: 'image_not_allowed', why: 'a b' },
+  ]);
+  assert.equal(asked.length, 0);
+});
+
+test('what the docker command reads by itself is not read: DOCKER_HOST, a context, and the proxies of its config file', { skip }, async (t) => {
+  const home = folder(t);
+  mkdirSync(join(home, '.docker'));
+  writeFileSync(join(home, '.docker', 'config.json'), JSON.stringify({ currentContext: 'other', proxies: { default: { httpProxy: 'http://10.0.0.1:1' } } }));
+  const [ours, other] = [await fakeDocker(t, () => ({ status: 201, json: {} })), await fakeDocker(t, () => ({ status: 201, json: {} }))];
+  const env = Object.entries({ ...BOX_ENV, CHARTER_DATA_DIR: folder(t) });
+  const call = ['box', env, false, leaseOf(ID, { image: 'charter-job-python', args: { SCRIPT: 'x' } }), null];
+  await callDocker(ours.socket, [call]);
+  const set = { HOME: home, DOCKER_CONFIG: join(home, '.docker'), DOCKER_HOST: `unix://${other.socket}`, DOCKER_CONTEXT: 'other' };
+  const was = Object.keys(set).map((name) => [name, process.env[name]] as const);
+  Object.assign(process.env, set);
+  try {
+    await callDocker(ours.socket, [call]);
+  } finally {
+    for (const [name, value] of was) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  }
+  assert.equal(other.asked.length, 0);
+  assert.equal(ours.asked.length, 2);
+  assert.deepEqual(ours.asked[1], ours.asked[0]);
+});
+
+test('the check that a real Docker has nothing of ours left fails when Docker does not say', async () => {
+  await nothingLeft(async () => ({ code: 0, stdout: '', stderr: '' }), 'x');
+  await assert.rejects(nothingLeft(async () => ({ code: 0, stdout: 'a-x\n', stderr: '' }), 'x'), /still there/);
+  await assert.rejects(nothingLeft(async () => ({ code: 1, stdout: '', stderr: 'no daemon' }), 'x'), /no daemon/);
+  await assert.rejects(nothingLeft(async ([what]) => ({ code: what === 'volume' ? 1 : 0, stdout: '', stderr: 'no daemon' }), 'x'), /no daemon/);
 });
 
 // ---- The version, and the socket for tests
