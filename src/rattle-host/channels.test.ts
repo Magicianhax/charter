@@ -12,7 +12,7 @@ import { coreRunsHere } from '../door/test-core.js';
 import { askProgram } from '../rattle-base/check.js';
 import { freePort } from '../rattle-base/serve.js';
 import { HOST_PROGRAM } from './ask.js';
-import { CONFIG, headerOf, idOf, library, payment, recordOf, termsOf, type Config, type Seen } from './payments.js';
+import { CONFIG, STRANGER, headerOf, idOf, library, payment, recordOf, signVoucher, termsOf, type Config, type Seen } from './payments.js';
 import { ENV, startProgram } from './programs.js';
 
 const skip = coreRunsHere();
@@ -33,13 +33,18 @@ function place(t: TestContext) {
 }
 
 /** What `charter-host ask` answers with this data folder, in turn: JSON, or the name of a refusal after a `!`. */
-async function asks(data: string, questions: Array<[string, unknown]>): Promise<unknown[]> {
-  const got = await askProgram(HOST_PROGRAM, ['ask', data], questions.map(([op, q]) => ({ op, bytes: Buffer.from(JSON.stringify(q)) })));
+async function asks(data: string, questions: Array<[string, unknown]>, limits: number[] = []): Promise<unknown[]> {
+  const got = await askProgram(HOST_PROGRAM, ['ask', data, ...limits.map(String)], questions.map(([op, q]) => ({ op, bytes: Buffer.from(JSON.stringify(q)) })));
   return got.map((a) => (a.ok ? (JSON.parse(a.bytes.toString()) as unknown) : `!${a.bytes.toString()}`));
 }
 const load = async (data: string, id: string): Promise<unknown> => (await asks(data, [['B', id]]))[0];
 const list = async (data: string): Promise<unknown> => (await asks(data, [['C', null]]))[0];
-const reserve = async (data: string, header: string, seen: Seen | null = null, now = NOW): Promise<string> => (await asks(data, [['D', [TERMS, seen, now, header]]]))[0] as string;
+/** `hadRecord`: whether there was one when the payment was judged. If it is not given, whether there is one now. */
+const reserve = async (data: string, header: string, seen: Seen | null = null, now = NOW, hadRecord?: boolean): Promise<string> => {
+  const { payload } = JSON.parse(Buffer.from(header, 'base64').toString()) as { payload: { channelConfig: Config } };
+  const had = hadRecord ?? existsSync(join(data, 'x402-channels', 'server', `${idOf(payload.channelConfig)}.json`));
+  return (await asks(data, [['D', [TERMS, had, seen, now, header]]]))[0] as string;
+};
 const commit = async (data: string, header: string, pending: string, settled: Seen | null = null, now = NOW): Promise<unknown> => (await asks(data, [['E', [TERMS, settled, now, header, pending]]]))[0];
 const clear = async (data: string, id: string, pending: string, now = NOW): Promise<unknown> => (await asks(data, [['F', [id, now, pending]]]))[0];
 const clearAll = async (data: string, now = NOW): Promise<unknown> => (await asks(data, [['G', now]]))[0];
@@ -159,7 +164,7 @@ test('no record: nothing is reserved until the facilitator was asked, and nothin
   assert.deepEqual(await list(p.data), []);
   assert.equal(await commit(p.data, header, `0x${'0'.repeat(64)}`), '!not_reserved');
   assert.equal(await clear(p.data, ID, `0x${'0'.repeat(64)}`), '!not_reserved');
-  assert.deepEqual([await sweep(p.data, NOW), await clearAll(p.data)], [[], [0, []]]);
+  assert.deepEqual([await sweep(p.data, NOW), await clearAll(p.data)], [[[], []], [0, []]]);
   assert.equal(existsSync(p.folder), false);
   assert.equal(await reserve(p.data, header), '!ask');
   assert.equal(await reserve(p.data, header, numbers(49n)), '!balance');
@@ -171,6 +176,138 @@ test('no record: nothing is reserved until the facilitator was asked, and nothin
   assert.equal(await reserve(p.data, header, numbers(50n, 40n)), '!amount');
 });
 
+test('what the collector claims between two steps of a payment stays claimed', { skip }, async (t) => {
+  const p = place(t);
+  const theirs = await library(p.storage);
+  const accepted = await theirs.requirements(PRICE);
+  const claimed = async (): Promise<string> => (await p.storage.get(ID))!.totalClaimed;
+  theirs.chain.set(ID, { balance: 1000n, claimed: 0n });
+  await p.storage.updateChannel(ID, () => recordOf(ID, 100n, 1000n, 0n, undefined));
+
+  // The facilitator answers, then the collector claims the 100, and then the payment is reserved.
+  const voucher = headerOf(await payment(accepted, 110n));
+  let said = theirs.says(ID);
+  assert.deepEqual([await theirs.collect(), await claimed(), said.totalClaimed], [1, '100', '0']);
+  let pending = await reserve(p.data, voucher, said);
+  assert.match(pending, /^0x/);
+  assert.equal(await claimed(), '100');
+  assert.equal(await commit(p.data, voucher, pending), '110');
+  assert.equal(await claimed(), '100');
+
+  // The same with a deposit, and the claim between what `settle` said and the commit.
+  const deposit = headerOf(await payment(accepted, 120n, 500n));
+  pending = await reserve(p.data, deposit, theirs.says(ID));
+  theirs.chain.set(ID, { ...theirs.chain.get(ID)!, balance: 1500n });
+  said = theirs.says(ID);
+  assert.deepEqual([await theirs.collect(), await claimed(), said.totalClaimed], [1, '110', '100']);
+  assert.equal(await commit(p.data, deposit, pending, said), '120');
+  assert.deepEqual([await claimed(), (await p.storage.get(ID))!.balance], ['110', '1500']);
+  // So nothing is claimed a second time but what is new.
+  assert.deepEqual([await theirs.collect(), await claimed()], [1, '120']);
+
+  // And it is judged by the larger number too.
+  await p.storage.updateChannel(ID, () => recordOf(ID, 100n, 1000n, 110n, undefined));
+  assert.equal(await reserve(p.data, voucher, numbers(1000n)), '!claimed');
+});
+
+test('commit charges only the payment that was reserved', { skip }, async (t) => {
+  const p = place(t);
+  const accepted = await wanted();
+  await p.storage.updateChannel(ID, () => recordOf(ID, 100n, 1000n, 0n, NOW));
+  const header = headerOf(await payment(accepted, 110n));
+  const pending = await reserve(p.data, header);
+  const before = p.bytes(ID);
+  // Right in all else, and signed by somebody else, which `commit` has no other look at.
+  const sent = await payment(accepted, 110n);
+  sent.payload.voucher.signature = await signVoucher(STRANGER, ID, 110n);
+  assert.equal(await commit(p.data, headerOf(sent), pending), '!other_payment');
+  assert.equal(p.bytes(ID), before);
+  assert.equal(await commit(p.data, header, pending), '110');
+});
+
+test('a deposit that was settled is charged, also when the facilitator still says the old balance', { skip }, async (t) => {
+  const accepted = await wanted();
+  const header = headerOf(await payment(accepted, 110n, 500n));
+  for (const [says, balance] of [[100n, '600'], [0n, '600'], [599n, '600'], [600n, '600'], [700n, '700']] as const) {
+    const p = place(t);
+    await p.storage.updateChannel(ID, () => recordOf(ID, 100n, 90n, 0n, NOW));
+    const pending = await reserve(p.data, header, numbers(100n));
+    assert.equal(await commit(p.data, header, pending, numbers(says)), '110', `${says}`);
+    const record = (await p.storage.get(ID))!;
+    assert.deepEqual([record.balance, record.onchainSyncedAt], [balance, NOW], `${says}`);
+  }
+  // A balance and a deposit that together are over 64 bits are refused before anything is settled.
+  const p = place(t);
+  await p.storage.updateChannel(ID, () => recordOf(ID, 100n, 90n, 0n, NOW));
+  const before = p.bytes(ID);
+  assert.equal(await reserve(p.data, header, numbers(2n ** 64n - 500n)), '!balance');
+  assert.equal(p.bytes(ID), before);
+  assert.match(await reserve(p.data, header, numbers(2n ** 64n - 501n)), /^0x/);
+});
+
+test('a record that came or went since the payment was judged: judge again', { skip }, async (t) => {
+  const p = place(t);
+  const header = headerOf(await payment(await wanted(), 110n));
+  // Without this the earlier total would come from the voucher.
+  assert.equal(await reserve(p.data, header, numbers(1000n), NOW, true), '!changed');
+  assert.deepEqual(readdirSync(p.folder), []);
+  await p.storage.updateChannel(ID, () => recordOf(ID, 100n, 1000n, 0n, NOW));
+  const before = p.bytes(ID);
+  assert.equal(await reserve(p.data, header, numbers(1000n), NOW, false), '!changed');
+  assert.equal(p.bytes(ID), before);
+  assert.match(await reserve(p.data, header, null, NOW, true), /^0x/);
+});
+
+test('the times of a lock can be given to ask, and run has its own', { skip }, async (t) => {
+  const p = place(t);
+  const header = headerOf(await payment(await wanted(), 110n));
+  await p.storage.updateChannel(ID, () => recordOf(ID, 100n, 1000n, 0n, NOW));
+  const before = p.bytes(ID);
+  const question: [string, unknown] = ['D', [TERMS, true, null, NOW, header]];
+  // No lock is held for less than no time, so nothing is changed.
+  assert.deepEqual(await asks(p.data, [question], [5000, 0, 60_000]), ['!locked']);
+  assert.equal(p.bytes(ID), before);
+  assert.deepEqual(readdirSync(p.folder), [`${ID}.json`]);
+  writeFileSync(`${p.file(ID)}.lock`, '');
+  const start = performance.now();
+  assert.deepEqual(await asks(p.data, [question], [300, 200, 400]), ['!locked']);
+  const took = performance.now() - start;
+  assert.ok(took >= 300 && took < 3000, `${took} ms`);
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  utimesSync(`${p.file(ID)}.lock`, now / 1000, now / 1000);
+  assert.deepEqual(await asks(p.data, [['H', now + 400], ['H', now + 401]], [300, 200, 400]), [[[], []], [[ID], []]]);
+});
+
+test('a lock that can\'t be removed does not end the sweep, and the host says so', { skip }, async (t) => {
+  const p = place(t);
+  const ids = [1, 2, 3, 4, 5, 6].map((n) => idOf(other(n)));
+  const bad = ids[2]!;
+  for (const id of ids) {
+    // A folder in place of a file can't be unlinked.
+    if (id === bad) mkdirSync(`${p.file(id)}.lock`);
+    else writeFileSync(`${p.file(id)}.lock`, '');
+    utimesSync(`${p.file(id)}.lock`, 1, 1);
+  }
+  const [removed, failed] = ((await asks(p.data, [['H', NOW]]))[0]) as [string[], string[]];
+  assert.deepEqual([removed.sort(), failed], [ids.filter((id) => id !== bad).sort(), [bad]]);
+  const { child, ended } = startProgram(['run'], { ...ENV, CHARTER_HOST_PORT: String(await freePort()), CHARTER_DATA_DIR: p.data });
+  await Promise.race([once(child.stdout!, 'data'), ended]);
+  child.kill('SIGKILL');
+  assert.match((await ended).error, new RegExp(`can't remove an abandoned lock of channel ${bad}`));
+});
+
+test('at start only a channel with a reservation is locked', { skip }, async (t) => {
+  const p = place(t);
+  await p.storage.updateChannel(ID, () => recordOf(ID, 100n, 1000n, 0n, NOW));
+  const damaged = idOf(other(2));
+  writeFileSync(p.file(damaged), '{');
+  for (const id of [ID, damaged]) writeFileSync(`${p.file(id)}.lock`, '');
+  const start = performance.now();
+  assert.deepEqual(await clearAll(p.data), [0, [damaged]]);
+  assert.ok(performance.now() - start < 3000);
+  assert.equal(existsSync(`${p.file(ID)}.lock`), true);
+});
+
 test('commit judges again, by the record and the numbers as they are then', { skip }, async (t) => {
   const p = place(t);
   const accepted = await wanted();
@@ -179,7 +316,7 @@ test('commit judges again, by the record and the numbers as they are then', { sk
     await p.storage.updateChannel(ID, () => recordOf(ID, 100n, 100n, 0n, NOW));
     return reserve(p.data, header, numbers(100n));
   };
-  for (const [settled, why] of [[numbers(109n), '!balance'], [numbers(600n, 110n), '!claimed']] as const) {
+  for (const [settled, why] of [[numbers(600n, 110n), '!claimed']] as const) {
     const pending = await start();
     const before = p.bytes(ID);
     assert.equal(await commit(p.data, header, pending, settled), why);
@@ -227,7 +364,7 @@ test('a record that can\'t be read is an error that charges nothing and changes 
     const bytes = typeof damage === 'string' ? damage : text(record);
     writeFileSync(p.file(ID), bytes);
     const got = await asks(p.data, [
-      ['B', ID], ['D', [TERMS, null, NOW, header]], ['D', [TERMS, numbers(1000n), NOW, header]],
+      ['B', ID], ['D', [TERMS, true, null, NOW, header]], ['D', [TERMS, true, numbers(1000n), NOW, header]],
       ['E', [TERMS, null, NOW, header, '0x1']], ['F', [ID, NOW, '0x1']], ['C', null], ['G', NOW],
     ]);
     assert.deepEqual(got, ['!unreadable', '!unreadable', '!unreadable', '!unreadable', '!unreadable', [[ID, null]], [0, [ID]]], name);
@@ -289,10 +426,10 @@ test('a lock older than 60 seconds goes in the next minute\'s sweep, a younger o
   const notes = join(p.folder, 'notes.json.lock');
   writeFileSync(notes, '');
   utimesSync(notes, 1, 1);
-  assert.deepEqual(await sweep(p.data, now), [old]);
+  assert.deepEqual(await sweep(p.data, now), [[old], []]);
   assert.deepEqual(readdirSync(p.folder).sort(), [...[atLimit, young, future].map((id) => `${id}.json.lock`), 'notes.json.lock'].sort());
-  assert.deepEqual(await sweep(p.data, now + 1), [atLimit]);
-  assert.deepEqual(await sweep(p.data, now + 59_001), [young]);
+  assert.deepEqual(await sweep(p.data, now + 1), [[atLimit], []]);
+  assert.deepEqual(await sweep(p.data, now + 59_001), [[young], []]);
 });
 
 test('the host sweeps once a minute while it runs', { skip }, async (t) => {
@@ -322,7 +459,7 @@ test('a program whose lock was taken from it while it was slow changes nothing, 
   // A large record, so that there is time to stop the program between the lock and the change.
   const before = text({ ...recordOf(ID, 100n, 1000n, 0n, NOW), large: Array.from({ length: 200_000 }, (_, i) => `item ${i}`) });
   const lock = `${p.file(ID)}.lock`;
-  const question = Buffer.from(JSON.stringify([TERMS, null, NOW, header]));
+  const question = Buffer.from(JSON.stringify([TERMS, true, null, NOW, header]));
   const head = Buffer.alloc(5);
   head.write('D');
   head.writeUInt32LE(question.length, 1);

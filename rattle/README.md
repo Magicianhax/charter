@@ -500,7 +500,7 @@ and is 404 for everybody. The offer has no `home.free`, since how many homes are
 |---|---|
 | `charter-host run` | Serves on 127.0.0.1 at `CHARTER_HOST_PORT`. It exits with 1 when a setting is wrong, and names it, or when the channel records can't be made ready |
 | `charter-host run --test-door <address>` | The same, with the door's address given, for tests. Refused unless the name in `CHARTER_HOST_URL` ends with `.example`, which nobody can have, so no host that a door can reach runs like this |
-| `charter-host ask [data folder]` | Answers questions, below |
+| `charter-host ask [data folder [wait held abandoned]]` | Answers questions, below. The three are times of a lock in milliseconds, in place of 5000, 45000 and 60000 |
 
 Without `--test-door` the door is not known yet, and every route that needs it answers 401 to everybody.
 
@@ -567,8 +567,9 @@ comes from the voucher itself, and then the rule says nothing about earlier char
 
 **What is only tested:** everything around the rule. That is how a payment is read, the channel's id, who signed, that the settings are this host's, and
 which record is used. `payment.test.ts` gives 100,000 random payments, half of them wrong in one of 26 ways, to the library's own code for
-servers and for facilitators, with a map in place of the chain, and to Rattle. Whatever Rattle charged the library charged too, to the same total,
-and Rattle asked for the facilitator exactly when the library did. Four processes share them, which takes 2 minutes.
+servers and for facilitators, with a map in place of the chain, and to Rattle's `judge`. Whatever `judge` said yes to the library charged, to the same
+total, and it asked for the facilitator exactly when the library did. Four processes share them, which takes 2 minutes. **No record is written there on
+Rattle's side:** `reserve` and `commit`, which do the charging, have only the cases of `channels.test.ts`.
 
 The facilitator is to be asked, by the library's rule, about each deposit, about a channel with no record, and about one whose numbers are more than
 5 minutes old. Rattle then judges again with what the facilitator said.
@@ -582,7 +583,8 @@ The library takes these, or the TypeScript host with it, and Rattle refuses them
 | An amount over 2^64 - 1 | Not read |
 | A channel id, a salt or a signature in capitals, or a signature with `s` in the upper half or `v` as 0 or 1 | Not read, or refused |
 | A number such as `3600.0` | Not read |
-| A member that is not known, or twice, but for those in `accepted.extra`, which both pass over. `authorization` beside a voucher is one | Not read |
+| A member that is not known, but for those in `accepted.extra` and in `resource`, which both pass over. `authorization` beside a voucher is one | Not read |
+| A member twice, in any object. The library takes the last one | Not read |
 | `extensions` with anything in it | Not read |
 | `x402Version` 1 | Not read |
 | Base64 with no padding, or bytes that are not UTF-8 | Not read |
@@ -598,8 +600,13 @@ payments the two write the same bytes, and members that are not known here stay.
 - **A record that is there and can't be read is an error**, and never "no record". No payment on its channel is taken until somebody has looked at it.
 - To change a record is to hold `<id>.json.lock`, write a new file and rename it. `reserve`, `commit` and `clear` wait at most 5 seconds for the lock.
 - At start, before the port opens, every reservation is cleared, and the numbers of its channel are marked as stale. If a lock stays for
-  5 seconds then, the host does not start. A program that dies with a lock leaves it, so a start in the next minute may fail, and a later one removes it.
-- Once a minute, and at start, locks older than 60 seconds are removed.
+  5 seconds then, the host does not start. Only a channel with a reservation is locked for this. A program that dies with a lock leaves it, so a start in the next minute may fail, and a later one removes it.
+- Once a minute, and at start, locks older than 60 seconds are removed. One that can't be removed is logged, and the others go.
+- These times are constants, and no setting changes them. `charter-host ask` takes others, for tests.
+- `reserve` is told whether there was a record when the payment was judged. If that is not so any more it gives `changed`, and the payment has to be judged again.
+- The balance after a deposit is what the facilitator says of the settlement, or, if that is more, what it said before and the deposit. It may answer from
+  an older block, and the money is in the channel by then, so a payment is not refused for that. **This trusts the facilitator's word that the deposit
+  is settled.** If it is not, vouchers over the real balance are taken until the facilitator is asked again, which is within 5 minutes.
 
 What a removed lock can do. The owner may only have been slow, and two programs then change one record:
 
@@ -614,7 +621,9 @@ None of these can happen while everybody holds locks for less than a minute, and
 | | The library | Here |
 |---|---|---|
 | A lock that stays | Waits without end | An error after 5 seconds |
-| `commit` | Adds the price to what is there | Judges again, so a voucher that no longer fits is refused |
+| `commit` | Adds the price to what is there | Judges again, so a voucher that no longer fits is refused, and so is one that is not signed as the reserved one |
+| What is collected (`totalClaimed`) | The facilitator's number goes over the record's, also when the collector claimed more since it answered | The larger of the two stays |
+| The balance after a deposit | The facilitator's number, also when it is the old one | No less than what it said before and the deposit |
 | After a payment that failed (`clear`) | The channel's numbers count as before | They are stale, so the facilitator is asked next |
 | A deposit that was settled, with no numbers from the facilitator | Keeps the old balance as if it were new | Adds the deposit, and the numbers are stale |
 | A file with another name than a channel's, or an id in capitals | `list` reads it, and fails if it is no record | Passed over |
@@ -638,10 +647,10 @@ None of these can happen while everybody holds locks for less than a minute, and
 | `A` | What the host asks to be paid, for the terms `[door, payTo, claim address, price]` | `None`, `shape` |
 | `J` | The new total, or `ask` when the facilitator has to be asked, for `[terms, record, seen, now, header]`. `seen` has the four numbers that the facilitator gives, as a record has them. It and the record may be null | `terms`, `channel`, `amount`, `receiver`, `claimer`, `token`, `delay`, `payer`, `signature`, `balance`, `claimed`, `unreadable`, `None`, `shape` |
 | `B`, `C` | The record of a channel, or null; all of them, each as `[id, record]`, with null for one that can't be read | `folder`, `unreadable`, `file`, `shape` |
-| `D` | Reserves, for `[terms, seen, now, header]`, and gives the reservation's id | Those of `J` and `B`, `ask`, `busy`, `locked` |
-| `E` | Charges, for `[terms, settled, now, header, reservation]`, and gives the new total | Those of `D`, `not_reserved` |
+| `D` | Reserves, for `[terms, whether there was a record, seen, now, header]`, and gives the reservation's id | Those of `J` and `B`, `ask`, `busy`, `changed`, `locked` |
+| `E` | Charges, for `[terms, settled, now, header, reservation]`, and gives the new total | Those of `D`, `not_reserved`, `other_payment` |
 | `F` | Clears one reservation, for `[id, now, reservation]` | `not_reserved`, `locked`, those of `B` |
-| `G`, `H` | What is done at start, and each minute, for the time. How many were cleared and which can't be read; whose lock was removed | `locked`, those of `B` |
+| `G`, `H` | What is done at start, and each minute, for the time. How many were cleared and which can't be read; whose lock was removed and whose could not be | `locked`, those of `B` |
 | any other | | `op` |
 
 To add one, add a line to `answer` in `host/src/ask.rt`, or in `host/src/ask/paid.rt` for payments, and to this table. A test asks it with `askHost()`. To add a setting, add its name to

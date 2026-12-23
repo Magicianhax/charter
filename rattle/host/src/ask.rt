@@ -2,7 +2,8 @@
 //! TypeScript host on the same bytes (src/rattle-host/ask.ts). It opens no socket and reads no setting, and no file but the channel
 //! records of the data folder that it is given, if it is given one. What a question and an answer are is in base/src/framed.rt.
 //!
-//! A new operation goes in `answer`. Those about payments are in ask/paid.rt. The refusal of any other is `op`, and of a question of another shape `shape`.
+//! A new operation goes in `answer`. Those about payments are in ask/paid.rt. The refusal of any other is `op`, and of
+//! a question of another shape `shape`.
 
 /// Questions about payments and the channel records.
 mod paid;
@@ -13,19 +14,20 @@ use crate::base::http::head::{cut, read_request};
 use crate::base::json::{self, Json};
 use crate::base::sha256::hex;
 use crate::base::signer::parse_address;
+use crate::channels::Place;
 use crate::config::{self, Config, Home};
 use crate::offer::{self, add, number, text, texts};
 
 /// Answers until the input ends. 2 if it ends in a question, or can't be read, or an answer can't be written.
 #[unconfined]
-pub fn serve(data_dir: Option<String>) -> u8 {
+pub fn serve(place: Option<Place>) -> u8 {
     loop {
         let (operation, bytes) = match framed::question() {
             Ok(Some(it)) => it,
             Ok(None) => return 0,
             Err(_) => return 2,
         };
-        let is_sent = match answer(operation, bytes.as_slice(), data_dir.as_deref()) {
+        let is_sent = match answer(operation, bytes.as_slice(), place.as_ref()) {
             Ok(v) => {
                 let mut out: Vec<u8> = Vec::new();
                 json::write(&v, &mut out);
@@ -40,9 +42,9 @@ pub fn serve(data_dir: Option<String>) -> u8 {
 }
 
 #[unconfined]
-fn answer(operation: u8, bytes: &[u8], data_dir: Option<&str>) -> Result<Json, String> {
+fn answer(operation: u8, bytes: &[u8], place: Option<&Place>) -> Result<Json, String> {
     match operation {
-        b'p' | b'c' | b'v' | b'g' | b'A'..=b'M' => paid::answer(operation, bytes, data_dir),
+        b'p' | b'c' | b'v' | b'g' | b'A'..=b'M' => paid::answer(operation, bytes, place),
         b'o' => {
             let (c, free, now) = settings(bytes)?;
             Ok(offer::json(&c, free, now))

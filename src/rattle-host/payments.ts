@@ -5,7 +5,7 @@ import type { PaymentPayload, PaymentRequirements } from '@x402/core/types';
 import { BATCH_SETTLEMENT_ADDRESS, voucherTypes } from '@x402/evm';
 import { computeChannelId, createBatchSettlementEIP3009DepositPayload } from '@x402/evm/batch-settlement/client';
 import { BatchSettlementEvmScheme as Facilitator } from '@x402/evm/batch-settlement/facilitator';
-import { BatchSettlementEvmScheme, InMemoryChannelStorage, type Channel, type ChannelStorage } from '@x402/evm/batch-settlement/server';
+import { BatchSettlementChannelManager, BatchSettlementEvmScheme, InMemoryChannelStorage, type Channel, type ChannelStorage } from '@x402/evm/batch-settlement/server';
 import { decodeFunctionData, encodeFunctionResult, parseAbi, type Hex } from 'viem';
 import { privateKeyToAccount, type PrivateKeyAccount } from 'viem/accounts';
 import { seeded } from '../door/test-core.js';
@@ -78,6 +78,10 @@ export interface Library {
   /** By channel id in lower case. */
   chain: Map<string, { balance: bigint; claimed: bigint }>;
   requirements(price: bigint): Promise<PaymentRequirements>;
+  /** What the facilitator says now of a channel, as `verify` or `settle` would. */
+  says(id: string): Seen;
+  /** Collects what was charged, as the collector does: on the chain, and then in the records. It gives how many vouchers. */
+  collect(): Promise<number>;
   /**
    * What the TypeScript host makes of a payment, to the end: the new total, or why not. `asked`: the facilitator was asked.
    * `seen`: what it said with a yes.
@@ -161,7 +165,21 @@ export async function library(storage: ChannelStorage = new InMemoryChannelStora
     const id = (p.payload as unknown as Sent['payload']).voucher.channelId;
     return { total: BigInt((await storage.get(id))!.chargedCumulativeAmount), asked, ...(seen ? { seen } : {}) };
   };
-  return { storage, chain, requirements, take };
+  const says = (id: string): Seen => ({ balance: at(id).balance.toString(), totalClaimed: at(id).claimed.toString(), withdrawRequestedAt: 0, refundNonce: 0 });
+  const collector = {
+    ...client,
+    settle: async (p: PaymentPayload) => {
+      const { claims } = p.payload as unknown as { claims: Array<{ voucher: { channel: Config }; totalClaimed: string }> };
+      for (const it of claims) {
+        const id = idOf(it.voucher.channel).toLowerCase();
+        chain.set(id, { ...at(id), claimed: BigInt(it.totalClaimed) });
+      }
+      return { success: true, transaction: `0x${'7'.repeat(64)}`, network: NETWORK };
+    },
+  } as unknown as FacilitatorClient;
+  const manager = new BatchSettlementChannelManager({ scheme, facilitator: collector, receiver: PAY_TO, token: BASE_USDC, network: NETWORK });
+  const collect = async (): Promise<number> => (await manager.claim()).reduce((n, it) => n + it.vouchers, 0);
+  return { storage, chain, requirements, says, collect, take };
 }
 
 /** A record as the library keeps it. */

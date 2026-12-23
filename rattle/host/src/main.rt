@@ -11,9 +11,10 @@
 //! The same, with the door's address given, for tests. It is refused unless the name in `CHARTER_HOST_URL` ends with `.example`,
 //! which no one can have (RFC 2606). The door signs for that name, so no host that a door can reach can run like this.
 //!
-//!     charter-host ask [data folder]
+//!     charter-host ask [data folder [wait held abandoned]]
 //!
-//! Answers questions about the rules, for tests (ask.rt). Those about channel records need the folder.
+//! Answers questions about the rules, for tests (ask.rt). Those about channel records need the folder, and take
+//! other times for their locks than `run` has, in milliseconds (`Times` of channels.rt).
 //!
 //! It exits with 2 for any other arguments. No contract speaks of any of this.
 
@@ -56,6 +57,7 @@ use base::framed::{ERRORS, OUTPUT, write_all};
 use base::http::head::Request;
 use base::http::server::{Answer, Limits, serve};
 use base::signer::{Address, parse_address};
+use channels::{Place, Times};
 use config::Config;
 
 /// What `paid::decide` answers. It is here since that file and its specs look for it at the root, as in charter-core.
@@ -69,13 +71,13 @@ pub enum Credited {
     UntilBig,
 }
 
-const USAGE: &str = "usage: charter-host run [--test-door <address>] | ask [data folder]\n";
+const USAGE: &str = "usage: charter-host run [--test-door <address>] | ask [data folder [wait held abandoned]]\n";
 
 /// What the arguments ask for.
 #[derive(Drop)]
 enum Command {
     Run(Option<Address>),
-    Ask(Option<String>),
+    Ask(Option<Place>),
 }
 
 /// None if the arguments are not those above. The program's own name is the first.
@@ -88,7 +90,9 @@ fn read_arguments() -> Option<Command> {
     };
     if name == b"ask" {
         let Ok(folder) = str::from_utf8(option) else { return None; };
-        return if arguments.next_bytes().is_some() { None } else { Some(Command::Ask(Some(folder.to_string()))) };
+        let Some(wait) = arguments.next_bytes() else { return Some(Command::Ask(Some(Place::new(folder)))); };
+        let times = Times { wait: milliseconds(wait)?, held: milliseconds(arguments.next_bytes()?)?, abandoned: milliseconds(arguments.next_bytes()?)? };
+        return if arguments.next_bytes().is_some() { None } else { Some(Command::Ask(Some(Place::with_times(folder, times)))) };
     }
     let Ok(address) = str::from_utf8(arguments.next_bytes()?) else { return None; };
     let door = parse_address(address)?;
@@ -96,6 +100,11 @@ fn read_arguments() -> Option<Command> {
         return None;
     }
     Some(Command::Run(Some(door)))
+}
+
+fn milliseconds(text: &[u8]) -> Option<u64> {
+    let Ok(text) = str::from_utf8(text) else { return None; };
+    payment::amount(text)
 }
 
 /// The variables, with U+FFFD for what is not UTF-8. `config::read` refuses that where it matters.
@@ -154,10 +163,10 @@ fn run(test_door: Option<Address>) -> String {
 /// locks are removed once a minute.
 #[unconfined]
 fn look_after_channels(data_dir: &str) -> Result<(), String> {
-    let folder = channels::folder(data_dir);
-    remove_locks(folder.as_str());
+    let place = Place::new(data_dir);
+    remove_locks(&place);
     let cleared = match now() {
-        Some(now) => channels::clear_all_at_start(folder.as_str(), now),
+        Some(now) => channels::clear_all_at_start(&place, now),
         None => return Err("can't read the clock".to_string()),
     };
     match cleared {
@@ -173,18 +182,26 @@ fn look_after_channels(data_dir: &str) -> Result<(), String> {
     let sweeper = Builder::new().spawn(move || {
         loop {
             let _ = thread::try_sleep(Duration::from_secs(60));
-            remove_locks(folder.as_str());
+            remove_locks(&place);
         }
     });
     if sweeper.is_err() { Err("can't start a thread".to_string()) } else { Ok(()) }
 }
 
 #[unconfined]
-fn remove_locks(folder: &str) {
+fn remove_locks(place: &Place) {
     let Some(now) = now() else { return; };
-    if let Ok(removed) = channels::sweep(folder, now) {
-        for id in removed {
-            say("removed an abandoned lock of channel ", &id, "");
+    match channels::sweep(place, now) {
+        Ok(it) => {
+            for id in it.removed {
+                say("removed an abandoned lock of channel ", &id, "");
+            }
+            for id in it.failed {
+                say("can't remove an abandoned lock of channel ", &id, ", so no payment on it is taken");
+            }
+        }
+        Err(_) => {
+            let _ = write_all(ERRORS, b"charter-host: can't look for abandoned locks in CHARTER_DATA_DIR\n");
         }
     }
 }
@@ -215,7 +232,7 @@ fn is_for_tests(c: &Config) -> bool {
 #[unconfined]
 fn main() -> u8 {
     match read_arguments() {
-        Some(Command::Ask(folder)) => ask::serve(folder),
+        Some(Command::Ask(place)) => ask::serve(place),
         Some(Command::Run(door)) => {
             let mut line = "charter-host: ".to_string();
             line.push_str(run(door).as_str());

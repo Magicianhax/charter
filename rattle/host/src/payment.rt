@@ -105,7 +105,7 @@ pub struct ChannelConfig {
 
 /// The payment in a `PAYMENT-SIGNATURE` header: a voucher, or a deposit by EIP-3009 with a voucher, in the shape that the door sends.
 /// None for anything else: a refund, a Permit2 deposit, an `authorization` beside a voucher, a member that is not known, that is
-/// missing, or that comes twice.
+/// missing, or that comes twice in any object, also in one that is not looked at otherwise.
 ///
 /// What this gives was only read. `judge` says whether it pays.
 pub fn read(header: &str) -> Option<Payment> {
@@ -114,7 +114,7 @@ pub fn read(header: &str) -> Option<Payment> {
     }
     let bytes = base64::decode(header)?;
     let Ok(whole) = json::read(bytes.as_slice()) else { return None; };
-    if !has_only(&whole, &["x402Version", "payload", "accepted"], &["resource", "extensions"]) {
+    if repeats(&whole) || !has_only(&whole, &["x402Version", "payload", "accepted"], &["resource", "extensions"]) {
         return None;
     }
     let Json::Int(2) = get(&whole, "x402Version")? else { return None; };
@@ -200,6 +200,29 @@ pub fn channel_config(v: &Json) -> Option<ChannelConfig> {
         withdraw_delay,
         salt: parse_id(text(v, "salt")?)?,
     })
+}
+
+/// Whether any object in it has two members of the same name. Another reader might take the other one.
+fn repeats(v: &Json) -> bool {
+    match v {
+        Json::Arr(items) => {
+            for item in items {
+                if repeats(item) {
+                    return true;
+                }
+            }
+            false
+        }
+        Json::Obj(members) => {
+            for (name, value) in members {
+                if count(members.as_slice(), name.as_str()) != 1 || repeats(value) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 /// Whether an object has each of `needed` once, each of `others` at most once, and no other member.
@@ -424,6 +447,18 @@ pub struct Numbers {
     pub refund_nonce: u64,
 }
 
+/// What the facilitator's `verify` said with its yes. For a deposit that is the channel **before** it.
+#[derive(Clone, Copy)]
+pub struct Verified {
+    pub numbers: Numbers,
+}
+
+/// What its `settle` said once a deposit was settled: the channel **after** it.
+#[derive(Clone, Copy)]
+pub struct Settled {
+    pub numbers: Numbers,
+}
+
 /// What a channel's record says.
 #[derive(Clone, Copy)]
 pub struct Standing {
@@ -472,7 +507,7 @@ pub enum Refusal {
 ///
 /// Everything that can be judged here is judged each time, also when the facilitator is asked. With no record the earlier total is
 /// the voucher's less the price, as in the library.
-pub fn judge(terms: &Terms, payment: &Payment, standing: Option<Standing>, seen: Option<Numbers>, now: u64) -> Result<Verdict, Refusal> {
+pub fn judge(terms: &Terms, payment: &Payment, standing: Option<Standing>, seen: Option<Verified>, now: u64) -> Result<Verdict, Refusal> {
     match get(&payment.whole, "accepted") {
         Some(accepted) if agrees(accepted, &requirements(terms)) => {}
         _ => return Err(Refusal::Terms),
@@ -513,12 +548,12 @@ pub fn judge(terms: &Terms, payment: &Payment, standing: Option<Standing>, seen:
         _ => return Err(Refusal::Signature),
     }
     let numbers = match (seen, standing, payment.kind) {
-        (Some(it), _, _) => it,
+        (Some(it), _, _) => it.numbers,
         (None, Some(it), Kind::Voucher) if is_fresh(it.synced_at, now) => it.numbers,
         _ => return Ok(Verdict::Ask),
     };
     // Before a deposit is settled the chain does not count it.
-    let balance = numbers.balance.saturating_add(brings(payment));
+    let Some(balance) = numbers.balance.checked_add(brings(payment)) else { return Err(Refusal::Balance); };
     match charge(old, terms.price, payment.signed, balance, numbers.claimed) {
         Charge::To(total) => Ok(Verdict::Charge(total)),
         refused => Err(because(refused)),

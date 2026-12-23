@@ -3,12 +3,12 @@
 use crate::base::json::{self, Json};
 use crate::base::sha256::hex;
 use crate::base::signer::{Address, parse_address};
-use crate::channels::{self, Reservation, Trouble};
+use crate::channels::{self, Place, Reservation, Trouble};
 use crate::offer::{add, number};
-use crate::payment::{self, Charge, Kind, Numbers, Payment, Refusal, Standing, Terms, Verdict, amount, parse_id, write_id};
+use crate::payment::{self, Charge, Kind, Numbers, Payment, Refusal, Settled, Standing, Terms, Verdict, Verified, amount, parse_id, write_id};
 
 #[unconfined]
-pub fn answer(operation: u8, bytes: &[u8], data_dir: Option<&str>) -> Result<Json, String> {
+pub fn answer(operation: u8, bytes: &[u8], place: Option<&Place>) -> Result<Json, String> {
     match operation {
         b'p' => Ok(said(&payment_in(bytes)?)),
         b'c' => match payment::channel_config(&value(bytes)?) {
@@ -20,25 +20,25 @@ pub fn answer(operation: u8, bytes: &[u8], data_dir: Option<&str>) -> Result<Jso
         b'A' => Ok(payment::requirements(&terms(&value(bytes)?)?)),
         b'J' => judge(bytes),
         _ => {
-            let Some(data_dir) = data_dir else { return Err("folder".to_string()); };
-            in_folder(operation, bytes, channels::folder(data_dir).as_str())
+            let Some(place) = place else { return Err("folder".to_string()); };
+            in_folder(operation, bytes, place)
         }
     }
 }
 
 /// The questions that need the folder of the records.
 #[unconfined]
-fn in_folder(operation: u8, bytes: &[u8], folder: &str) -> Result<Json, String> {
+fn in_folder(operation: u8, bytes: &[u8], place: &Place) -> Result<Json, String> {
     let v = value(bytes)?;
     match operation {
-        b'B' => match channels::load(folder, &id(&v)?) {
+        b'B' => match channels::load(place, &id(&v)?) {
             Ok(Some(record)) => Ok(record.whole),
             Ok(None) => Ok(Json::Null),
             Err(trouble) => Err(troubled(trouble)),
         },
         b'C' => {
             let mut out: Vec<Json> = Vec::new();
-            for (id, record) in listed(channels::list(folder))? {
+            for (id, record) in listed(channels::list(place))? {
                 let mut pair: Vec<Json> = Vec::new();
                 pair.push(Json::Str(write_id(&id)));
                 pair.push(match record {
@@ -51,8 +51,8 @@ fn in_folder(operation: u8, bytes: &[u8], folder: &str) -> Result<Json, String> 
         }
         b'D' => {
             let Json::Arr(items) = &v else { return Err(shape()); };
-            let [asked, seen, now, header] = items.as_slice() else { return Err(shape()); };
-            match channels::reserve(folder, &terms(asked)?, &payment_of(header)?, numbers(seen)?, time(now)?) {
+            let [asked, Json::Bool(had_record), seen, now, header] = items.as_slice() else { return Err(shape()); };
+            match channels::reserve(place, &terms(asked)?, &payment_of(header)?, *had_record, verified(seen)?, time(now)?) {
                 Ok(it) => Ok(Json::Str(it.pending_id)),
                 Err(trouble) => Err(troubled(trouble)),
             }
@@ -62,7 +62,7 @@ fn in_folder(operation: u8, bytes: &[u8], folder: &str) -> Result<Json, String> 
             let [asked, settled, now, header, Json::Str(pending_id)] = items.as_slice() else { return Err(shape()); };
             let it = payment_of(header)?;
             let reservation = Reservation { channel: payment::channel_id(&it.channel), pending_id: pending_id.as_str().to_string() };
-            match channels::commit(folder, &reservation, &terms(asked)?, &it, numbers(settled)?, time(now)?) {
+            match channels::commit(place, &reservation, &terms(asked)?, &it, settled_in(settled)?, time(now)?) {
                 Ok(it) => Ok(Json::Str(it.total.to_string())),
                 Err(trouble) => Err(troubled(trouble)),
             }
@@ -71,12 +71,12 @@ fn in_folder(operation: u8, bytes: &[u8], folder: &str) -> Result<Json, String> 
             let Json::Arr(items) = &v else { return Err(shape()); };
             let [channel, now, Json::Str(pending_id)] = items.as_slice() else { return Err(shape()); };
             let reservation = Reservation { channel: id(channel)?, pending_id: pending_id.as_str().to_string() };
-            match channels::clear(folder, &reservation, time(now)?) {
+            match channels::clear(place, &reservation, time(now)?) {
                 Ok(()) => Ok(Json::Null),
                 Err(trouble) => Err(troubled(trouble)),
             }
         }
-        b'G' => match channels::clear_all_at_start(folder, time(&v)?) {
+        b'G' => match channels::clear_all_at_start(place, time(&v)?) {
             Ok(it) => {
                 let mut out: Vec<Json> = Vec::new();
                 out.push(number(it.cleared));
@@ -85,8 +85,13 @@ fn in_folder(operation: u8, bytes: &[u8], folder: &str) -> Result<Json, String> 
             }
             Err(trouble) => Err(troubled(trouble)),
         },
-        b'H' => match channels::sweep(folder, time(&v)?) {
-            Ok(it) => Ok(ids(it)),
+        b'H' => match channels::sweep(place, time(&v)?) {
+            Ok(it) => {
+                let mut out: Vec<Json> = Vec::new();
+                out.push(ids(it.removed));
+                out.push(ids(it.failed));
+                Ok(Json::Arr(out))
+            }
             Err(trouble) => Err(troubled(trouble)),
         },
         _ => Err("op".to_string()),
@@ -172,6 +177,20 @@ fn numbers(v: &Json) -> Result<Option<Numbers>, String> {
     }
 }
 
+fn verified(v: &Json) -> Result<Option<Verified>, String> {
+    match numbers(v)? {
+        Some(numbers) => Ok(Some(Verified { numbers })),
+        None => Ok(None),
+    }
+}
+
+fn settled_in(v: &Json) -> Result<Option<Settled>, String> {
+    match numbers(v)? {
+        Some(numbers) => Ok(Some(Settled { numbers })),
+        None => Ok(None),
+    }
+}
+
 /// What was read of a payment.
 fn said(it: &Payment) -> Json {
     let mut config: Vec<(String, Json)> = Vec::new();
@@ -241,7 +260,7 @@ fn judge(bytes: &[u8]) -> Result<Json, String> {
             None => return Err("unreadable".to_string()),
         },
     };
-    match payment::judge(&terms(asked)?, &it, standing, numbers(seen)?, time(now)?) {
+    match payment::judge(&terms(asked)?, &it, standing, verified(seen)?, time(now)?) {
         Ok(Verdict::Charge(total)) => Ok(Json::Str(total.to_string())),
         Ok(Verdict::Ask) => Ok(Json::Str("ask".to_string())),
         Err(it) => Err(refusal(it)),
@@ -270,6 +289,8 @@ fn troubled(it: Trouble) -> String {
         Trouble::Busy => "busy",
         Trouble::Ask => "ask",
         Trouble::Refused(it) => return refusal(it),
+        Trouble::Changed => "changed",
+        Trouble::OtherPayment => "other_payment",
         Trouble::NotReserved => "not_reserved",
         Trouble::Locked => "locked",
         Trouble::Unreadable => "unreadable",

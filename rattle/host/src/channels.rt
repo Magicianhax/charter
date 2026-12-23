@@ -19,15 +19,45 @@ use crate::base::json::{self, Json, get};
 use crate::base::sha256::hex;
 use crate::base::store;
 use crate::offer::{add, number};
-use crate::payment::{self, Charge, Kind, Numbers, Payment, Refusal, Standing, Terms, Verdict, amount, brings, channel_id, charge, judge, parse_id, text, write_id};
+use crate::payment::{self, Charge, Kind, Numbers, Payment, Refusal, Settled, Standing, Terms, Verdict, Verified, amount, brings, channel_id, charge, judge, parse_id, text, write_id};
 
-/// How long a call waits for a lock, and how long it sleeps between two tries, which is what the library does.
-const WAIT_MS: u64 = 5000;
+/// How long a call sleeps between two tries for a lock, which is what the library does.
 const PAUSE_MS: u64 = 10;
-/// A lock older than this was left by a program that died: nobody holds one for longer than some milliseconds.
-const ABANDONED_MS: u64 = 60000;
-/// A lock that this program has held for longer is no good any more, as `sweep`, here or in the collector, may take it for abandoned.
-const HELD_MS: u64 = 45000;
+
+/// The times of a lock, in milliseconds.
+#[derive(Clone, Copy)]
+pub struct Times {
+    /// How long a call waits for one.
+    pub wait: u64,
+    /// One that this program has held for longer is no good any more, as a sweep may take it for abandoned. So it is less than that.
+    pub held: u64,
+    /// One that is older was left by a program that died: nobody holds one for longer than some milliseconds.
+    pub abandoned: u64,
+}
+
+/// What `run` uses. No setting changes them: only `charter-host ask`, which is for tests, takes others.
+const TIMES: Times = Times { wait: 5000, held: 45000, abandoned: 60000 };
+
+/// Where the records are. Every call here takes it.
+#[derive(Drop)]
+pub struct Place {
+    folder: String,
+    times: Times,
+}
+
+impl Place {
+    /// The records in this data folder.
+    pub fn new(data_dir: &str) -> Place {
+        Place::with_times(data_dir, TIMES)
+    }
+
+    /// For tests: the same with other times.
+    pub fn with_times(data_dir: &str, times: Times) -> Place {
+        let mut folder = data_dir.trim_end_matches('/').to_string();
+        folder.push_str("/x402-channels/server");
+        Place { folder, times }
+    }
+}
 
 /// Why nothing was charged, reserved or cleared. After each of these the record is as it was.
 #[derive(Clone, Copy)]
@@ -37,6 +67,10 @@ pub enum Trouble {
     /// The facilitator has to be asked first.
     Ask,
     Refused(Refusal),
+    /// There is a record where `judge` was told of none, or none where it was told of one. Load it and judge again.
+    Changed,
+    /// The payment is not the one that was reserved.
+    OtherPayment,
     /// There is no such reservation: the record is gone, or has another one.
     NotReserved,
     /// The lock was not free within 5 seconds, or was not ours any more when the record was to be replaced.
@@ -76,17 +110,10 @@ pub struct Charged {
     pub numbers: Numbers,
 }
 
-/// The folder of the records, given the data folder.
-pub fn folder(data_dir: &str) -> String {
-    let mut out = data_dir.trim_end_matches('/').to_string();
-    out.push_str("/x402-channels/server");
-    out
-}
-
 /// The record of a channel. None only when there is no file for it.
 #[unconfined]
-pub fn load(folder: &str, id: &[u8; 32]) -> Result<Option<Record>, Trouble> {
-    match store::load(path_of(folder, id).as_str()) {
+pub fn load(place: &Place, id: &[u8; 32]) -> Result<Option<Record>, Trouble> {
+    match store::load(path_of(place, id).as_str()) {
         Ok(None) => Ok(None),
         Ok(Some(whole)) => match read(whole, id) {
             Some(record) => Ok(Some(record)),
@@ -99,10 +126,10 @@ pub fn load(folder: &str, id: &[u8; 32]) -> Result<Option<Record>, Trouble> {
 /// Each channel that has a file, with its record, or None for one that can't be read. In no order. A file with a name that is no
 /// channel's is passed over.
 #[unconfined]
-pub fn list(folder: &str) -> Result<Vec<([u8; 32], Option<Record>)>, Trouble> {
+pub fn list(place: &Place) -> Result<Vec<([u8; 32], Option<Record>)>, Trouble> {
     let mut out: Vec<([u8; 32], Option<Record>)> = Vec::new();
-    for id in names(folder, ".json")? {
-        match load(folder, &id) {
+    for id in names(place, ".json")? {
+        match load(place, &id) {
             Ok(Some(record)) => out.push((id, Some(record))),
             // It went since the folder was read.
             Ok(None) => {}
@@ -116,23 +143,28 @@ pub fn list(folder: &str) -> Result<Vec<([u8; 32], Option<Record>)>, Trouble> {
 /// Judges a payment by the record as it is now, and holds the channel for it, for as long as a payment may take. `seen` is what the
 /// facilitator said with its yes, or None if it was not asked. `now` is in milliseconds.
 ///
+/// `had_record` is whether `load` gave a record to judge by. If that is not so any more the answer is `Changed`.
+///
 /// Nothing is charged yet. The record gets the voucher, as in the library, and the channel's numbers if they are new.
 #[unconfined]
-pub fn reserve(folder: &str, terms: &Terms, payment: &Payment, seen: Option<Numbers>, now: u64) -> Result<Reservation, Trouble> {
+pub fn reserve(place: &Place, terms: &Terms, payment: &Payment, had_record: bool, seen: Option<Verified>, now: u64) -> Result<Reservation, Trouble> {
     // The library makes the folder at this point too.
-    if let Err(error) = fs::create_dir_all(folder) {
+    if let Err(error) = fs::create_dir_all(place.folder.as_str()) {
         return Err(failed(&error));
     }
     let id = channel_id(&payment.channel);
-    let lock = take(folder, &id)?;
-    let out = reserve_held(&lock, folder, id, terms, payment, seen, now);
+    let lock = take(place, &id)?;
+    let out = reserve_held(&lock, place, id, terms, payment, had_record, seen, now);
     lock.release();
     out
 }
 
 #[unconfined]
-fn reserve_held(lock: &Lock, folder: &str, id: [u8; 32], terms: &Terms, payment: &Payment, seen: Option<Numbers>, now: u64) -> Result<Reservation, Trouble> {
-    let record = load(folder, &id)?;
+fn reserve_held(lock: &Lock, place: &Place, id: [u8; 32], terms: &Terms, payment: &Payment, had_record: bool, seen: Option<Verified>, now: u64) -> Result<Reservation, Trouble> {
+    let record = load(place, &id)?;
+    if record.is_some() != had_record {
+        return Err(Trouble::Changed);
+    }
     if let Some(Record { pending: Some(pending), .. }) = &record {
         if pending.expires_at > now {
             return Err(Trouble::Busy);
@@ -142,13 +174,17 @@ fn reserve_held(lock: &Lock, folder: &str, id: [u8; 32], terms: &Terms, payment:
         Some(it) => Some(it.standing),
         None => None,
     };
+    let seen = match (seen, standing) {
+        (Some(it), Some(ours)) => Some(Verified { numbers: not_below(it.numbers, ours.numbers.claimed) }),
+        _ => seen,
+    };
     let total = match judge(terms, payment, standing, seen, now) {
         Ok(Verdict::Charge(total)) => total,
         Ok(Verdict::Ask) => return Err(Trouble::Ask),
         Err(refusal) => return Err(Trouble::Refused(refusal)),
     };
     let numbers = match (seen, standing) {
-        (Some(it), _) => it,
+        (Some(it), _) => it.numbers,
         (None, Some(it)) => it.numbers,
         (None, None) => return Err(Trouble::Ask),
     };
@@ -174,7 +210,7 @@ fn reserve_held(lock: &Lock, folder: &str, id: [u8; 32], terms: &Terms, payment:
     members = with_time(members, synced_at);
     members = with(members, "lastRequestTimestamp", number(now));
     members = with(members, "pendingRequest", Json::Obj(pending));
-    lock.put(folder, &id, &Json::Obj(members), now)?;
+    lock.put(place, &id, &Json::Obj(members), now)?;
     Ok(Reservation { channel: id, pending_id })
 }
 
@@ -183,29 +219,37 @@ fn reserve_held(lock: &Lock, folder: &str, id: [u8; 32], terms: &Terms, payment:
 ///
 /// The record is judged by `charge` again as it is now, so nothing that happened since is charged over.
 #[unconfined]
-pub fn commit(folder: &str, reservation: &Reservation, terms: &Terms, payment: &Payment, settled: Option<Numbers>, now: u64) -> Result<Charged, Trouble> {
-    let lock = take_if_there(folder, &reservation.channel)?;
-    let out = commit_held(&lock, folder, reservation, terms, payment, settled, now);
+pub fn commit(place: &Place, reservation: &Reservation, terms: &Terms, payment: &Payment, settled: Option<Settled>, now: u64) -> Result<Charged, Trouble> {
+    let lock = take_if_there(place, &reservation.channel)?;
+    let out = commit_held(&lock, place, reservation, terms, payment, settled, now);
     lock.release();
     out
 }
 
 #[unconfined]
-fn commit_held(lock: &Lock, folder: &str, reservation: &Reservation, terms: &Terms, payment: &Payment, settled: Option<Numbers>, now: u64) -> Result<Charged, Trouble> {
+fn commit_held(lock: &Lock, place: &Place, reservation: &Reservation, terms: &Terms, payment: &Payment, settled: Option<Settled>, now: u64) -> Result<Charged, Trouble> {
     let id = reservation.channel;
     if channel_id(&payment.channel) != id {
         return Err(Trouble::NotReserved);
     }
-    let record = reserved(folder, reservation)?;
+    let record = reserved(place, reservation)?;
+    match text(&record.whole, "signature") {
+        Some(it) if it == payment.signature.as_str() => {}
+        _ => return Err(Trouble::OtherPayment),
+    }
+    // What `verify` saw, as `reserve` wrote it, but for what the collector has claimed since. Nobody else changes a channel that is reserved.
+    let before = record.standing.numbers;
+    let Some(least) = before.balance.checked_add(brings(payment)) else { return Err(Trouble::Refused(Refusal::Balance)); };
     let (numbers, synced_at) = match (settled, payment.kind) {
-        (Some(it), Kind::Deposit { .. }) => (it, Some(now)),
-        // The deposit is in the channel, and nobody said how much there is now. So the numbers are stale.
-        (None, Kind::Deposit { .. }) => {
-            let before = record.standing.numbers;
-            (Numbers { balance: before.balance.saturating_add(brings(payment)), ..before }, None)
+        // The deposit is settled, so the channel holds that much, also when the facilitator still reads an older block.
+        (Some(Settled { numbers: it }), Kind::Deposit { .. }) => {
+            let balance = if it.balance > least { it.balance } else { least };
+            (Numbers { balance, ..not_below(it, before.claimed) }, Some(now))
         }
+        // Nobody said how much there is now, so the numbers are stale.
+        (None, Kind::Deposit { .. }) => (Numbers { balance: least, ..before }, None),
         // A voucher changes nothing on the chain.
-        (_, Kind::Voucher) => (record.standing.numbers, record.standing.synced_at),
+        (_, Kind::Voucher) => (before, record.standing.synced_at),
     };
     let total = match charge(record.standing.charged, terms.price, payment.signed, numbers.balance, numbers.claimed) {
         Charge::To(total) => total,
@@ -219,31 +263,37 @@ fn commit_held(lock: &Lock, folder: &str, reservation: &Reservation, terms: &Ter
     members = with_time(members, synced_at);
     members = with(members, "lastRequestTimestamp", number(now));
     members = without(members, "pendingRequest");
-    lock.put(folder, &id, &Json::Obj(members), now)?;
+    lock.put(place, &id, &Json::Obj(members), now)?;
     Ok(Charged { total, numbers })
+}
+
+/// The facilitator's numbers, with no less claimed than the record has. It answers before the lock is taken, so the collector may have
+/// claimed more since, and what is claimed never goes down.
+fn not_below(seen: Numbers, claimed: u64) -> Numbers {
+    if seen.claimed < claimed { Numbers { claimed, ..seen } } else { seen }
 }
 
 /// Ends a reservation and charges nothing. The channel's numbers are stale after it, so the facilitator is asked about the next
 /// payment. A reservation that is not there any more is `NotReserved`, and nothing needs to be done.
 #[unconfined]
-pub fn clear(folder: &str, reservation: &Reservation, now: u64) -> Result<(), Trouble> {
-    let lock = take_if_there(folder, &reservation.channel)?;
-    let out = clear_held(&lock, folder, reservation, now);
+pub fn clear(place: &Place, reservation: &Reservation, now: u64) -> Result<(), Trouble> {
+    let lock = take_if_there(place, &reservation.channel)?;
+    let out = clear_held(&lock, place, reservation, now);
     lock.release();
     out
 }
 
 #[unconfined]
-fn clear_held(lock: &Lock, folder: &str, reservation: &Reservation, now: u64) -> Result<(), Trouble> {
-    let record = reserved(folder, reservation)?;
+fn clear_held(lock: &Lock, place: &Place, reservation: &Reservation, now: u64) -> Result<(), Trouble> {
+    let record = reserved(place, reservation)?;
     let members = without(without(members_of(Some(record)), "pendingRequest"), "onchainSyncedAt");
-    lock.put(folder, &reservation.channel, &Json::Obj(members), now)
+    lock.put(place, &reservation.channel, &Json::Obj(members), now)
 }
 
 /// The record that this reservation is in.
 #[unconfined]
-fn reserved(folder: &str, reservation: &Reservation) -> Result<Record, Trouble> {
-    let Some(record) = load(folder, &reservation.channel)? else { return Err(Trouble::NotReserved); };
+fn reserved(place: &Place, reservation: &Reservation) -> Result<Record, Trouble> {
+    let Some(record) = load(place, &reservation.channel)? else { return Err(Trouble::NotReserved); };
     let is_there = match &record.pending {
         Some(it) => it.id.as_str() == reservation.pending_id.as_str(),
         None => false,
@@ -260,13 +310,25 @@ pub struct Cleared {
 }
 
 /// Ends every reservation, whoever made it and also one that still holds, and marks the numbers of its channel as stale. **Only for the
-/// start of the host**, before it answers anybody and while no other host runs on these files: the collector makes no reservation.
+/// start of the host**, before it answers anybody and while no other host runs on these files.
+///
+/// A record is read first with no lock, and its lock is taken only where there is a reservation. No reservation can come in between:
+/// only a host makes them, this is the only one, and the collector never does. So a lock on any other channel does not hold the start back.
 #[unconfined]
-pub fn clear_all_at_start(folder: &str, now: u64) -> Result<Cleared, Trouble> {
+pub fn clear_all_at_start(place: &Place, now: u64) -> Result<Cleared, Trouble> {
     let mut out = Cleared { cleared: 0, unreadable: Vec::new() };
-    for id in names(folder, ".json")? {
-        let lock = take(folder, &id)?;
-        let did = clear_any_held(&lock, folder, &id, now);
+    for id in names(place, ".json")? {
+        match load(place, &id) {
+            Ok(Some(record)) if record.pending.is_some() => {}
+            Ok(_) => continue,
+            Err(Trouble::Unreadable) => {
+                out.unreadable.push(id);
+                continue;
+            }
+            Err(trouble) => return Err(trouble),
+        }
+        let lock = take(place, &id)?;
+        let did = clear_any_held(&lock, place, &id, now);
         lock.release();
         match did {
             Ok(true) => out.cleared = out.cleared.saturating_add(1),
@@ -279,69 +341,85 @@ pub fn clear_all_at_start(folder: &str, now: u64) -> Result<Cleared, Trouble> {
 }
 
 #[unconfined]
-fn clear_any_held(lock: &Lock, folder: &str, id: &[u8; 32], now: u64) -> Result<bool, Trouble> {
-    let Some(record) = load(folder, id)? else { return Ok(false); };
+fn clear_any_held(lock: &Lock, place: &Place, id: &[u8; 32], now: u64) -> Result<bool, Trouble> {
+    let Some(record) = load(place, id)? else { return Ok(false); };
     if record.pending.is_none() {
         return Ok(false);
     }
     let members = without(without(members_of(Some(record)), "pendingRequest"), "onchainSyncedAt");
-    lock.put(folder, id, &Json::Obj(members), now)?;
+    lock.put(place, id, &Json::Obj(members), now)?;
     Ok(true)
 }
 
-/// Removes each lock that is older than 60 seconds, and gives their channels, for the log. To be called once a minute.
+/// What `sweep` did.
+#[derive(Drop)]
+pub struct Swept {
+    pub removed: Vec<[u8; 32]>,
+    /// Channels with a lock that could not be looked at, or is old and could not be removed.
+    pub failed: Vec<[u8; 32]>,
+}
+
+/// Removes each lock that is older than 60 seconds (`Times`), and gives their channels, for the log. To be called once a minute.
+/// One that can't be removed does not end it. The error is that the folder can't be read.
 ///
 /// A lock's age is what the clock says now less the file's time, so one from the future stays. A lock whose owner is only slow goes too.
 /// rattle/README.md says what becomes of that owner, and what two sweeps at once can do.
 #[unconfined]
-pub fn sweep(folder: &str, now: u64) -> Result<Vec<[u8; 32]>, Trouble> {
-    let mut out: Vec<[u8; 32]> = Vec::new();
-    for id in names(folder, ".json.lock")? {
-        let path = lock_of(folder, &id);
-        let made = match fs::symlink_metadata(path.as_str()) {
-            Ok(it) => match it.modified() {
-                Ok(it) => it,
-                Err(error) => return Err(failed(&error)),
-            },
-            Err(error) if is_absent(&error) => continue,
-            Err(error) => return Err(failed(&error)),
-        };
-        let Ok(made) = made.duration_since(SystemTime::UNIX_EPOCH) else { continue; };
-        let Ok(made) = u64::try_from(made.as_millis()) else { continue; };
-        if now.saturating_sub(made) <= ABANDONED_MS {
-            continue;
-        }
-        match fs::remove_file(path.as_str()) {
-            Ok(()) => out.push(id),
-            Err(error) if is_absent(&error) => {}
-            Err(error) => return Err(failed(&error)),
+pub fn sweep(place: &Place, now: u64) -> Result<Swept, Trouble> {
+    let mut out = Swept { removed: Vec::new(), failed: Vec::new() };
+    for id in names(place, ".json.lock")? {
+        match remove_if_old(lock_of(place, &id).as_str(), place.times.abandoned, now) {
+            Ok(true) => out.removed.push(id),
+            Ok(false) => {}
+            // The others go all the same.
+            Err(_) => out.failed.push(id),
         }
     }
     Ok(out)
 }
 
+/// Removes a lock that is older than `abandoned`. False if it is younger, or was gone already.
+#[unconfined]
+fn remove_if_old(path: &str, abandoned: u64, now: u64) -> io::Result<bool> {
+    let made = match fs::symlink_metadata(path) {
+        Ok(it) => it.modified()?,
+        Err(error) if is_absent(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let Ok(made) = made.duration_since(SystemTime::UNIX_EPOCH) else { return Ok(false); };
+    let Ok(made) = u64::try_from(made.as_millis()) else { return Ok(false); };
+    if now.saturating_sub(made) <= abandoned {
+        return Ok(false);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if is_absent(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 // ---- Names
 
 /// The only way that a channel becomes a path: its 32 bytes, in hex.
-fn path_of(folder: &str, id: &[u8; 32]) -> String {
-    let mut out = folder.to_string();
+fn path_of(place: &Place, id: &[u8; 32]) -> String {
+    let mut out = place.folder.as_str().to_string();
     out.push('/');
     out.push_str(write_id(id).as_str());
     out.push_str(".json");
     out
 }
 
-fn lock_of(folder: &str, id: &[u8; 32]) -> String {
-    let mut out = path_of(folder, id);
+fn lock_of(place: &Place, id: &[u8; 32]) -> String {
+    let mut out = path_of(place, id);
     out.push_str(".lock");
     out
 }
 
 /// The channels that have a file whose name ends like this. None if there is no folder.
 #[unconfined]
-fn names(folder: &str, end: &str) -> Result<Vec<[u8; 32]>, Trouble> {
+fn names(place: &Place, end: &str) -> Result<Vec<[u8; 32]>, Trouble> {
     let mut out: Vec<[u8; 32]> = Vec::new();
-    let entries = match fs::read_dir(folder) {
+    let entries = match fs::read_dir(place.folder.as_str()) {
         Ok(it) => it,
         Err(error) if is_absent(&error) => return Ok(out),
         Err(error) => return Err(failed(&error)),
@@ -509,12 +587,14 @@ struct Lock {
     file: File,
     inode: u64,
     since: Instant,
+    /// How long it is good for, in milliseconds.
+    held: u64,
 }
 
 /// Makes the lock file, as soon as there is none, or gives up after 5 seconds.
 #[unconfined]
-fn take(folder: &str, id: &[u8; 32]) -> Result<Lock, Trouble> {
-    let path = lock_of(folder, id);
+fn take(place: &Place, id: &[u8; 32]) -> Result<Lock, Trouble> {
+    let path = lock_of(place, id);
     let start = clock()?;
     loop {
         // Before the file is made, so that the lock is never younger than this says.
@@ -528,12 +608,12 @@ fn take(folder: &str, id: &[u8; 32]) -> Result<Lock, Trouble> {
                         return Err(failed(&error));
                     }
                 };
-                return Ok(Lock { path, file, inode, since });
+                return Ok(Lock { path, file, inode, since, held: place.times.held });
             }
             Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) => {}
             Err(error) => return Err(failed(&error)),
         }
-        if since.duration_since(start) >= Duration::from_millis(WAIT_MS) {
+        if since.duration_since(start) >= Duration::from_millis(place.times.wait) {
             return Err(Trouble::Locked);
         }
         if let Err(error) = thread::try_sleep(Duration::from_millis(PAUSE_MS)) {
@@ -544,8 +624,8 @@ fn take(folder: &str, id: &[u8; 32]) -> Result<Lock, Trouble> {
 
 /// The same for a channel that must have a record, so if the folder is gone there is no reservation.
 #[unconfined]
-fn take_if_there(folder: &str, id: &[u8; 32]) -> Result<Lock, Trouble> {
-    match take(folder, id) {
+fn take_if_there(place: &Place, id: &[u8; 32]) -> Result<Lock, Trouble> {
+    match take(place, id) {
         Err(Trouble::File(ErrorKind::NotFound)) => Err(Trouble::NotReserved),
         taken => taken,
     }
@@ -556,7 +636,7 @@ impl Lock {
     #[unconfined]
     fn is_held(&self) -> bool {
         let Ok(now) = clock() else { return false; };
-        now.duration_since(self.since) < Duration::from_millis(HELD_MS) && self.is_there()
+        now.duration_since(self.since) < Duration::from_millis(self.held) && self.is_there()
     }
 
     #[unconfined]
@@ -573,12 +653,12 @@ impl Lock {
     /// rename the new record is the one that counts, so a folder that can't be synced is no error: a power cut may then bring back the
     /// old one, and the host loses a price.
     #[unconfined]
-    fn put(&self, folder: &str, id: &[u8; 32], record: &Json, now: u64) -> Result<(), Trouble> {
+    fn put(&self, place: &Place, id: &[u8; 32], record: &Json, now: u64) -> Result<(), Trouble> {
         let mut bytes: Vec<u8> = Vec::new();
         put_indented(record, 0, &mut bytes);
         bytes.push(b'\n');
         // As the library names it, so that nobody takes it for a record. No other call has the same.
-        let mut temporary = folder.to_string();
+        let mut temporary = place.folder.as_str().to_string();
         temporary.push_str("/.");
         temporary.push_str(process::id().to_string().as_str());
         temporary.push('.');
@@ -590,7 +670,7 @@ impl Lock {
         let moved = match written {
             Err(error) => Err(failed(&error)),
             Ok(()) if !self.is_held() => Err(Trouble::Locked),
-            Ok(()) => match fs::rename(temporary.as_str(), path_of(folder, id).as_str()) {
+            Ok(()) => match fs::rename(temporary.as_str(), path_of(place, id).as_str()) {
                 Ok(()) => Ok(()),
                 Err(error) => Err(failed(&error)),
             },
@@ -599,7 +679,7 @@ impl Lock {
             let _ = fs::remove_file(temporary.as_str());
             return moved;
         }
-        if let Ok(folder) = File::open(folder) {
+        if let Ok(folder) = File::open(place.folder.as_str()) {
             let _ = folder.sync_all();
         }
         Ok(())
