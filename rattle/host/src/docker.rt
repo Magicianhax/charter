@@ -257,6 +257,17 @@ pub fn volume_remove(socket: &str, name: &str) -> Result<(), DockerBad> {
     }
 }
 
+// ---- Images
+
+/// Whether there is an image with this name of ours, with the tag `latest`: `Missing` if Docker says that there is none.
+#[unconfined]
+pub fn has_image(socket: &str, name: &str) -> Result<(), DockerBad> {
+    is_named(name)?;
+    let missing = three("No such image: ", name, ":latest");
+    ask(socket, "GET", three("/images/", name, "/json").as_str(), None, ASK_MS, LONGEST, Some(missing))?;
+    Ok(())
+}
+
 // ---- Docker itself
 
 /// Whether Docker is up, as `docker info` says, within 30 seconds in all. `Refused` if it does not speak the version that this host does, and

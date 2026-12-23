@@ -101,6 +101,7 @@ fn step(socket: &str, name: &str, args: &[Json]) -> Result<Json, String> {
             let (c, lease, home) = of_box(settings, has_web, lease, home)?;
             boxed(boxes::create(socket, &lease, home.as_ref(), &c))
         }
+        ("homes", [settings, mib, lanes]) => return crate::ask_disks::lanes(socket, settings, mib, lanes),
         ("seed", [Json::Str(home_id), Json::Str(image)]) => boxed(boxes::seed(socket, home_id.as_str(), image.as_str())),
         _ => return Err(shape()),
     })
@@ -134,7 +135,7 @@ fn boxed(it: Result<(), BoxBad>) -> Json {
     }
 }
 
-fn failed(bad: &str, why: String) -> Json {
+pub fn failed(bad: &str, why: String) -> Json {
     let mut out: Vec<(String, Json)> = Vec::new();
     add(&mut out, "bad", Json::Str(bad.to_string()));
     add(&mut out, "why", Json::Str(why));

@@ -119,14 +119,14 @@ pub fn volume_name(home_id: &str) -> Result<String, BoxBad> {
     Ok(joined("charter-home-", home_id))
 }
 
-fn joined(a: &str, b: &str) -> String {
+pub fn joined(a: &str, b: &str) -> String {
     let mut out = a.to_string();
     out.push_str(b);
     out
 }
 
 /// A name in a folder of the settings, as `path.join` writes it.
-fn below(folder: &str, name: &str) -> String {
+pub fn below(folder: &str, name: &str) -> String {
     let mut out = folder.trim_end_matches('/').to_string();
     out.push('/');
     out.push_str(name);

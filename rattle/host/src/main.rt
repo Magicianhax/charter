@@ -53,6 +53,11 @@ mod ask_boxes;
 mod boxes;
 mod docker;
 
+/// Homes: their disks, and all else of them on the machine.
+mod ask_disks;
+mod disks;
+mod homes;
+
 /// Leases and homes: their rules, their records, and the questions of tests about them.
 mod ask_rules;
 mod kept;
@@ -149,8 +154,17 @@ fn run(test_door: Option<Address>, test_docker: Option<String>) -> String {
         None => docker::SOCKET,
     };
     // Docker may start after this host, so only its own word that it is another version counts here. `docker::ready` asks again.
-    if let Err(DockerBad::Refused(why)) = docker::speaks(socket, VERSION_MS) {
-        return why;
+    let is_up = match docker::speaks(socket, VERSION_MS) {
+        Err(DockerBad::Refused(why)) => return why,
+        said => said.is_ok(),
+    };
+    if is_up && c.home.is_some() {
+        if let Some(why) = disks::missing_image(socket) {
+            let mut line = "charter-host: ".to_string();
+            line.push_str(why.as_str());
+            line.push('\n');
+            let _ = write_all(ERRORS, line.as_bytes());
+        }
     }
     // Nothing uses them yet. A file that can't be read stops the host here, before it answers anyone.
     let _records = match records::Records::open(c.data_dir.as_str(), c.home.is_some()) {

@@ -1,5 +1,5 @@
 //! `charter-host ask`: answers questions about the pure rules, one after another, so that a test can compare them with the
-//! TypeScript host on the same bytes (src/rattle-host/ask.ts). It reads no setting, only `l`, `t` and `O`
+//! TypeScript host on the same bytes (src/rattle-host/ask.ts). It reads no setting, only `l`, `t`, `O` and `D`
 //! open files, and only `0` opens a socket: one for tests, which the program has to be given (main.rt). What a question and an answer
 //! are is in base/src/framed.rt.
 //!
@@ -50,6 +50,7 @@ fn answer(operation: u8, bytes: &[u8], socket: Option<&str>) -> Result<Json, Str
         }
         b'a' => request(bytes),
         b'R' | b'S' | b'N' | b'l' | b't' => crate::ask_rules::answer(operation, bytes),
+        b'D' => crate::ask_disks::answer(bytes),
         b'P' | b'Q' | b'X' | b'O' | b'0' => crate::ask_boxes::answer(operation, bytes, socket),
         _ => Err("op".to_string()),
     }
