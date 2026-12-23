@@ -1,7 +1,7 @@
 //! The questions of `charter-host ask` about leases, homes and their records: `R`, `S`, `N`, `l` and `t` (rattle/README.md, "Questions").
 //! The rules have the names here that they have in TypeScript, so that a test has one name for both.
 
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::thread;
 
 use crate::ask::{count, shape};
@@ -10,7 +10,7 @@ use crate::base::store;
 use crate::kept::{self, HomeRecord};
 use crate::lease::{self, CloseReason, Lease, Refused, Tick};
 use crate::offer::number;
-use crate::records::{Contents, Records};
+use crate::records::{Contents, Records, Unsaved};
 use crate::shapes::{Record, lease_json, read_home, read_lease, reason_name, whole_pairs};
 use crate::sleep::{self, Repeat, Schedule};
 use crate::slots;
@@ -306,11 +306,11 @@ fn done(_: ()) -> Result<(), ()> {
     Ok(())
 }
 
-fn changed(it: io::Result<Result<(), ()>>) -> Json {
+fn changed(it: Result<(), Unsaved<()>>) -> Json {
     word(match it {
-        Ok(Ok(())) => "ok",
-        Ok(Err(())) => "refused",
-        Err(error) => match error.kind() {
+        Ok(()) => "ok",
+        Err(Unsaved::Declined(())) => "refused",
+        Err(Unsaved::Unwritten(error)) => match error.kind() {
             ErrorKind::InvalidInput => "InvalidInput",
             ErrorKind::Unsupported => "Unsupported",
             ErrorKind::NotFound => "NotFound",

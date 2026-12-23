@@ -27,6 +27,15 @@ const LARGE: usize = 16777216;
 /// Between two warnings.
 const DAY_MS: u64 = 86400000;
 
+/// Why `change` saved nothing. The two are one error, so that a caller who writes `?` or `is_ok()` never takes a refusal for a success.
+#[derive(Drop)]
+pub enum Unsaved<E> {
+    /// The function gave this error of its own.
+    Declined(E),
+    /// The files could not be written.
+    Unwritten(io::Error),
+}
+
 /// What the two files hold, in their order.
 #[derive(Drop, Clone)]
 pub struct Contents {
@@ -145,8 +154,8 @@ impl Records {
         f(&held.contents)
     }
 
-    /// Lets the function change the records, saves them, and gives what it gave. **If the function gives an `Err` of its own, nothing is
-    /// saved** and what it changed is dropped: that is `Ok(Err(..))`. An outer `Err` is that of a write.
+    /// Lets the function change the records, saves them, and gives what it gave. **If the function gives an `Err`, nothing is saved** and
+    /// what it changed is dropped: that is `Declined`. `Unwritten` is the error of a write.
     ///
     /// After either nothing changed, but for one case that only a stop of the host can bring out: if the files could not be put back
     /// after a write that failed, `homes.json` may have the change that is not in `leases.json`. The next change that is saved puts
@@ -155,16 +164,18 @@ impl Records {
     /// The homes are written first, so that a paid home is never closed in one file and unpaid in the other. A file whose records did not
     /// change is not written, unless its last write failed: what it holds is then not known.
     #[unconfined]
-    pub fn change<T: Drop, E: Drop, F: FnOnce(&mut Contents) -> Result<T, E> + Unconditional>(&self, f: F) -> io::Result<Result<T, E>> {
+    pub fn change<T: Drop, E: Drop, F: FnOnce(&mut Contents) -> Result<T, E> + Unconditional>(&self, f: F) -> Result<T, Unsaved<E>> {
         let mut held = self.held.lock();
         let mut next = held.contents.clone();
         let given = match f(&mut next) {
             Ok(it) => it,
-            Err(refusal) => return Ok(Err(refusal)),
+            Err(refusal) => return Err(Unsaved::Declined(refusal)),
         };
-        held.save(&next)?;
+        if let Err(error) = held.save(&next) {
+            return Err(Unsaved::Unwritten(error));
+        }
         held.contents = next;
-        Ok(Ok(given))
+        Ok(given)
     }
 
     /// A line for the log and the alerts while a file is over 16 MiB, at most once a day.
