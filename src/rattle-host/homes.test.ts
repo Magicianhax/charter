@@ -4,13 +4,13 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, truncateSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { coreRunsHere } from '../door/test-core.js';
 import { homeDisksFit, freeBytes, pendingGrowthBytes, type HomeRecord } from '../host/homes.js';
 import { askHost, HOST_PROGRAM } from './ask.js';
-import { GIB, Machine, NOW, diskOf, homeEnv, homes, idOf, identity, isFormatted, plant, step } from './disks.js';
+import { GIB, Machine, NOW, diskOf, homeEnv, homes, idOf, identity, isFormatted, plant, step, use } from './disks.js';
 import type { Env } from './boxes.js';
 import type { Asked, Reply, Said } from './fake-docker.js';
 import { startProgram } from './programs.js';
@@ -66,7 +66,7 @@ test('a new home: what each tool is given, and what is there after', { skip }, a
 
   const limits = (memory: number): object => ({ NanoCpus: 1e9, Memory: memory, MemorySwap: memory, PidsLimit: 64, ReadonlyRootfs: true, NetworkMode: 'none', LogConfig: { Type: 'json-file' }, RestartPolicy: { Name: 'no' } });
   const attach = (Mounts: object[]): object => ({ ...limits(268435456), Privileged: true, Mounts: [{ Type: 'bind', Source: '/dev', Target: '/dev' }, ...Mounts] });
-  const [format, first, tie, last, ...more] = m.ran;
+  const [format, first, tie, last, again, ...more] = m.ran;
   assert.equal(more.length, 0);
   const made = format!.HostConfig.Mounts[0]!.Source;
   assert.match(made, new RegExp(`^${folder}/new-[0-9a-f]+$`));
@@ -78,7 +78,7 @@ test('a new home: what each tool is given, and what is there after', { skip }, a
   const root = { Image: 'charter-disk', User: '0', AttachStdout: true, AttachStderr: true };
   assert.deepEqual(first, { ...root, Cmd: LIST, HostConfig: attach([]) });
   assert.deepEqual(tie, { ...root, Cmd: ['losetup', '--find', '--show', '--nooverlap', '/disk/disk.img'], HostConfig: attach([{ Type: 'bind', Source: folder, Target: '/disk' }]) });
-  assert.deepEqual(last, first);
+  assert.deepEqual([last, again], [first, first]);
   assert.equal(m.containers.size, 0);
   // What a stopped host left is found by these: the name of the home, and that of the folder.
   const names = new Set(m.asked.map(({ path }) => /charter-disk-[0-9a-f-]+/.exec(path)?.[0]).filter((name) => name !== undefined));
@@ -159,24 +159,38 @@ test('a disk that comes into the place while another is made stays as it is', { 
   whole(m, env, A);
 });
 
-test('a disk that was left in the folder of an unfinished one is never formatted again', { skip }, async (t) => {
-  // A host that was stopped after it gave a disk its name, and before it took away the first of its two.
-  for (const hasName of [true, false]) {
+test('what a stopped host left of a making goes at the next open, but never the only copy of a disk that was used', { skip }, async (t) => {
+  for (const [hasDisk, left] of [[true, 'second name'], [true, 'unused'], [true, 'half'], [true, 'used'], [false, 'unused'], [false, 'half'], [false, 'used'], [false, 'odd']] as const) {
+    const what = `${hasDisk} ${left}`;
     const { m, env, ask } = await machine(t);
-    const ino = plant(m, env, A);
-    const unfinished = join(diskOf(env, A), '../new-0123456789abcdef');
+    const file = diskOf(env, A);
+    const unfinished = join(file, '../new-0123456789abcdef');
+    const copy = join(unfinished, 'disk.img');
+    plant(m, env, A);
     mkdirSync(unfinished);
-    linkSync(diskOf(env, A), join(unfinished, 'disk.img'));
-    if (!hasName) rmSync(diskOf(env, A));
-    const formats = m.formats.length;
-    // Refused or not, no file that was formatted is formatted.
-    await ask('make', A);
-    await ask('ensure', A, NOW);
-    assert.deepEqual(m.twice, []);
-    ok(await ask('ensure', A, NOW));
+    if (left === 'second name') linkSync(file, copy);
+    else if (left === 'odd') mkdirSync(copy);
+    else if (left === 'half') { closeSync(openSync(copy, 'w')); truncateSync(copy, GIB); }
+    else {
+      renameSync(file, copy);
+      if (left === 'used') use(copy);
+      plant(m, env, A);
+    }
+    if (!hasDisk) rmSync(file);
+    const [ino, old, formats] = [hasDisk ? statSync(file).ino : 0, statSync(copy).ino, m.formats.length];
+    const said = await ask('ensure', A, NOW);
+    assert.deepEqual(m.twice, [], what);
+    const isKept = left === 'used' || left === 'odd';
+    assert.equal(existsSync(copy), isKept, what);
+    if (isKept) assert.equal(statSync(copy).ino, old, what);
+    if (!hasDisk && isKept) {
+      bad(said, 'disk_missing', new RegExp(`${A}.*new-0123456789abcdef`));
+      assert.deepEqual([existsSync(file), m.formats.length, m.loops, recordsOf(env)], [false, formats, [], []]);
+      continue;
+    }
+    ok(said);
     whole(m, env, A);
-    assert.deepEqual([statSync(diskOf(env, A)).ino === ino, m.formats.length - formats], hasName ? [true, 0] : [false, 1]);
-    assert.equal(existsSync(unfinished), hasName);
+    if (hasDisk) assert.deepEqual([statSync(file).ino, m.formats.length], [ino, formats], what);
   }
 });
 
@@ -612,21 +626,169 @@ test('a listed difference: when its record can\'t be saved, the other host leave
   assert.deepEqual([ours, theirs, existsSync(diskOf(env, A)), m.loops.length, m.volumes.size], [[false, 0, 0], 'failed', true, 1, 1]);
 });
 
-test('a listed difference: a root home whose disk had to be made again is seeded again', { skip }, async (t) => {
+/** A record of a home that was paid for, and is closed. */
+const paid = (id: string, more: object = {}): object => ({ homeId: id, port: 22005, createdAt: 5, paidOnce: true, lastClosedAt: 7, shortHold: true, ...more });
+const records = (dir: string, ...them: object[]): void => writeFileSync(join(dir, 'homes.json'), JSON.stringify(them));
+/** The first lease of a home, which runs. Its home's record says that it was paid once only when this lease has closed. */
+const running = (dir: string, id: string, paidIntervals: number, state = 'running'): void => writeFileSync(join(dir, 'leases.json'), JSON.stringify([{
+  id: 'ab'.repeat(16), offerId: 'offer-1', job: { image: 'charter-home', args: {} }, state, createdAt: 5, bootedAt: 6, startedAt: 6, paidIntervals, paidThrough: 8, tickPrice: '7000', homeId: id, access: null,
+}]));
+
+test('a listed difference: a paid home whose disk is not there gets no new one, where the other host makes an empty disk', { skip }, async (t) => {
+  for (const isFirstLease of [false, true]) for (const gone of ['homes folder', 'its content', 'home', 'disk']) {
+    const { m, env, dir, ask } = await machine(t);
+    const homesDir = env.CHARTER_HOME_DIR!;
+    ok(await ask('ensure', A, NOW));
+    if (isFirstLease) running(dir, A, 1);
+    else records(dir, paid(A));
+    const ino = statSync(diskOf(env, A)).ino;
+    m.reboot();
+    const before = [readFileSync(join(dir, 'homes.json'), 'utf8'), JSON.stringify([...m.volumes])];
+    const away = join(dir, 'away');
+    const at = gone === 'home' ? join(homesDir, A) : gone === 'disk' ? diskOf(env, A) : homesDir;
+    renameSync(at, away);
+    if (gone === 'its content') mkdirSync(homesDir);
+    const [there, calls, formats] = [tree(dir), m.asked.length, m.formats.length];
+    bad(await ask('ensure', A, NOW), 'disk_missing', new RegExp(`${A}.*${homesDir}`));
+    // Nor is it removed, since its disk may only be out of sight.
+    bad(await ask('remove', A, true), 'disk_missing', new RegExp(`${A}.*${homesDir}`));
+    if (gone !== 'disk') bad(await ask('paidThrough', A, 5), 'boot_failed', /./);
+    // Another home would make the folder that this one's disk should be in.
+    if (gone === 'homes folder') bad(await ask('ensure', B, NOW), 'disk_missing', new RegExp(`${B}.*${homesDir}`));
+    assert.deepEqual([tree(dir), m.asked.length, m.formats.length], [there, calls, formats], gone);
+    assert.deepEqual([readFileSync(join(dir, 'homes.json'), 'utf8'), JSON.stringify([...m.volumes])], before);
+    // It is there again.
+    if (gone === 'its content') rmSync(homesDir, { recursive: true });
+    renameSync(away, at);
+    ok(await ask('ensure', A, NOW));
+    whole(m, env, A);
+    assert.equal(statSync(diskOf(env, A)).ino, ino);
+    if (gone !== 'home') continue;
+    rmSync(at, { recursive: true });
+    await m.theirs(env).runner.ensureHome(A);
+    assert.equal(m.formats.length, formats + 1);
+  }
+});
+
+test('a home that nobody paid for gets a new disk if it has none, and so does one whose record is gone', { skip }, async (t) => {
+  const { m, env, dir, ask } = await machine(t);
+  // Leases that say nothing of a home that is there now: unpaid, or closed.
+  for (const [n, state] of [[0, 'running'], [3, 'closed']] as const) {
+    ok(await ask('ensure', A, NOW));
+    running(dir, A, n, state);
+    if (state === 'closed') writeFileSync(join(dir, 'homes.json'), '[]');
+    m.reboot();
+    rmSync(env.CHARTER_HOME_DIR!, { recursive: true });
+    ok(await ask('ensure', A, NOW));
+    whole(m, env, A);
+  }
+  // Its removal needs no disk, but it does need the folder of the homes.
+  rmSync(join(env.CHARTER_HOME_DIR!, A), { recursive: true });
+  m.reboot();
+  renameSync(env.CHARTER_HOME_DIR!, join(dir, 'away'));
+  bad(await ask('remove', A, true), 'disk_missing', new RegExp(A));
+  assert.equal(recordsOf(env).length, 1);
+  renameSync(join(dir, 'away'), env.CHARTER_HOME_DIR!);
+  assert.equal(ok(await ask('remove', A, true)), true);
+  nothing(m, env, A, 'unpaid');
+});
+
+test('a removal of a paid home that was cut off is finished, and only that one goes without its disk', { skip: skip || (process.getuid?.() === 0 && 'root may delete everything') }, async (t) => {
+  const { m, env, dir, ask } = await machine(t);
+  ok(await ask('ensure', A, NOW));
+  const record = paid(A);
+  records(dir, record);
+  // A folder that can't be emptied.
+  const stuck = join(env.CHARTER_HOME_DIR!, A, 'charter');
+  chmodSync(stuck, 0o500);
+  bad(await ask('remove', A, true), 'boot_failed', /folder of the home/);
+  chmodSync(stuck, 0o700);
+  assert.deepEqual(recordsOf(env), [{ ...record, removing: 7 }]);
+  // The host in TypeScript reads that, and keeps it.
+  if (existsSync(diskOf(env, A))) rmSync(diskOf(env, A));
+  bad(await ask('ensure', A, NOW), 'disk_missing', new RegExp(A));
+  assert.equal(ok(await ask('remove', A, true)), true);
+  nothing(m, env, A, 'cut off');
+
+  // All of the folder is gone, but not the record.
+  mkdirSync(env.CHARTER_HOME_DIR!, { recursive: true });
+  records(dir, paid(A, { removing: 7 }));
+  assert.equal(ok(await ask('remove', A, true)), true);
+  assert.deepEqual(recordsOf(env), []);
+  // It was opened and closed again since, by a host that does not know the member: it says nothing any more.
+  records(dir, paid(A, { lastClosedAt: 9, removing: 7 }));
+  bad(await ask('remove', A, true), 'disk_missing', new RegExp(A));
+  // Neither does it once the home is open again here.
+  plant(m, env, A);
+  records(dir, paid(A, { removing: 7 }));
+  assert.deepEqual(await m.theirs(env).runner.ensureHome(A), paid(A, { removing: 7 }));
+  assert.deepEqual(ok(await ask('ensure', A, NOW)), record);
+  assert.deepEqual(recordsOf(env), [record]);
+});
+
+test('a home that may not go any more once its disk is let go keeps the disk', { skip }, async (t) => {
+  const { m, env, dir, ask } = await machine(t);
+  ok(await ask('ensure', A, NOW));
+  const from = m.asked.length;
+  m.before = async (it, at) => {
+    if (at <= from || m.loops.length > 0 || existsSync(join(dir, 'now'))) return undefined;
+    writeFileSync(join(dir, 'now'), '');
+    await new Promise((r) => setTimeout(r, 300));
+    return undefined;
+  };
+  const [removed] = await homes(m.socket, env, [[['remove', A, 'unpaid']], [['until', join(dir, 'now')], ['paid', A]]]);
+  assert.equal(ok(removed![0]!), false);
+  assert.ok(isFormatted(diskOf(env, A)));
+  assert.equal(recordsOf(env).length, 1);
+  ok(await ask('ensure', A, NOW));
+  whole(m, env, A);
+});
+
+test('a device that stops being the disk\'s own while the volume is made stops the open', { skip }, async (t) => {
+  for (const isNew of [true, false]) for (const [change, why] of [
+    [(m: Machine) => { m.loops[0]!.ino += 1_000_000; }, /attached 0 times/],
+    [(m: Machine) => { m.loops[0]!.name = '/dev/loop9'; }, /\/dev\/loop9.*\/dev\/loop0/],
+  ] as const) {
+    const { m, env, ask } = await machine(t);
+    if (!isNew) { ok(await ask('ensure', A, NOW)); m.volumes.clear(); }
+    let isDone = false;
+    m.before = ({ path }) => { if (path.endsWith('/volumes/create')) { isDone = true; change(m); } return undefined; };
+    bad(await ask('ensure', A, NOW), 'boot_failed', why);
+    assert.ok(isDone);
+    if (!isNew) assert.ok(isFormatted(diskOf(env, A)));
+  }
+});
+
+test('the list of system folders on a disk is empty before a new disk is made', { skip }, async (t) => {
   const { m, env, dir, ask } = await machine(t, { CHARTER_HOME_ROOT: '1' });
-  const record = { homeId: A, port: 22005, createdAt: 5, paidOnce: true, layout: 2, sys: ['charter-home'] };
-  writeFileSync(join(dir, 'homes.json'), JSON.stringify([record]));
-  const { sys: _, ...rest } = record;
+  const { sys: _, ...rest } = { homeId: A, port: 22005, createdAt: 5, paidOnce: false, layout: 2, sys: ['charter-home'] };
+  records(dir, { ...rest, sys: ['charter-home'] });
+  const seen: HomeRecord[][] = [];
+  m.before = () => { seen.push(recordsOf(env)); return undefined; };
   assert.deepEqual(ok(await ask('ensure', A, NOW)), rest);
   whole(m, env, A);
+  assert.deepEqual(seen[0], [rest]);
   // Not when the disk is there.
-  writeFileSync(join(dir, 'homes.json'), JSON.stringify([record]));
-  assert.deepEqual([ok(await ask('ensure', A, NOW)), await m.theirs(env).runner.ensureHome(A)], [record, record]);
+  records(dir, { ...rest, sys: ['charter-home'] });
+  assert.deepEqual(ok(await ask('ensure', A, NOW)), { ...rest, sys: ['charter-home'] });
+});
+
+test('after a failure only the disk that this open made is taken away', { skip }, async (t) => {
+  const { m, env, ask } = await machine(t);
+  let planted = 0;
+  m.before = ({ path }) => {
+    if (!path.endsWith('/volumes/create')) return undefined;
+    rmSync(diskOf(env, A));
+    planted = plant(m, env, A);
+    return { status: 500, json: { message: 'no' } };
+  };
+  bad(await ask('ensure', A, NOW), 'boot_failed', /another disk/);
+  assert.equal(statSync(diskOf(env, A)).ino, planted);
 });
 
 test('the layout of a home that has a record stays, whatever the setting says now', { skip }, async (t) => {
   const { m, dir, ask } = await machine(t, { CHARTER_HOME_ROOT: '1' });
-  writeFileSync(join(dir, 'homes.json'), JSON.stringify([{ homeId: A, port: 22005, createdAt: 5, paidOnce: true }]));
+  writeFileSync(join(dir, 'homes.json'), JSON.stringify([{ homeId: A, port: 22005, createdAt: 5, paidOnce: false }]));
   ok(await ask('ensure', A, NOW));
   assert.equal(m.formats[0]!.args.at(-1), 'root_owner=10001:10001');
 });

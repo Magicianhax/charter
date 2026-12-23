@@ -61,6 +61,8 @@ pub enum BoxCode {
     NoBoot,
     /// No room for a new home's disk.
     NoDisk,
+    /// The disk of a home that was paid for is not where it should be. The door does not know this code: a route says `boot_failed`.
+    DiskMissing,
     /// Docker did not answer: nothing can be said of any box.
     NoDocker,
 }
@@ -81,6 +83,7 @@ pub fn code_name(code: BoxCode) -> &'static str {
         BoxCode::BadOutput => "bad_output",
         BoxCode::NoBoot => "boot_failed",
         BoxCode::NoDisk => "no_disk",
+        BoxCode::DiskMissing => "disk_missing",
         BoxCode::NoDocker => "docker_unavailable",
     }
 }

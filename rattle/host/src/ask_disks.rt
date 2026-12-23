@@ -13,7 +13,7 @@ use crate::config::{Config, digits};
 use crate::disks;
 use crate::homes::{self, Homes};
 use crate::offer::add;
-use crate::records::{Records, Unsaved};
+use crate::records::{Contents, Records, Unsaved};
 use crate::shapes::{Record, access_json};
 
 #[unconfined]
@@ -97,8 +97,8 @@ fn step(socket: &str, c: &Config, homes: &Homes, records: &Records, it: &Json) -
     let yes = |()| Json::Bool(true);
     Ok(match (name, rest) {
         ("ensure", Some(now)) => homes.ensure(socket, records, c, id, count(now)?).map(|it| it.json().unwrap_or(Json::Null)),
-        ("remove", Some(Json::Bool(may_go))) => homes.remove(socket, records, c, id, |_| *may_go).map(Json::Bool),
-        ("remove", Some(Json::Str(_))) => homes.remove(socket, records, c, id, |r| match r.home(id) {
+        ("remove", Some(Json::Bool(may_go))) => homes.remove(socket, records, c, id, |_: &Contents| *may_go).map(Json::Bool),
+        ("remove", Some(Json::Str(_))) => homes.remove(socket, records, c, id, |r: &Contents| match r.home(id) {
             Some(home) => !home.paid_once,
             None => true,
         }).map(Json::Bool),
@@ -110,7 +110,7 @@ fn step(socket: &str, c: &Config, homes: &Homes, records: &Records, it: &Json) -
             if let Ok(folder) = disks::folder_of(it.dir.as_str(), id) {
                 let _ = std::fs::create_dir_all(folder);
             }
-            homes.make_disk(socket, it, id, it.is_root).map(yes)
+            homes.make_disk(socket, it, id, it.is_root).map(|_| Json::Bool(true))
         }
         ("attach", None) => {
             let Some(it) = &c.home else { return Err(shape()); };

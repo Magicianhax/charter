@@ -1778,6 +1778,23 @@ docker volume inspect -f '{{index .Options "device"}}' charter-home-<home id>   
 that the first line above names with `sudo losetup -d <device>`, and check that the line then prints nothing. The next open attaches the disk once. Never use `losetup -D`,
 which lets go of every home's disk.
 
+**`disk_missing` in the log** names a home and the folder where its disk should be. The home was paid for, and its disk is not there. The host makes no new disk and keeps the record. In this order:
+
+1. Is the folder the right one, and mounted? `findmnt -T <homes folder>`, `ls <homes folder>`, and `CHARTER_HOME_DIR` in the host's env file. After a mount or a change of the setting, restart the host.
+   If all homes are missing at once, it is this.
+2. Is the disk somewhere else? Look for `<homes folder>/<home id>/new-*/disk.img`, which the log names if it is there, and on other file systems for a file of the same size. With the host stopped, move
+   it to `<homes folder>/<home id>/disk.img`. If a loop device still has a deleted `disk.img` (`losetup -a` shows `(deleted)`), do not detach it: it is the last copy. Copy it with `dd` to a new file first.
+3. **Only if the disk is really gone**, the renter's files are lost. Tell the renter. No live lease may be on the home. Stop the host, take the record out of `homes.json`, and start the host. The next open with the same keys
+   makes a new, empty home:
+
+```sh
+cp homes.json homes.json.before
+jq 'map(select(.homeId != "<home id>"))' homes.json.before > homes.json.new && chmod 600 homes.json.new && mv homes.json.new homes.json
+docker volume rm charter-home-<home id>
+```
+
+The hourly removal says `disk_missing` too, for a home past its hold. Do the same.
+
 ## The Rattle host
 
 `charter-rattle-hel1`, 2.30.148.119: 12 shared CPUs, 24 GB of memory, 40 GB of swap, 451 GB of disk, Ubuntu 24.04. Log in

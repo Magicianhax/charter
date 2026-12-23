@@ -45,6 +45,16 @@ export function isFormatted(path: string): boolean {
   return two.readUInt16LE(0) === 0xef53;
 }
 
+/** Writes what Linux does when it mounts a file system: the time, and how often. */
+export function use(path: string): void {
+  const [fd, bytes] = [openSync(path, 'r+'), Buffer.alloc(10)];
+  bytes.writeUInt32LE(1_700_000_000, 0);
+  bytes.writeUInt16LE(1, 8);
+  writeSync(fd, bytes, 0, 4, 1024 + 44);
+  writeSync(fd, bytes, 8, 2, 1024 + 52);
+  closeSync(fd);
+}
+
 /** A machine with loop devices, volumes and Docker, as far as the disks of homes need one. The files are real, and the devices are a list. */
 export class Machine {
   loops: Loop[] = [];

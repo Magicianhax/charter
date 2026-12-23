@@ -659,17 +659,24 @@ or `charter-disk-<home>-<time>` for `mkfs.ext4`. Each has no network, a read-onl
 - **A device is known by the device and inode number of the file behind it.** A path says nothing: `losetup` shows the one that its container saw, which is
   `/disk.img` for every home. Nor does the device's own number, which goes to another file after a restart of the machine.
 - **Before each start of a box, `Homes::ensure` looks where the disk is now**, and makes the volume again if it is on another device. If a box has that
-  volume, the open fails.
+  volume, the open fails. Once the volume is there, it looks a second time whether the disk is on that device.
+- **A home that was paid for never gets a new disk.** It was if its record has `paidOnce`, or a live lease on it has a paid interval, since `paidOnce` is written only when the first paid
+  lease closes. If its disk is not there, that is `disk_missing`, and nothing is made or removed: the disk may only be out of sight. A removal writes `removing` in the record of a paid home, with the
+  value of `lastClosedAt` or 0, before it deletes anything of its folder. So one that was cut off is told from a disk out of sight, and is finished. Another value than `lastClosedAt` says nothing.
 
 | What | TypeScript | Here |
 |---|---|---|
-| A stop of the host, or of the machine, while a disk is made | Leaves a `disk.img` that has no file system, or half of one. The next open takes it for a disk, and the home does not start. Neither does it here with such a file: nothing here formats a `disk.img` | Leaves a folder `new-<time>`, which the next open of that home removes |
+| A stop of the host, or of the machine, while a disk is made | Leaves a `disk.img` that has no file system, or half of one. The next open takes it for a disk, and the home does not start. Neither does it here with such a file: nothing here formats a `disk.img` | Leaves a folder `new-<time>`, which the next open of that home removes, unless the file in it was ever mounted and is not `disk.img` as well |
+| A paid home whose disk is not there, as when `CHARTER_HOME_DIR` is not mounted yet or names another folder | An open makes an empty disk, and the folder of the homes too. A removal deletes the record | `disk_missing`, with the home and the folder in the log. Nothing is made, and the record stays. While any home is paid for, a missing folder of the homes is not made for a new home either (`docs/ops.md`) |
+| A removal, when the folder of the homes is not there | The record is deleted | `disk_missing`, also for a home that nobody paid for |
+| The paid time of a home whose folder is not there | The folder is made | `boot_failed` |
+| The member `removing` of a home's record | Not known. It is kept, and changes nothing | Read as above, and taken out when the home is opened |
 | A disk attached twice | Takes the first device in the list | `boot_failed` with the reason, until all but one are detached (`docs/ops.md`) |
 | A device that is read-only, shows a part of the file, or goes when its last user does | Used | `boot_failed` with the reason |
 | A home that is to be removed while a box has its volume, or something has its device | The errors are passed over and the disk is deleted. Its space comes back when the last user is gone | Not removed. Disk and record stay, and the next removal tries again |
 | A homes folder that can't be read | Other disks count as 0 when it is asked what fits | No new disk is made |
 | A record that can't be saved when a home is made | The error is passed on. The new disk, its device and its volume stay | They are removed, or the error ends with `its new disk is left` |
-| A root home whose disk had to be made again | Its record still says which system folders were copied, so they are missing | That list is emptied, and they are copied again |
+| A root home that nobody paid for, whose disk had to be made again | Its record still says which system folders were copied, so they are missing | That list is emptied before the disk is made, and they are copied again |
 | `mkfs.ext4` and `losetup` | The machine's own, `losetup` with `sudo`, with no time limit | Those in `charter-disk`. Without that image the host says so at start and goes on, and no home can be made, opened or removed. Another version of `mkfs.ext4` may turn on other features of ext4: that of Debian trixie adds `orphan_file` and `metadata_csum_seed` to what Ubuntu 24.04 has. Linux 6.8 mounts both |
 | Onion addresses | Made if they are on | Never made, and the settings for them are refused, above. An `onion` that a lease's record has is kept |
 
@@ -769,7 +776,8 @@ docker run --rm --init --user 0:0 -v /var/run/docker.sock:/var/run/docker.sock -
 `disks.test.ts` makes real loop devices, and so is for the Rattle server only. It runs with the same line, but for two things. It needs the image of `jobs/disk` under the name
 `charter-stage3-t8-disk` and no other, and `TMPDIR` has to be a folder under `/root/charter-stage3`. Its disks have 64 MiB. `real-disks.ts` stands between
 the hosts and Docker: it gives containers and volumes names of the run, and lets a device be mounted or detached only if the file behind it has the inode of a file in
-the test's own folder. The TypeScript host's `sudo losetup` and `mkfs.ext4` go through it too. If something can't be cleaned up, the test fails and says what is left.
+the test's own folder at that moment. Of `losetup` it passes the few commands that a home needs, word for word, and never `-D`. `real-disks.test.ts` tests that on a stand-in, with no Docker: run it
+first after a change to `real-disks.ts`, since that server may have renters' disks. The TypeScript host's `sudo losetup` and `mkfs.ext4` go through it too. If something can't be cleaned up, the test fails and says what is left.
 
 `src/rattle-base/built.test.ts` fails when anything here but this file, or either of the two files from `core/`, changed and `bin/` did not.
 

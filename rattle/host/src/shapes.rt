@@ -371,6 +371,7 @@ pub fn read_home(v: Json) -> Result<HomeRecord, String> {
         paid_ms: count(&mut from, "paidMs")?,
         is_root,
         sys,
+        removing: count(&mut from, "removing")?,
         other: from,
     })
 }
@@ -563,6 +564,7 @@ pub fn home_json(home: &HomeRecord) -> Option<Json> {
     if let Some(images) = &home.sys {
         add(&mut out, "sys", crate::offer::texts(images.as_slice()));
     }
+    add_number(&mut out, "removing", home.removing)?;
     Some(with_other(out, &home.other))
 }
 

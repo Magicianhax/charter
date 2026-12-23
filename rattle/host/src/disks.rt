@@ -6,6 +6,7 @@
 //! **A disk is never formatted twice.** `make` formats a file that it has just made itself, in a folder that it has just made itself, and only
 //! then gives the file the name `disk.img`, by a link, which is refused if there is such a file. mkfs is only ever given that new folder. So
 //! no retry, no crash and no second host can bring it to a file that was a disk before, and a `disk.img` of this host is a whole one.
+//! What a stopped host left of a making is deleted, unless it is the only copy of a disk that was ever mounted.
 //!
 //! **A device is known by the device and inode number of the file behind it**, and never by a path, which losetup shows as its
 //! container saw it, nor by its own number, which goes to another file once it is free.
@@ -14,7 +15,7 @@
 //! stand-in (src/rattle-host/homes.test.ts) and with real devices (disks.test.ts).
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::linux;
 use std::os::unix::fs::MetadataExt;
@@ -108,15 +109,32 @@ pub fn is_there(homes: &str, home_id: &str) -> Result<bool, BoxBad> {
 
 /// Which file it is, for as long as it is there or a device has it.
 #[derive(Clone, Copy)]
-struct Identity {
+pub struct Identity {
     device: u64,
     inode: u64,
 }
 
+/// Whether the disk of a home is this very file.
+#[unconfined]
+pub fn is_it(homes: &str, home_id: &str, file: Identity) -> bool {
+    match identity(homes, home_id) {
+        Ok(Some(it)) => is_same(it, file),
+        _ => false,
+    }
+}
+
+fn is_same(a: Identity, b: Identity) -> bool {
+    a.device == b.device && a.inode == b.inode
+}
+
 #[unconfined]
 fn identity(homes: &str, home_id: &str) -> Result<Option<Identity>, BoxBad> {
-    let path = below(folder_of(homes, home_id)?.as_str(), DISK);
-    match fs::symlink_metadata(path.as_str()) {
+    identity_at(below(folder_of(homes, home_id)?.as_str(), DISK).as_str())
+}
+
+#[unconfined]
+fn identity_at(path: &str) -> Result<Option<Identity>, BoxBad> {
+    match fs::symlink_metadata(path) {
         Ok(about) if about.is_file() => Ok(Some(Identity { device: about.dev(), inode: about.ino() })),
         Ok(_) => Err(bad(BoxCode::NoBoot, "disk.img is not a file")),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound) => Ok(None),
@@ -125,14 +143,19 @@ fn identity(homes: &str, home_id: &str) -> Result<Option<Identity>, BoxBad> {
 }
 
 /// Makes the disk of a home, whose folder is there: `bytes` long, with a file system whose top folder is `owner`'s (`<user>:<group>`). It is
-/// an error if there is one. After any error there is no `disk.img` that was not there before.
+/// an error if there is one. After any error there is no `disk.img` that was not there before. It gives the file that it made.
 #[unconfined]
-pub fn make(socket: &str, homes: &str, home_id: &str, bytes: u64, owner: &str) -> Result<(), BoxBad> {
+pub fn make(socket: &str, homes: &str, home_id: &str, bytes: u64, owner: &str) -> Result<Identity, BoxBad> {
     let folder = folder_of(homes, home_id)?;
     if is_there(homes, home_id)? {
         return Err(bad(BoxCode::NoBoot, "there is a disk already"));
     }
-    clear_unfinished(socket, folder.as_str(), home_id)?;
+    if let Some(left) = clear_unfinished(socket, homes, home_id)? {
+        let mut why = joined("home ", home_id);
+        why.push_str(" has no disk.img, but a disk that may have been used is in ");
+        why.push_str(left.as_str());
+        return Err(BoxBad { code: BoxCode::DiskMissing, why });
+    }
     let moment = moment();
     let unfinished = below(folder.as_str(), joined(UNFINISHED, moment.as_str()).as_str());
     // Not one that is there.
@@ -146,7 +169,7 @@ pub fn make(socket: &str, homes: &str, home_id: &str, bytes: u64, owner: &str) -
 }
 
 #[unconfined]
-fn make_in(socket: &str, unfinished: &str, folder: &str, container: &str, bytes: u64, owner: &str) -> Result<(), BoxBad> {
+fn make_in(socket: &str, unfinished: &str, folder: &str, container: &str, bytes: u64, owner: &str) -> Result<Identity, BoxBad> {
     let failed = |what: &str| bad(BoxCode::NoBoot, what);
     let path = below(unfinished, DISK);
     let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(path.as_str()) else {
@@ -174,16 +197,24 @@ fn make_in(socket: &str, unfinished: &str, folder: &str, container: &str, bytes:
         Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) => return Err(failed("there is a disk already")),
         Err(_) => return Err(failed("can't give the new disk its name")),
     }
-    let is_kept = match File::open(folder) {
-        Ok(mut it) => it.sync_all().is_ok(),
-        Err(_) => false,
-    };
-    if !is_kept {
-        // It is the one that was linked just now, and nobody has it yet.
-        let _ = fs::remove_file(disk.as_str());
+    let made = Identity { device: about.dev(), inode: about.ino() };
+    if !sync_folder(folder) {
+        // Nobody has it yet, if it is the one that was linked just now.
+        if matches!(identity_at(disk.as_str()), Ok(Some(it)) if is_same(it, made)) {
+            let _ = fs::remove_file(disk.as_str());
+        }
         return Err(failed("can't write the folder of the new disk"));
     }
-    Ok(())
+    Ok(made)
+}
+
+/// Puts on the disk of the machine which names are in a folder. False if that failed.
+#[unconfined]
+pub fn sync_folder(folder: &str) -> bool {
+    match File::open(folder) {
+        Ok(mut it) => it.sync_all().is_ok(),
+        Err(_) => false,
+    }
 }
 
 /// The container that formats in the folder of this moment. It has a name of its own, so that no other call can start or stop it by mistake.
@@ -194,12 +225,18 @@ fn maker(home_id: &str, moment: &str) -> String {
     out
 }
 
-/// Takes away the folders in which a host that was stopped was making a disk, each after its container, which may still be at it. What is in one was
-/// never used, or has the name `disk.img` as well.
+/// Takes away the folders in which a host that was stopped was making a disk, each after its container, which may still be at it.
+///
+/// The file in one is a half-made disk, or a whole one that never got its name, or `disk.img` itself by a second name. All of these
+/// may go. But if `disk.img` was lost since, that second name is the only one of a disk that a renter may have used. So a file stays, with its folder, if it
+/// is not `disk.img` and was ever mounted, or if that can't be told. It gives the folder of one that stays.
 #[unconfined]
-fn clear_unfinished(socket: &str, folder: &str, home_id: &str) -> Result<(), BoxBad> {
+pub fn clear_unfinished(socket: &str, homes: &str, home_id: &str) -> Result<Option<String>, BoxBad> {
     let failed = || bad(BoxCode::NoBoot, "can't clear the folder of the home");
-    let Ok(entries) = fs::read_dir(folder) else { return Err(failed()); };
+    let folder = folder_of(homes, home_id)?;
+    let disk = identity(homes, home_id)?;
+    let mut left = None;
+    let Ok(entries) = fs::read_dir(folder.as_str()) else { return Err(failed()); };
     for entry in entries {
         let Ok(entry) = entry else { return Err(failed()); };
         let name = entry.file_name();
@@ -211,9 +248,37 @@ fn clear_unfinished(socket: &str, folder: &str, home_id: &str) -> Result<(), Box
         if let Err(from) = docker::remove(socket, maker(home_id, moment).as_str()) {
             return Err(no_boot("clear", from));
         }
-        let _ = fs::remove_dir_all(entry.path());
+        let unfinished = below(folder.as_str(), joined(UNFINISHED, moment).as_str());
+        let path = below(unfinished.as_str(), DISK);
+        let may_go = match (identity_at(path.as_str()), disk) {
+            (Ok(None), _) => true,
+            (Ok(Some(it)), Some(disk)) if is_same(it, disk) => true,
+            (Ok(Some(_)), _) => matches!(was_mounted(path.as_str()), Ok(false)),
+            (Err(_), _) => false,
+        };
+        if may_go {
+            let _ = fs::remove_dir_all(unfinished.as_str());
+        } else {
+            left = Some(unfinished);
+        }
     }
-    Ok(())
+    Ok(left)
+}
+
+/// Whether Linux ever mounted the file system in this file to write to it: it then puts down the time and counts it, and mkfs leaves both 0. A file that
+/// has no file system was never a disk.
+#[unconfined]
+fn was_mounted(path: &str) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(1024))?;
+    let mut block = [0; 64];
+    file.read_exact(&mut block)?;
+    // s_mtime, s_mnt_count and s_magic of `struct ext4_super_block`.
+    let (time, count, magic) = (block.as_slice().get(44..48), block.as_slice().get(52..54), block.as_slice().get(56..58));
+    if magic != Some(&[0x53, 0xef]) {
+        return Ok(false);
+    }
+    Ok(time != Some(&[0, 0, 0, 0]) || count != Some(&[0, 0]))
 }
 
 /// The time in nanoseconds, in hex, for a name that no other has. What is made with it is made only if there is none of the name.
@@ -240,6 +305,27 @@ pub fn attach(socket: &str, homes: &str, home_id: &str) -> Result<Device, BoxBad
         run(socket, home_id, &["losetup", "--find", "--show", "--nooverlap", "/disk/disk.img"], Rights::All(Some(folder.as_str())))?;
         found = devices_of(socket, home_id, file)?;
     }
+    whole(found)
+}
+
+/// Stops unless the disk of a home is on this device now, and as it should be. A device may have been let go, and its number given to
+/// another disk, since `attach` looked.
+#[unconfined]
+pub fn check(socket: &str, homes: &str, home_id: &str, device: &Device) -> Result<(), BoxBad> {
+    let Some(file) = identity(homes, home_id)? else { return Err(bad(BoxCode::NoBoot, "there is no disk")); };
+    let now = whole(devices_of(socket, home_id, file)?)?;
+    if now.name.as_str() == device.name.as_str() {
+        return Ok(());
+    }
+    let mut why = "the disk is on ".to_string();
+    why.push_str(now.name.as_str());
+    why.push_str(", and its volume on ");
+    why.push_str(device.name.as_str());
+    Err(bad(BoxCode::NoBoot, why.as_str()))
+}
+
+/// The one device of a list, if it is for the whole file, to read and to write, and stays.
+fn whole(mut found: Vec<Loop>) -> Result<Device, BoxBad> {
     let count = found.len();
     let (Some(it), None) = (found.pop(), found.pop()) else {
         let mut why = "the disk is attached ".to_string();
