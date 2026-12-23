@@ -492,8 +492,8 @@ short numbers takes many times its length. 64 MiB of the line `1` took 1,600 MiB
 ## charter-host
 
 The host in Rattle, being built. **Nothing runs it yet**: the host that runs is `src/host/main.ts`. It reads the same env file, so
-that one can take the place of the other. So far it answers `GET /v1/offer` and `GET /v1/health`, and judges whether a request to a route of
-a lease came from the door. It has no leases, so the door gets 404 `not_found` there. `POST /v1/leases`, which opens one, is not there yet
+that one can take the place of the other, and the same `leases.json` and `homes.json`. So far it answers `GET /v1/offer` and `GET /v1/health`, and judges whether a request to a route of
+a lease came from the door. It reads the records when it starts and has the rules of leases and homes, but no route uses them yet, so the door gets 404 `not_found` there. `POST /v1/leases`, which opens one, is not there yet
 and is 404 for everybody. The offer has no `home.free`, since how many homes are free is not known before there are leases and disks.
 
 | Command | What it does |
@@ -505,7 +505,15 @@ and is 404 for everybody. The offer has no `home.free`, since how many homes are
 Without `--test-door` the door is not known yet, and every route that needs it answers 401 to everybody.
 
 **What Rattle checked:** the code does not panic. And of `paid.rt`, which `build.sh` copies from `core/`, the contract that it has there.
-Nothing calls it yet. **No contract says who is let in**, or that a setting is read rightly.
+**No contract says who is let in**, or that a setting is read rightly. Of leases, `specs/Lease.antt` says what the names mean:
+
+| Contract | What it says |
+|---|---|
+| `next_only`, of `lease::on_tick` | A tick is counted only if its index is the number of paid intervals. Then that number goes up by one, the paid time by the interval times the rate in force, from its end or for a first tick from now, and the rate stays. Whatever else it answers, the lease is as it was |
+| `gives_back`, of `sleep::without_interval` | After a tick was counted so, and with the rate still the same, taking it back leaves the old number and the old time. A first tick had no old time: it leaves the time that the tick started from |
+| `under_the_limits`, of `slots::may_open` | A yes means fewer leases than the limit, and for a home fewer homes than theirs |
+
+No contract says that the leases are counted rightly, when a lease is due, when a disk may go, or anything about the files. Those are only tested.
 
 **What is only tested** (`src/rattle-host/`):
 
@@ -513,6 +521,12 @@ Nothing calls it yet. **No contract says who is let in**, or that a setting is r
   the same, or the request is in a table below and Rattle refuses it. In none did Rattle let in what the TypeScript host refuses.
 - `config.test.ts`: 10,000 random sets of variables. Either both refuse, or both give the same offer and the same settings, or
   the difference is in a table below.
+
+- `rules.test.ts`: 300,000 random leases and homes through each rule of `lease.rt`, `sleep.rt`, `slots.rt` and `kept.rt`, with the times at each
+  bound and one either side, and 2,000 chains of 50 steps, against the functions of `src/lease.ts`, `src/sleep.ts` and `src/host/`. It counts how
+  often each answer came, so no rule passes for want of a case.
+- `records.test.ts`: the two files, written by each host and read by the other, with members that neither knows at every level. Damaged files,
+  writes that fail (no permission, a full disk, the second file after the first), and 16 threads at once.
 
 The claim key's file is never opened: `CHARTER_CLAIM_KEY_FILE` has to be set, as for the other host, and is not looked at. The address comes from
 `CHARTER_CLAIM_ADDRESS`, and nothing here can tell that it is the key's.
@@ -555,9 +569,32 @@ The body is judged before the signature, as by the TypeScript host.
 
 `DIFFERENT` in each test has the same lists. No other difference is known, but for those of the server and of HTTP heads, above.
 
+### Leases, homes and their records
+
+`leases.json` and `homes.json` have the form that `LeaseStore` and `HomeStore` give them, and either host reads what the other wrote. Members
+that this host does not know are kept, at every level, and come after those that it knows. When a home falls asleep or wakes its
+`sleep` is made anew, by either host, and only then do such members of it go. `Records` in `records.rt` reads both files once, at
+start, and keeps them behind one lock. A change works on a copy, writes the files, and only then puts the copy in the place of what readers see, all
+under the lock. If the leases can't be written after the homes were, the homes are put back.
+
+A file that is not there is empty. One that can't be read, or is not JSON, not a list, or has a record that is no object, stops the host at start
+with the reason, and is left as it is. A second record with the same id takes the place of the first. All this is as in TypeScript, but for these:
+
+| What | TypeScript | Here |
+|---|---|---|
+| A record whose member is not what `src/types.ts` says, such as an unknown `state`, a time that is no whole number from 0 to 2^53 - 1, `null` for a member that may be missing (but for `access`), an id that is not 32 digits of lower-case hex, or 16 for a home, a port that is 0 or over 65535, `false` where only `true` is written, a `layout` other than 2, `hoursPerPaidHour` of 0, or only one of `everyMinutes` and `awakeMinutes` | Read | The host does not start, and names the file, the record and the member |
+| A damaged `homes.json` | The host runs, and fails each time that it looks at the homes | The host does not start. With no homes it is not looked at, as there |
+| A file that somebody edits while the host runs | Counts at once | Not seen, and the next change writes over it. Stop the host first |
+| A tick, or another change, that would give a number over 2^53 - 1 | A rounded number is written | The tick is refused as `NoTime`, and any other change is not saved |
+| Taking back an interval from a lease with none, or with less paid time than one interval | The number or the time goes below 0 | Nothing changes, and it says so |
+| A number in a body for `/sleep` written as `1e3` or `60.0` | Read as 1000 and 60 | `bad_request` |
+| A write that failed | The next change writes one file | The next change writes that file again, and fails too while it can't |
+
+A log line warns when either file is over 16 MiB, at most once a day (`Records::warning`, which nothing calls yet). Over 64 MiB none is written.
+
 ### Questions
 
-`charter-host ask` opens no file and no socket, and reads no setting. A question and an answer have the form that they have for
+`charter-host ask` opens no socket and reads no setting, and only `l` and `t` open files. A question and an answer have the form that they have for
 `base-check`, below.
 
 | Operation | What it does | Refusals |
@@ -565,9 +602,13 @@ The body is judged before the signature, as by the TypeScript host.
 | `o` | The offer, for `[[[name, value], ..], free, now]`: variables, how many homes are free or null, and the time | `shape`, or what is wrong with a setting |
 | `s` | The settings that the same variables say, with the names of `HostConfig` in `src/host/config.ts` | The same |
 | `a` | The body of a request that is let in. A line with `[origin, door, now]`, where `door` is an address or null, comes first, then the head of the request, then its body | `shape`, `head`, `bad_request`, `not_door` |
+| `R` | What each rule says of a lease, and the lease after it, for `[lease, [[rule, argument, ..], ..]]`: each step works on the lease that the last one left. The rules have their names in TypeScript | `shape`, or the member of the lease that is wrong |
+| `S` | A rule about places, homes or many leases, for `[rule, argument, ..]` | The same |
+| `l` | What `Records` says to each step, for `[folder, with homes, [[step, argument, ..], ..]]`. **It writes in that folder** | The same, or why the files can't be read |
+| `t` | How many changes were saved and how many reads saw another thing than the file, for `[folder, threads, changes]` | The same |
 | any other | | `op` |
 
-To add one, add a line to `answer` in `host/src/ask.rt` and to this table. A test asks it with `askHost()`. To add a setting, add its name to
+`R`, `S`, `l` and `t` are in `host/src/ask_rules.rt`. To add one, add a line to `answer` in `host/src/ask.rt` and to this table. A test asks it with `askHost()`. To add a setting, add its name to
 `KNOWN` and its line to `read` in `host/src/config.rt`, its values to `VALUES` in `config.test.ts`, and a row to `docs/env.md`. To add a
 route, see `host/src/routes.rt`.
 

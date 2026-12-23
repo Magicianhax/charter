@@ -1,0 +1,248 @@
+// The files of the leases and the homes in Rattle (rattle/host/src/{records,shapes}.rt), against LeaseStore and HomeStore.
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { coreRunsHere, seeded } from '../door/test-core.js';
+import { HomeStore, type HomeRecord } from '../host/homes.js';
+import { LeaseStore } from '../host/store.js';
+import { freePort } from '../rattle-base/serve.js';
+import type { Lease } from '../types.js';
+import { askHost } from './ask.js';
+import { HOME_IDS, NOW, randomHome, randomLease } from './leases.js';
+import { ENV, startProgram } from './programs.js';
+
+const skip = coreRunsHere();
+const SMALL_DISK = process.env.RATTLE_SMALL_DISK;
+const DAY = 86_400_000;
+
+function folder(t: TestContext, under = tmpdir()): string {
+  const dir = mkdtempSync(join(under, 'records-'));
+  t.after(() => { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); });
+  return dir;
+}
+
+/** What `Records` says to each step on this folder, or why it does not open. */
+async function records(dir: string, steps: unknown[][], hasHomes = true): Promise<unknown[] | string> {
+  const [a] = await askHost([{ op: 'l', bytes: Buffer.from(JSON.stringify([dir, hasHomes, steps])) }]);
+  return a!.ok ? JSON.parse(a!.bytes.toString()) as unknown[] : a!.bytes.toString();
+}
+
+const json = (v: unknown): unknown => JSON.parse(JSON.stringify(v));
+const held = (dir: string, name: string): unknown => JSON.parse(readFileSync(join(dir, name), 'utf8'));
+
+/** A lease as the host in TypeScript writes it, with a home that sleeps. */
+const LEASE: Lease = {
+  id: 'ab'.repeat(16), offerId: 'offer-1', job: { image: 'charter-home', args: { SSH_KEYS: 'ssh-ed25519 AAAA' } }, state: 'running', createdAt: NOW, bootedAt: NOW + 1, startedAt: NOW + 2,
+  paidIntervals: 3, paidThrough: NOW + 3, tickPrice: '7000', homeId: HOME_IDS[0]!, restarts: 1,
+  access: { ssh: { host: '8.8.8.8', port: 22_000, user: 'tenant' }, http: { url: 'https://h0.homes.example', port: 8080, static: true } },
+  sleep: { phase: 'asleep', hoursPerPaidHour: 12, wakeAt: NOW + 4, everyMinutes: 60, awakeMinutes: 5, retryAt: NOW + 5, failures: 1, wakeError: 'boot_failed' },
+};
+const HOME: HomeRecord = { homeId: HOME_IDS[0]!, port: 22_000, createdAt: NOW, paidOnce: true, lastClosedAt: NOW + 1, shortHold: true, paidMs: 7, layout: 2, sys: ['charter-home'] };
+const OTHER: Lease = { ...LEASE, id: 'cd'.repeat(16), paidIntervals: 9 };
+
+test("both servers' kinds of record read and write back equal", { skip }, async (t) => {
+  const random = seeded(12);
+  const dir = folder(t);
+  // One server has homes, and the other had jobs only for a time. Members that neither host knows are at every level.
+  const strange = { ...LEASE, id: 'ef'.repeat(16), later: { a: [1, null, 'é', 1.5, 1e21, { b: false }] }, landing: { chain: 'base', tx: '0x1', shared: false },
+    job: { ...LEASE.job, x: 1 }, access: { ssh: { ...LEASE.access!.ssh, x: 2 }, onion: { host: 'a.onion', port: 22, user: 'tenant', x: 3 }, http: { ...LEASE.access!.http!, x: 4 }, x: 5 }, sleep: { ...LEASE.sleep!, x: 6 } } as Lease;
+  const { homeId: _h, access: _a, sleep: _s, restarts: _r, ...job } = { ...LEASE, id: '01'.repeat(16), state: 'done' as const, outputParts: 2 };
+  const leases = [LEASE, strange, job, { ...LEASE, id: '02'.repeat(16), access: null }, ...Array.from({ length: 500 }, () => randomLease(random))];
+  const homes = [HOME, { ...randomHome(random, HOME_IDS[1]), later: { deep: [{}] } }, ...Array.from({ length: 80 }, () => randomHome(random))];
+  const [store, kept] = [new LeaseStore(join(dir, 'leases.json')), new HomeStore(join(dir, 'homes.json'))];
+  writeFileSync(join(dir, 'leases.json'), JSON.stringify(leases));
+  writeFileSync(join(dir, 'homes.json'), JSON.stringify(homes));
+
+  // Rattle reads what TypeScript wrote, and writes it all again with one more.
+  const [last, lastHome] = [randomLease(random), randomHome(random)];
+  const said = await records(dir, [['read'], ['putBoth', last, lastHome], ['read']]);
+  assert.deepEqual(said, json([[leases, homes], 'ok', [[...leases, last], [...homes, lastHome]]]));
+  // TypeScript reads what Rattle wrote, writes, and Rattle reads that.
+  assert.deepEqual(store.all(), json([...leases, last]));
+  assert.deepEqual(kept.all(), json([...homes, lastHome]));
+  store.put({ ...LEASE, state: 'closed', closedReason: 'missed_tick' });
+  kept.delete(HOME.homeId);
+  assert.deepEqual(await records(dir, [['read']]), [json([store.all(), kept.all()])]);
+  assert.equal(statSync(join(dir, 'leases.json')).mode & 0o777, 0o600);
+  assert.deepEqual(readdirSync(dir).sort(), ['homes.json', 'leases.json']);
+});
+
+test('a change puts, replaces in place and removes; two records with one id are one, as in a Map; what did not change is not written', { skip }, async (t) => {
+  const dir = folder(t);
+  const [a, b] = [HOME, { ...HOME, homeId: HOME_IDS[1]!, port: 22_001 }];
+  assert.deepEqual(await records(dir, [['read'], ['putLease', LEASE], ['putLease', OTHER], ['putLease', { ...LEASE, paidIntervals: 4 }], ['putHome', a], ['putHome', b], ['removeHome', a.homeId], ['removeHome', 'none'], ['read']]),
+    [[[], []], ...Array<string>(7).fill('ok'), json([[{ ...LEASE, paidIntervals: 4 }, OTHER], [b]])]);
+  const twice = JSON.stringify([LEASE, OTHER, { ...LEASE, paidIntervals: 5 }]);
+  writeFileSync(join(dir, 'leases.json'), twice);
+  const want = new LeaseStore(join(dir, 'leases.json')).all();
+  assert.deepEqual(want.map((l) => l.paidIntervals), [5, 9]);
+  assert.deepEqual(await records(dir, [['read'], ['putHome', a]]), [json([want, [b]]), 'ok']);
+  assert.equal(readFileSync(join(dir, 'leases.json'), 'utf8'), twice);
+});
+
+test('a folder that is not there is made, for its user only, and a file is not made before there is a record', { skip }, async (t) => {
+  const dir = join(folder(t), 'a', 'b');
+  assert.deepEqual(await records(`${dir}//`, [['read'], ['removeHome', 'x']]), [[[], []], 'ok']);
+  assert.deepEqual(readdirSync(dir), []);
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  assert.deepEqual(await records(dir, [['putLease', LEASE]]), ['ok']);
+  assert.deepEqual(readdirSync(dir), ['leases.json']);
+});
+
+test('a change whose write fails is not visible', { skip }, async (t) => {
+  const dir = folder(t);
+  assert.deepEqual(await records(dir, [['putBoth', LEASE, HOME]]), ['ok']);
+  const both = (): string[] => ['leases.json', 'homes.json'].map((name) => readFileSync(join(dir, name), 'utf8'));
+  const before = both();
+  const was = json([[LEASE], [HOME]]);
+  const paid = { ...HOME, paidMs: 8 };
+
+  // Nothing can be written.
+  chmodSync(dir, 0o500);
+  assert.deepEqual(await records(dir, [['putLease', OTHER], ['read'], ['putBoth', OTHER, paid], ['read']]), ['PermissionDenied', was, 'PermissionDenied', was]);
+  chmodSync(dir, 0o700);
+  assert.deepEqual(both(), before);
+
+  // The homes are written and the leases can't be: the homes go back. What leases.json holds is then not known, so the next change
+  // writes it again, and is refused too as long as that fails.
+  mkdirSync(join(dir, 'leases.json.tmp-rt', 'x'), { recursive: true });
+  assert.deepEqual(await records(dir, [['putBoth', OTHER, paid], ['read'], ['putHome', paid], ['read']]), ['IsADirectory', was, 'IsADirectory', was]);
+  assert.deepEqual(both(), before);
+  // A change of the homes alone, when the last write was good, does not touch the leases.
+  assert.deepEqual(await records(dir, [['putHome', paid], ['read'], ['putHome', HOME]]), ['ok', json([[LEASE], [paid]]), 'ok']);
+  assert.deepEqual(both(), before);
+  rmSync(join(dir, 'leases.json.tmp-rt'), { recursive: true });
+
+  // A number that JavaScript would round, and a home on a host that takes none.
+  assert.deepEqual(await records(dir, [['tooLate', LEASE.id], ['read']]), ['InvalidInput', was]);
+  assert.deepEqual(await records(dir, [['putBoth', OTHER, paid], ['read']], false), ['Unsupported', [[json(LEASE)], []]]);
+  assert.deepEqual(both(), before);
+  assert.deepEqual(await records(dir, [['putLease', OTHER], ['read']]), ['ok', json([[LEASE, OTHER], [HOME]])]);
+});
+
+test('a full disk: the change is not visible, and the next one that fits is saved', { skip: skip || (!SMALL_DISK && 'needs RATTLE_SMALL_DISK, the folder of a tmpfs of 64 KiB') }, async (t) => {
+  const dir = folder(t, SMALL_DISK);
+  const large = { ...OTHER, tickPrice: '1'.repeat(100_000) };
+  assert.deepEqual(await records(dir, [['putBoth', LEASE, HOME], ['putLease', large], ['read'], ['putLease', OTHER], ['read']]),
+    ['ok', 'StorageFull', json([[LEASE], [HOME]]), 'ok', json([[LEASE, OTHER], [HOME]])]);
+  assert.deepEqual(held(dir, 'leases.json'), json([LEASE, OTHER]));
+});
+
+test('many threads: a reader never sees a change that was not saved, and no change is lost', { skip }, async (t) => {
+  const dir = folder(t);
+  writeFileSync(join(dir, 'leases.json'), JSON.stringify([{ ...LEASE, restarts: 0 }]));
+  const [a] = await askHost([{ op: 't', bytes: Buffer.from(JSON.stringify([dir, 8, 90])) }], 120_000);
+  assert.ok(a!.ok, a!.bytes.toString());
+  // Every third change of each of the 8 can't be saved.
+  assert.deepEqual(JSON.parse(a!.bytes.toString()), [480, 0]);
+  assert.equal((held(dir, 'leases.json') as Lease[])[0]!.restarts, 480);
+});
+
+/** Opens a folder whose `leases.json` is this text. */
+async function withText(t: TestContext, text: string | Buffer, name = 'leases.json', hasHomes = true): Promise<unknown[] | string> {
+  const dir = folder(t);
+  writeFileSync(join(dir, name), text);
+  const said = await records(dir, [['read'], ['putLease', OTHER]], hasHomes);
+  // What it does not open it leaves as it is.
+  if (typeof said === 'string') {
+    assert.deepEqual(readFileSync(join(dir, name)), Buffer.from(text));
+    assert.deepEqual(readdirSync(dir), [name]);
+  }
+  return said;
+}
+
+test('a damaged file stops the host at start, as in TypeScript, and is left as it is', { skip }, async (t) => {
+  for (const [text, why] of [['', 'it is not JSON'], ['[', 'it is not JSON'], ['[{"id":1}', 'it is not JSON'], ['{}', 'it is not a list'], ['null', 'it is not a list'], ['7', 'it is not a list'], ['[null]', 'record 1 has a wrong or missing it']] as const) {
+    assert.equal(await withText(t, text), `can't read leases.json in CHARTER_DATA_DIR: ${why}`, text);
+    assert.equal(await withText(t, text, 'homes.json'), `can't read homes.json in CHARTER_DATA_DIR: ${why}`, text);
+    const dir = folder(t);
+    writeFileSync(join(dir, 'x.json'), text);
+    assert.throws(() => new LeaseStore(join(dir, 'x.json')).all(), text);
+  }
+  const dir = folder(t);
+  mkdirSync(join(dir, 'leases.json'));
+  assert.equal(await records(dir, []), "can't read leases.json in CHARTER_DATA_DIR: it is a folder");
+  rmSync(join(dir, 'leases.json'), { recursive: true });
+  writeFileSync(join(dir, 'leases.json'), '[]', { mode: 0 });
+  assert.equal(await records(dir, []), "can't read leases.json in CHARTER_DATA_DIR: permission denied");
+  assert.throws(() => new LeaseStore(join(dir, 'leases.json')).all(), /EACCES/);
+  // A host that takes no homes does not look at their file, as in TypeScript.
+  assert.deepEqual(await withText(t, '[', 'homes.json', false), [[[], []], 'ok']);
+});
+
+test('a listed difference: a record that TypeScript takes and that says something else than its types stops the host', { skip }, async (t) => {
+  const sleep = LEASE.sleep!;
+  const bad: Array<[string, object]> = [
+    ['id', { id: 'AB'.repeat(16) }], ['id', { id: 'ab' }], ['id', { id: undefined }], ['homeId', { homeId: '../../etc/passwd' }], ['homeId', { homeId: null }],
+    ['offerId', { offerId: 1 }], ['job', { job: undefined }], ['args', { job: { image: 'x', args: { A: 1 } } }], ['image', { job: { args: {} } }],
+    ['state', { state: 'lost' }], ['closedReason', { closedReason: 'bored' }], ['createdAt', { createdAt: '1' }], ['createdAt', { createdAt: null }], ['bootedAt', { bootedAt: null }],
+    ['paidIntervals', { paidIntervals: -1 }], ['paidIntervals', { paidIntervals: 1.5 }], ['paidThrough', { paidThrough: 2 ** 53 }], ['tickPrice', { tickPrice: 7000 }],
+    ['access', { access: [] }], ['ssh', { access: {} }], ['port', { access: { ssh: { host: 'a', port: 65_536, user: 'b' } } }], ['port', { access: { ssh: { host: 'a', port: 0, user: 'b' } } }],
+    ['static', { access: { ...LEASE.access, http: { url: 'x', port: 1, static: false } } }], ['sleep', { sleep: null }], ['phase', { sleep: { ...sleep, phase: 'x' } }],
+    ['hoursPerPaidHour', { sleep: { ...sleep, hoursPerPaidHour: 0 } }], ['hoursPerPaidHour', { sleep: { ...sleep, hoursPerPaidHour: 1.5 } }],
+    ['everyMinutes', { sleep: { ...sleep, everyMinutes: undefined } }], ['awakeMinutes', { sleep: { ...sleep, awakeMinutes: undefined } }],
+    ['everyMinutes', { sleep: { ...sleep, everyMinutes: 0 } }], ['everyMinutes', { sleep: { ...sleep, everyMinutes: 44_641 } }], ['awakeMinutes', { sleep: { ...sleep, awakeMinutes: 44_641 } }],
+  ];
+  for (const [member, change] of bad) {
+    const text = JSON.stringify([OTHER, { ...LEASE, ...change }]);
+    assert.equal(await withText(t, text), `can't read leases.json in CHARTER_DATA_DIR: record 2 has a wrong or missing ${member}`, text);
+    const dir = folder(t);
+    writeFileSync(join(dir, 'leases.json'), text);
+    assert.equal(new LeaseStore(join(dir, 'leases.json')).all().length, 2);
+  }
+  for (const [member, change] of [['homeId', { homeId: '../x' }], ['port', { port: 70_000 }], ['createdAt', { createdAt: undefined }], ['paidOnce', { paidOnce: 1 }], ['lastClosedAt', { lastClosedAt: null }],
+    ['shortHold', { shortHold: false }], ['paidMs', { paidMs: 0.5 }], ['layout', { layout: 3 }], ['sys', { sys: 'charter-home' }], ['sys', { sys: [1] }]] as Array<[string, object]>) {
+    const text = JSON.stringify([{ ...HOME, ...change }]);
+    assert.equal(await withText(t, text, 'homes.json'), `can't read homes.json in CHARTER_DATA_DIR: record 1 has a wrong or missing ${member}`, text);
+  }
+  // The largest number that both have.
+  assert.deepEqual(((await withText(t, JSON.stringify([{ ...LEASE, paidThrough: 2 ** 53 - 1 }]))) as unknown[])[1], 'ok');
+});
+
+test('a listed difference: an edit by hand while the host runs is not seen, and the next change writes over it', { skip }, async (t) => {
+  const dir = folder(t);
+  const store = new LeaseStore(join(dir, 'leases.json'));
+  store.put(LEASE);
+  writeFileSync(join(dir, 'leases.json'), JSON.stringify([OTHER]));
+  assert.deepEqual(store.all(), [OTHER]);
+  store.put(LEASE);
+  assert.deepEqual(store.all(), [OTHER, LEASE]);
+
+  const third = { ...LEASE, id: '03'.repeat(16) };
+  assert.deepEqual(await records(dir, [['edit', '[]'], ['read'], ['putLease', third]]), ['ok', json([[OTHER, LEASE], []]), 'ok']);
+  assert.deepEqual(held(dir, 'leases.json'), json([OTHER, LEASE, third]));
+});
+
+test('over 16 MiB warns, once a day', { skip }, async (t) => {
+  const dir = folder(t);
+  const line = (name: string, mib: number): string => `${name} has ${mib} MiB. Over 64 MiB it can't be written, and then no lease can be opened or paid`;
+  // The text of a lease with a member of this many bytes, to come to a length exactly.
+  const file = (length: number): string => {
+    const empty = JSON.stringify([{ ...LEASE, later: '' }]).length;
+    return JSON.stringify([{ ...LEASE, later: 'x'.repeat(length - empty) }]);
+  };
+  const warnings = [['warning', NOW], ['warning', NOW + 1], ['warning', NOW + DAY - 1], ['warning', NOW + DAY], ['warning', NOW + DAY + 1]];
+  writeFileSync(join(dir, 'leases.json'), file(16 * 1024 * 1024));
+  assert.deepEqual(await records(dir, warnings), [null, null, null, null, null]);
+  writeFileSync(join(dir, 'leases.json'), file(16 * 1024 * 1024 + 1));
+  assert.deepEqual(await records(dir, warnings), [line('leases.json', 16), null, null, line('leases.json', 16), null]);
+  // By a change of the host itself.
+  writeFileSync(join(dir, 'leases.json'), file(16 * 1024 * 1024 - 100));
+  assert.deepEqual(await records(dir, [['warning', NOW], ['putLease', OTHER], ['warning', NOW], ['warning', NOW + 1]]), [null, 'ok', line('leases.json', 16), null]);
+  rmSync(join(dir, 'leases.json'));
+  writeFileSync(join(dir, 'homes.json'), JSON.stringify([{ ...HOME, later: 'x'.repeat(17 * 1024 * 1024) }]));
+  assert.deepEqual(await records(dir, warnings), [line('homes.json', 17), null, null, line('homes.json', 17), null]);
+});
+
+test('the host itself stops before it answers anyone if a file of records can not be read, and says why', { skip, timeout: 20_000 }, async (t) => {
+  const dir = folder(t);
+  writeFileSync(join(dir, 'leases.json'), '[{}]');
+  const { child, ended } = startProgram(['run'], { ...ENV, CHARTER_DATA_DIR: dir, CHARTER_HOST_PORT: String(await freePort()) });
+  t.after(() => { child.kill('SIGKILL'); });
+  const { status, error } = await ended;
+  assert.equal(status, 1);
+  assert.match(error, /can't read leases\.json in CHARTER_DATA_DIR: record 1 has a wrong or missing id/);
+  assert.equal(readFileSync(join(dir, 'leases.json'), 'utf8'), '[{}]');
+});

@@ -26,7 +26,8 @@ const UNSUPPORTED: [&str; 4] =
 const FACILITATOR: &str = "X402_FACILITATOR_URL";
 const DEFAULT_FACILITATOR: &str = "https://facilitator.payai.network";
 
-const HOME_IMAGES: [&str; 3] = ["charter-home", "charter-hermes", "charter-rattle-home"];
+/// The images that are homes: a disk that is kept, and a door for SSH. As in src/images.ts.
+pub const HOME_IMAGES: [&str; 3] = ["charter-home", "charter-hermes", "charter-rattle-home"];
 const RATTLE_IMAGE: &str = "charter-job-rattle";
 /// The least memory for a job that proves.
 const PROVE_MIB: u64 = 4096;

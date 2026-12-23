@@ -162,6 +162,11 @@ as_many refused past-the-words check "$(goals base-sha256-compress)" src/base/sh
 as_many refused past-the-block check "$(goals base-keccak-absorb)" src/base/keccak.rt 'while i < 17 {' 'while i < 18 {'
 # Paid time, which `host` has from core/. core/build.sh has more of these: this one shows that the contract came along.
 as_many refused credits-half-the-time host "$(goals paid-decide)" src/paid.rt 'Credited::Until(from + add)' 'Credited::Until(from + add / 2)'
+# Leases. A tick that was counted before and is counted again; one lease over the limit; an interval taken back at the full rate
+# though the home sleeps.
+as_many refused a-tick-twice host "$(goals lease-on_tick)" src/lease.rt 'if index < l.paid_intervals {' 'if false {'
+as_many refused one-too-many host "$(goals slots-may_open)" src/slots.rt 'live < max &&' 'live <= max &&'
+as_many refused gives-back-at-rate-1 host "$(goals sleep-without_interval)" src/sleep.rt 'interval.checked_mul(hours_per_paid_hour(l))' 'interval.checked_mul(1)'
 finish
 
 rm -rf bin

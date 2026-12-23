@@ -45,6 +45,15 @@ mod paid;
 /// What each path answers.
 mod routes;
 
+/// Leases and homes: their rules, their records, and the questions of tests about them.
+mod ask_rules;
+mod kept;
+mod lease;
+mod records;
+mod shapes;
+mod sleep;
+mod slots;
+
 use base::framed::{ERRORS, OUTPUT, write_all};
 use base::http::head::Request;
 use base::http::server::{Answer, Limits, serve};
@@ -113,6 +122,11 @@ fn run(test_door: Option<Address>) -> String {
     if test_door.is_some() && !is_for_tests(&c) {
         return "--test-door is for tests: the name in CHARTER_HOST_URL has to end with .example".to_string();
     }
+    // Nothing uses them yet. A file that can't be read stops the host here, before it answers anyone.
+    let _records = match records::Records::open(c.data_dir.as_str(), c.home.is_some()) {
+        Ok(it) => it,
+        Err(why) => return why,
+    };
     let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, c.port)) else {
         let mut why = "can't listen on 127.0.0.1:".to_string();
         why.push_str(c.port.to_string().as_str());

@@ -1,6 +1,6 @@
 //! `charter-host ask`: answers questions about the pure rules, one after another, so that a test can compare them with the
-//! TypeScript host on the same bytes (src/rattle-host/ask.ts). It opens no file and no socket, and reads no setting. What a
-//! question and an answer are is in base/src/framed.rt.
+//! TypeScript host on the same bytes (src/rattle-host/ask.ts). It opens no socket and reads no setting, and only `l` and
+//! `t` open files. What a question and an answer are is in base/src/framed.rt.
 //!
 //! A new operation goes in `answer`. The refusal of any other is `op`, and of a question of another shape `shape`.
 
@@ -36,6 +36,7 @@ pub fn serve() -> u8 {
     }
 }
 
+#[unconfined]
 fn answer(operation: u8, bytes: &[u8]) -> Result<Json, String> {
     match operation {
         b'o' => {
@@ -47,11 +48,12 @@ fn answer(operation: u8, bytes: &[u8]) -> Result<Json, String> {
             Ok(written(&c))
         }
         b'a' => request(bytes),
+        b'R' | b'S' | b'l' | b't' => crate::ask_rules::answer(operation, bytes),
         _ => Err("op".to_string()),
     }
 }
 
-fn shape() -> String {
+pub fn shape() -> String {
     "shape".to_string()
 }
 
@@ -74,7 +76,7 @@ fn settings(bytes: &[u8]) -> Result<(Config, Option<u64>, u64), String> {
     Ok((config::read(env.as_slice())?, free, now))
 }
 
-fn count(v: &Json) -> Result<u64, String> {
+pub fn count(v: &Json) -> Result<u64, String> {
     let Json::Int(n) = v else { return Err(shape()); };
     match u64::try_from(*n) {
         Ok(n) => Ok(n),

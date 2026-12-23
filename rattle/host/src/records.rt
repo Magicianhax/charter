@@ -1,0 +1,326 @@
+//! The records of the leases and the homes: `leases.json` and `homes.json` in the data folder, the same files, in the same form, as
+//! `LeaseStore` in src/host/store.ts and `HomeStore` in src/host/homes.ts have. This is the only file of the host that opens them.
+//!
+//! They are read once, when the host starts, and kept in memory behind one lock. `with` reads them under it. `change` works on a copy
+//! under the same lock, writes the files, and only then puts the copy in place of what was there. So nobody sees a change before it is
+//! saved, and one that could not be saved is seen by nobody.
+//!
+//! **The lock is not to be held during a call to Docker, the door or the facilitator**, and what was read before such a call is to be
+//! read again after it. Nor may the function that `with` or `change` is given call either of them: it would wait for itself.
+//!
+//! The other host reads the files again each time, so there an edit by hand counts at once. Here it is lost with the next change.
+
+use std::collections::BTreeMap;
+use std::fs::DirBuilder;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::DirBuilderExt;
+use std::sync::Mutex;
+
+use crate::base::json::{self, Json};
+use crate::base::store;
+use crate::kept::HomeRecord;
+use crate::lease::Lease;
+use crate::shapes::Record;
+
+/// A file over this is warned of: 16 MiB. `store` writes none over 64 MiB, and then no lease could be opened or paid.
+const LARGE: usize = 16777216;
+/// Between two warnings.
+const DAY_MS: u64 = 86400000;
+
+/// What the two files hold, in their order.
+#[derive(Drop, Clone)]
+pub struct Contents {
+    pub leases: Vec<Lease>,
+    pub homes: Vec<HomeRecord>,
+}
+
+impl Contents {
+    pub fn lease(&self, id: &str) -> Option<&Lease> {
+        for l in self.leases.as_slice() {
+            if l.id.as_str() == id {
+                return Some(l);
+            }
+        }
+        None
+    }
+
+    pub fn lease_mut(&mut self, id: &str) -> Option<&mut Lease> {
+        for l in self.leases.as_mut_slice() {
+            if l.id.as_str() == id {
+                return Some(l);
+            }
+        }
+        None
+    }
+
+    /// Puts it in the place of the one with its id, or at the end.
+    pub fn put_lease(&mut self, new: Lease) {
+        for l in self.leases.as_mut_slice() {
+            if l.id.as_str() == new.id.as_str() {
+                *l = new;
+                return;
+            }
+        }
+        self.leases.push(new);
+    }
+
+    pub fn home(&self, id: &str) -> Option<&HomeRecord> {
+        for home in self.homes.as_slice() {
+            if home.home_id.as_str() == id {
+                return Some(home);
+            }
+        }
+        None
+    }
+
+    pub fn home_mut(&mut self, id: &str) -> Option<&mut HomeRecord> {
+        for home in self.homes.as_mut_slice() {
+            if home.home_id.as_str() == id {
+                return Some(home);
+            }
+        }
+        None
+    }
+
+    /// Puts it in the place of the one with its id, or at the end.
+    pub fn put_home(&mut self, new: HomeRecord) {
+        for home in self.homes.as_mut_slice() {
+            if home.home_id.as_str() == new.home_id.as_str() {
+                *home = new;
+                return;
+            }
+        }
+        self.homes.push(new);
+    }
+
+    pub fn remove_home(&mut self, id: &str) {
+        let mut rest: Vec<HomeRecord> = Vec::new();
+        for home in std::mem::replace(&mut self.homes, Vec::new()) {
+            if home.home_id.as_str() != id {
+                rest.push(home);
+            }
+        }
+        self.homes = rest;
+    }
+}
+
+#[derive(Drop)]
+pub struct Records {
+    held: Mutex<Held>,
+}
+
+#[derive(Drop)]
+struct Held {
+    contents: Contents,
+    leases: Kept,
+    /// None if this host takes no homes. Their file is then not looked at.
+    homes: Option<Kept>,
+    warned_at: Option<u64>,
+}
+
+impl Records {
+    /// Makes the folder if it is not there, and reads the files. A file that is not there is empty. One that can't be read, or that
+    /// says something this host does not know, is an error, which names the file and why, and it is left as it is.
+    #[unconfined]
+    pub fn open(data_dir: &str, has_homes: bool) -> Result<Records, String> {
+        if DirBuilder::new().recursive(true).mode(0o700).create(data_dir).is_err() {
+            return Err("can't make the folder CHARTER_DATA_DIR".to_string());
+        }
+        let (mut leases, items) = Kept::open(data_dir, "leases.json")?;
+        let contents = Contents { leases: listed(items, "leases.json")?, homes: Vec::new() };
+        leases.holds(written(contents.leases.as_slice()));
+        let mut held = Held { contents, leases, homes: None, warned_at: None };
+        if has_homes {
+            let (mut homes, items) = Kept::open(data_dir, "homes.json")?;
+            held.contents.homes = listed(items, "homes.json")?;
+            homes.holds(written(held.contents.homes.as_slice()));
+            held.homes = Some(homes);
+        }
+        Ok(Records { held: Mutex::new(held) })
+    }
+
+    /// What the function makes of the records as they are now, which is as they were last saved.
+    pub fn with<T, F: FnOnce(&Contents) -> T + Unconditional>(&self, f: F) -> T {
+        let held = self.held.lock();
+        f(&held.contents)
+    }
+
+    /// Lets the function change the records, saves them, and gives what it gave. After an error nothing changed, but for one case that
+    /// only a stop of the host can bring out: if the files could not be put back either, `homes.json` may have the change that is not
+    /// in `leases.json`. The next change that is saved puts both right.
+    ///
+    /// The homes are written first, so that a paid home is never closed in one file and unpaid in the other. If nothing changed,
+    /// nothing is written.
+    #[unconfined]
+    pub fn change<T: Drop, F: FnOnce(&mut Contents) -> T + Unconditional>(&self, f: F) -> io::Result<T> {
+        let mut held = self.held.lock();
+        let mut next = held.contents.clone();
+        let given = f(&mut next);
+        held.save(&next)?;
+        held.contents = next;
+        Ok(given)
+    }
+
+    /// A line for the log and the alerts while a file is over 16 MiB, at most once a day.
+    pub fn warning(&self, now: u64) -> Option<String> {
+        let mut held = self.held.lock();
+        let homes = match &held.homes {
+            Some(it) => it.length,
+            None => 0,
+        };
+        let (name, length) = if held.leases.length > homes { ("leases.json", held.leases.length) } else { ("homes.json", homes) };
+        if length <= LARGE {
+            return None;
+        }
+        if let Some(at) = held.warned_at {
+            if now < at.saturating_add(DAY_MS) {
+                return None;
+            }
+        }
+        held.warned_at = Some(now);
+        let mut line = name.to_string();
+        line.push_str(" has ");
+        line.push_str((length / 1048576).to_string().as_str());
+        line.push_str(" MiB. Over 64 MiB it can't be written, and then no lease can be opened or paid");
+        Some(line)
+    }
+}
+
+impl Held {
+    #[unconfined]
+    fn save(&mut self, next: &Contents) -> io::Result<()> {
+        let leases = written(next.leases.as_slice())?;
+        let homes = written(next.homes.as_slice())?;
+        let Some(file) = &mut self.homes else {
+            // A home on a host that takes none would be lost.
+            return if next.homes.len() > 0 { Err(io::Error::from(ErrorKind::Unsupported)) } else { self.leases.replace(leases) };
+        };
+        let before = written(self.contents.homes.as_slice())?;
+        file.replace(homes)?;
+        if let Err(error) = self.leases.replace(leases) {
+            let _ = file.replace(before);
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+/// One of the files.
+#[derive(Drop)]
+struct Kept {
+    path: String,
+    /// What it holds, as this host writes it. None after a write that failed, when it is not known.
+    text: Option<Vec<u8>>,
+    /// Its bytes, when it was last read or written.
+    length: usize,
+}
+
+impl Kept {
+    /// The file, and what it holds. The caller has to say so with `holds`, once it has read the records.
+    #[unconfined]
+    fn open(data_dir: &str, name: &str) -> Result<(Kept, Vec<Json>), String> {
+        let mut path = data_dir.trim_end_matches('/').to_string();
+        path.push('/');
+        path.push_str(name);
+        let held = match store::load(path.as_str()) {
+            Ok(held) => held,
+            Err(error) => return Err(cannot(name, match error.kind() {
+                ErrorKind::InvalidData => "it is not JSON",
+                ErrorKind::FileTooLarge => "it is over 64 MiB",
+                ErrorKind::PermissionDenied => "permission denied",
+                ErrorKind::IsADirectory => "it is a folder",
+                _ => "reading it failed",
+            })),
+        };
+        let items = match held {
+            None => Vec::new(),
+            Some(Json::Arr(items)) => items,
+            Some(_) => return Err(cannot(name, "it is not a list")),
+        };
+        Ok((Kept { path, text: None, length: 0 }, items))
+    }
+
+    /// A file that is not there counts as an empty list, and is not made before there is a record.
+    fn holds(&mut self, text: io::Result<Vec<u8>>) {
+        if let Ok(text) = text {
+            self.length = text.len();
+            self.text = Some(text);
+        }
+    }
+
+    /// Writes the file, unless it holds this already. After an error it holds what it did, if it could be put back.
+    #[unconfined]
+    fn replace(&mut self, next: Vec<u8>) -> io::Result<()> {
+        let before = std::mem::replace(&mut self.text, None);
+        if let Some(text) = &before {
+            if text.as_slice() == next.as_slice() {
+                self.text = before;
+                return Ok(());
+            }
+        }
+        if let Err(error) = store::replace(self.path.as_str(), next.as_slice()) {
+            // Only the last step of it can fail with the new file in place. That is rare, and to write the old one again does no harm.
+            if let Some(text) = before {
+                if store::replace(self.path.as_str(), text.as_slice()).is_ok() {
+                    self.text = Some(text);
+                }
+            }
+            return Err(error);
+        }
+        self.length = next.len();
+        self.text = Some(next);
+        Ok(())
+    }
+}
+
+fn cannot(name: &str, why: &str) -> String {
+    let mut out = "can't read ".to_string();
+    out.push_str(name);
+    out.push_str(" in CHARTER_DATA_DIR: ");
+    out.push_str(why);
+    out
+}
+
+/// The records of a file. Of two with one id the last counts, in the place of the first, as in a `Map` of JavaScript.
+fn listed<T: Record + Drop>(items: Vec<Json>, file: &str) -> Result<Vec<T>, String> {
+    let mut out: Vec<T> = Vec::new();
+    let mut places: BTreeMap<String, usize> = BTreeMap::new();
+    let mut at: usize = 0;
+    for item in items {
+        at = at.saturating_add(1);
+        let it = match T::read(item) {
+            Ok(it) => it,
+            Err(member) => {
+                let mut why = "record ".to_string();
+                why.push_str(at.to_string().as_str());
+                why.push_str(" has a wrong or missing ");
+                why.push_str(member.as_str());
+                return Err(cannot(file, why.as_str()));
+            }
+        };
+        match places.get(it.id()) {
+            Some(&place) => {
+                if let Some(old) = out.get_mut(place) {
+                    *old = it;
+                }
+            }
+            None => {
+                let _ = places.insert(it.id().to_string(), out.len());
+                out.push(it);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The text of a file. A number over 2^53 - 1 is the error `InvalidInput`.
+fn written<T: Record>(items: &[T]) -> io::Result<Vec<u8>> {
+    let mut all: Vec<Json> = Vec::new();
+    for item in items {
+        let Some(v) = item.json() else { return Err(io::Error::from(ErrorKind::InvalidInput)); };
+        all.push(v);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    json::write(&Json::Arr(all), &mut out);
+    Ok(out)
+}
