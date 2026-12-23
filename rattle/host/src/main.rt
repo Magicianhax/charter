@@ -11,10 +11,14 @@
 //! The same, with the door's address given, for tests. It is refused unless the name in `CHARTER_HOST_URL` ends with `.example`,
 //! which no one can have (RFC 2606). The door signs for that name, so no host that a door can reach can run like this.
 //!
+//!     charter-host run --test-door <address> --test-lease <folder> [wait held abandoned]
+//!
+//! The same, also for tests, with stand-ins for leases in that folder (stand_in.rt), and other times for the locks of the channel
+//! records than `run` has, in milliseconds (`Times` of channels.rt).
+//!
 //!     charter-host ask [data folder [wait held abandoned]]
 //!
-//! Answers questions about the rules, for tests (ask.rt). Those about channel records need the folder, and take
-//! other times for their locks than `run` has, in milliseconds (`Times` of channels.rt).
+//! Answers questions about the rules, for tests (ask.rt). Those about channel records need the folder, and take such times too.
 //!
 //! It exits with 2 for any other arguments. No contract speaks of any of this.
 
@@ -41,6 +45,9 @@ mod channels;
 /// The settings.
 mod config;
 
+/// What is asked of the payment facilitator.
+mod facilitator;
+
 /// The offer.
 mod offer;
 
@@ -53,12 +60,17 @@ mod payment;
 /// What each path answers.
 mod routes;
 
+/// Leases for tests.
+mod stand_in;
+
 use base::framed::{ERRORS, OUTPUT, write_all};
 use base::http::head::Request;
 use base::http::server::{Answer, Limits, serve};
-use base::signer::{Address, parse_address};
+use base::json::get;
+use base::signer::{Address, checksummed, parse_address};
 use channels::{Place, Times};
 use config::Config;
+use stand_in::Leases;
 
 /// What `paid::decide` answers. It is here since that file and its specs look for it at the root, as in charter-core.
 #[derive(Clone, Copy)]
@@ -71,13 +83,20 @@ pub enum Credited {
     UntilBig,
 }
 
-const USAGE: &str = "usage: charter-host run [--test-door <address>] | ask [data folder [wait held abandoned]]\n";
+const USAGE: &str = "usage: charter-host run [--test-door <address> [--test-lease <folder> [wait held abandoned]]] | ask [data folder [wait held abandoned]]\n";
 
 /// What the arguments ask for.
 #[derive(Drop)]
 enum Command {
-    Run(Option<Address>),
+    Run(Option<Address>, Option<StandIn>),
     Ask(Option<Place>),
+}
+
+/// What `--test-lease` gives.
+#[derive(Drop)]
+struct StandIn {
+    leases: Leases,
+    times: Option<Times>,
 }
 
 /// None if the arguments are not those above. The program's own name is the first.
@@ -86,20 +105,34 @@ fn read_arguments() -> Option<Command> {
     let _ = arguments.next_bytes()?;
     let name = arguments.next_bytes()?;
     let Some(option) = arguments.next_bytes() else {
-        return if name == b"run" { Some(Command::Run(None)) } else if name == b"ask" { Some(Command::Ask(None)) } else { None };
+        return if name == b"run" { Some(Command::Run(None, None)) } else if name == b"ask" { Some(Command::Ask(None)) } else { None };
     };
     if name == b"ask" {
         let Ok(folder) = str::from_utf8(option) else { return None; };
-        let Some(wait) = arguments.next_bytes() else { return Some(Command::Ask(Some(Place::new(folder)))); };
-        let times = Times { wait: milliseconds(wait)?, held: milliseconds(arguments.next_bytes()?)?, abandoned: milliseconds(arguments.next_bytes()?)? };
-        return if arguments.next_bytes().is_some() { None } else { Some(Command::Ask(Some(Place::with_times(folder, times)))) };
+        return match read_times(&mut arguments)? {
+            Some(times) => Some(Command::Ask(Some(Place::with_times(folder, times)))),
+            None => Some(Command::Ask(Some(Place::new(folder)))),
+        };
     }
     let Ok(address) = str::from_utf8(arguments.next_bytes()?) else { return None; };
     let door = parse_address(address)?;
-    if name != b"run" || option != b"--test-door" || arguments.next_bytes().is_some() {
+    if name != b"run" || option != b"--test-door" {
         return None;
     }
-    Some(Command::Run(Some(door)))
+    let Some(option) = arguments.next_bytes() else { return Some(Command::Run(Some(door), None)); };
+    let Ok(folder) = str::from_utf8(arguments.next_bytes()?) else { return None; };
+    if option != b"--test-lease" {
+        return None;
+    }
+    let times = read_times(&mut arguments)?;
+    Some(Command::Run(Some(door), Some(StandIn { leases: Leases(folder.to_string()), times })))
+}
+
+/// The times that the last arguments give, or Some(None) if there are no more. None if they are not three.
+fn read_times(arguments: &mut env::Args) -> Option<Option<Times>> {
+    let Some(wait) = arguments.next_bytes() else { return Some(None); };
+    let times = Times { wait: milliseconds(wait)?, held: milliseconds(arguments.next_bytes()?)?, abandoned: milliseconds(arguments.next_bytes()?)? };
+    if arguments.next_bytes().is_some() { None } else { Some(Some(times)) }
 }
 
 fn milliseconds(text: &[u8]) -> Option<u64> {
@@ -125,7 +158,7 @@ fn now() -> Option<u64> {
 
 /// Serves until it is stopped. It returns only when it can't, with why.
 #[unconfined]
-fn run(test_door: Option<Address>) -> String {
+fn run(test_door: Option<Address>, stand_in: Option<StandIn>) -> String {
     let c = match config::read(variables().as_slice()) {
         Ok(c) => c,
         Err(why) => return why,
@@ -133,7 +166,16 @@ fn run(test_door: Option<Address>) -> String {
     if test_door.is_some() && !is_for_tests(&c) {
         return "--test-door is for tests: the name in CHARTER_HOST_URL has to end with .example".to_string();
     }
-    if let Err(why) = look_after_channels(c.data_dir.as_str()) {
+    let (leases, times) = match stand_in {
+        Some(it) => (Some(it.leases), it.times),
+        None => (None, None),
+    };
+    let times = times.unwrap_or(channels::TIMES);
+    let place = Place::with_times(c.data_dir.as_str(), times);
+    if let Err(why) = check_claim_address(&place, &c.claim_address) {
+        return why;
+    }
+    if let Err(why) = look_after_channels(Place::with_times(c.data_dir.as_str(), times), times.abandoned) {
         return why;
     }
     let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, c.port)) else {
@@ -152,18 +194,41 @@ fn run(test_door: Option<Address>) -> String {
     // Without --test-door the door is not known, so every route that needs it answers 401. Reading its address from
     // CHARTER_DOOR_URL is still to be built.
     let handler = move |request: &Request, body: &[u8]| match now() {
-        Some(now) => routes::answer(&c, test_door, request, body, now),
+        Some(now) => routes::answer(&c, test_door, &place, leases.as_ref(), request, body, now),
         None => Answer::error(500, "internal"),
     };
     let _ = serve(listener, Limits::usual(), Arc::new(handler));
     "can't serve".to_string()
 }
 
-/// Gets the channel records ready, before anybody is answered: a reservation there is of a host that has ended. From then on abandoned
-/// locks are removed once a minute.
+/// The error is that a channel on record is collected with another key than the one that this host names to the door: then one of the two is
+/// wrong, and what the door pays might never be collected. A record that can't be read says nothing, and takes no payment.
 #[unconfined]
-fn look_after_channels(data_dir: &str) -> Result<(), String> {
-    let place = Place::new(data_dir);
+fn check_claim_address(place: &Place, claim: &Address) -> Result<(), String> {
+    let Ok(all) = channels::list(place) else { return Err("can't read the channel records in CHARTER_DATA_DIR".to_string()); };
+    for (id, record) in all {
+        let Some(record) = record else { continue; };
+        let named = match get(&record.whole, "channelConfig") {
+            Some(config) => payment::text(config, "receiverAuthorizer").unwrap_or("nobody"),
+            None => "nobody",
+        };
+        if parse_address(named) != Some(*claim) {
+            let mut why = "the record of channel ".to_string();
+            why.push_str(payment::write_id(&id).as_str());
+            why.push_str(" names the claim address ");
+            why.push_str(named);
+            why.push_str(", and CHARTER_CLAIM_ADDRESS is ");
+            why.push_str(checksummed(claim).as_str());
+            return Err(why);
+        }
+    }
+    Ok(())
+}
+
+/// Gets the channel records ready, before anybody is answered: a reservation there is of a host that has ended. From then on abandoned
+/// locks are removed once a minute, or as often as `every` says, in milliseconds.
+#[unconfined]
+fn look_after_channels(place: Place, every: u64) -> Result<(), String> {
     remove_locks(&place);
     let cleared = match now() {
         Some(now) => channels::clear_all_at_start(&place, now),
@@ -181,7 +246,7 @@ fn look_after_channels(data_dir: &str) -> Result<(), String> {
     }
     let sweeper = Builder::new().spawn(move || {
         loop {
-            let _ = thread::try_sleep(Duration::from_secs(60));
+            let _ = thread::try_sleep(Duration::from_millis(every));
             remove_locks(&place);
         }
     });
@@ -233,9 +298,9 @@ fn is_for_tests(c: &Config) -> bool {
 fn main() -> u8 {
     match read_arguments() {
         Some(Command::Ask(place)) => ask::serve(place),
-        Some(Command::Run(door)) => {
+        Some(Command::Run(door, stand_in)) => {
             let mut line = "charter-host: ".to_string();
-            line.push_str(run(door).as_str());
+            line.push_str(run(door, stand_in).as_str());
             line.push('\n');
             let _ = write_all(ERRORS, line.as_bytes());
             1

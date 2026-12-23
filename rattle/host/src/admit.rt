@@ -83,7 +83,7 @@ fn is_json(kind: &[u8]) -> bool {
 }
 
 /// The value of a header that came once. None if it did not come, or came more often, also with the same value.
-fn only<'a>(headers: &'a [(String, String)], key: &[u8]) -> Option<&'a str> {
+pub fn only<'a>(headers: &'a [(String, String)], key: &[u8]) -> Option<&'a str> {
     let mut found: Option<&'a str> = None;
     for (name, value) in headers {
         if is_called(name.as_bytes(), key) {
@@ -96,7 +96,8 @@ fn only<'a>(headers: &'a [(String, String)], key: &[u8]) -> Option<&'a str> {
     found
 }
 
-fn count(headers: &[(String, String)], key: &[u8]) -> usize {
+/// How often a header came.
+pub fn count(headers: &[(String, String)], key: &[u8]) -> usize {
     let mut n: usize = 0;
     for (name, _) in headers {
         if is_called(name.as_bytes(), key) {

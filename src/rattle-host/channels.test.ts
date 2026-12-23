@@ -12,7 +12,7 @@ import { coreRunsHere } from '../door/test-core.js';
 import { askProgram } from '../rattle-base/check.js';
 import { freePort } from '../rattle-base/serve.js';
 import { HOST_PROGRAM } from './ask.js';
-import { CONFIG, STRANGER, headerOf, idOf, library, payment, recordOf, signVoucher, termsOf, type Config, type Seen } from './payments.js';
+import { CLAIM, CONFIG, STRANGER, headerOf, idOf, library, payment, recordOf, signVoucher, termsOf, type Config, type Seen } from './payments.js';
 import { ENV, startProgram } from './programs.js';
 
 const skip = coreRunsHere();
@@ -542,7 +542,7 @@ test('at start every reservation is cleared and onchainSyncedAt removed, before 
   utimesSync(lock, 1, 1);
 
   // The port is taken, so this one ends when it comes to open it, and the records are ready by then.
-  const env = { ...ENV, CHARTER_HOST_PORT: String(await freePort()), CHARTER_DATA_DIR: p.data };
+  const env = { ...ENV, CHARTER_CLAIM_ADDRESS: CLAIM, CHARTER_HOST_PORT: String(await freePort()), CHARTER_DATA_DIR: p.data };
   const { createServer } = await import('node:net');
   const taken = createServer().listen(Number(env.CHARTER_HOST_PORT), '127.0.0.1');
   await once(taken, 'listening');

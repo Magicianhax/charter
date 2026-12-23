@@ -35,8 +35,8 @@ pub struct Times {
     pub abandoned: u64,
 }
 
-/// What `run` uses. No setting changes them: only `charter-host ask`, which is for tests, takes others.
-const TIMES: Times = Times { wait: 5000, held: 45000, abandoned: 60000 };
+/// What `run` uses. No setting changes them: only `charter-host ask` and `--test-lease`, which are for tests, take others.
+pub const TIMES: Times = Times { wait: 5000, held: 45000, abandoned: 60000 };
 
 /// Where the records are. Every call here takes it.
 #[derive(Drop)]
@@ -56,6 +56,11 @@ impl Place {
         let mut folder = data_dir.trim_end_matches('/').to_string();
         folder.push_str("/x402-channels/server");
         Place { folder, times }
+    }
+
+    /// The same place, for another thread.
+    pub fn another(&self) -> Place {
+        Place { folder: self.folder.as_str().to_string(), times: self.times }
     }
 }
 
@@ -237,7 +242,9 @@ fn commit_held(lock: &Lock, place: &Place, reservation: &Reservation, terms: &Te
         Some(it) if it == payment.signature.as_str() => {}
         _ => return Err(Trouble::OtherPayment),
     }
-    // What `verify` saw, as `reserve` wrote it, but for what the collector has claimed since. Nobody else changes a channel that is reserved.
+    // What `verify` saw, as `reserve` wrote it, but for what the collector has claimed since. No other program changes these while the channel
+    // is reserved. The chain can: a refund that was sent earlier is mined, or the door's withdrawal ends. Then this balance is too high,
+    // and counts as fresh until the facilitator is asked again, within 5 minutes.
     let before = record.standing.numbers;
     let Some(least) = before.balance.checked_add(brings(payment)) else { return Err(Trouble::Refused(Refusal::Balance)); };
     let (numbers, synced_at) = match (settled, payment.kind) {

@@ -1,0 +1,96 @@
+//! Leases for tests, in the place of real ones: `charter-host run --test-door <address> --test-lease <folder>`. They give no time and
+//! start nothing. A host that a door can reach can't be started like this (main.rt).
+//!
+//! The folder has a file for each lease, named after its id. What is in it, a status and a number of milliseconds, is what the lease
+//! answers to a tick, and how long it takes for that. `<id>.log` gets a line for each credit and for each that was taken back.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::thread;
+use std::time::Duration;
+
+use crate::base::http::server::Answer;
+use crate::base::json::{Json, get};
+use crate::offer::{add, number};
+use crate::payment::amount;
+
+/// The folder.
+#[derive(Drop)]
+pub struct Leases(pub String);
+
+#[derive(Drop)]
+pub struct Lease {
+    log: String,
+    status: u16,
+    ms: u64,
+}
+
+impl Leases {
+    /// The lease with this id, or None if it has no file.
+    #[unconfined]
+    pub fn find(&self, id: &[u8]) -> Option<Lease> {
+        for &byte in id {
+            if !byte.is_ascii_digit() && !(byte >= b'a' && byte <= b'f') {
+                return None;
+            }
+        }
+        let Ok(id) = str::from_utf8(id) else { return None; };
+        let mut path = self.0.as_str().to_string();
+        path.push('/');
+        path.push_str(id);
+        let Ok(said) = read(path.as_str()) else { return None; };
+        let (status, ms) = said.as_str().split_once(' ')?;
+        path.push_str(".log");
+        Some(Lease { log: path, status: u16::try_from(amount(status)?).ok()?, ms: amount(ms)? })
+    }
+}
+
+impl Lease {
+    #[unconfined]
+    pub fn credit(&self, said: &Json) -> Answer {
+        if self.status == 200 {
+            self.note("credit ", said);
+        }
+        let _ = thread::try_sleep(Duration::from_millis(self.ms));
+        if self.status != 200 {
+            return Answer::error(self.status, "stand_in");
+        }
+        let mut members: Vec<(String, Json)> = Vec::new();
+        add(&mut members, "index", number(index(said)));
+        Answer::json(200, &Json::Obj(members))
+    }
+
+    #[unconfined]
+    pub fn take_back(&self, said: &Json) {
+        self.note("back ", said);
+    }
+
+    #[unconfined]
+    fn note(&self, what: &str, said: &Json) {
+        let mut line = what.to_string();
+        line.push_str(index(said).to_string().as_str());
+        line.push('\n');
+        let _ = append(self.log.as_str(), line.as_bytes());
+    }
+}
+
+fn index(said: &Json) -> u64 {
+    match get(said, "index") {
+        Some(Json::Int(n)) => u64::try_from(*n).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+#[unconfined]
+fn read(path: &str) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut out = String::new();
+    let _ = file.read_to_string(&mut out)?;
+    Ok(out)
+}
+
+#[unconfined]
+fn append(path: &str, line: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().append(true).create(true).open(path)?;
+    file.write_all(line)
+}

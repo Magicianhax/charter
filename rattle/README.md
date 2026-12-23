@@ -493,19 +493,20 @@ short numbers takes many times its length. 64 MiB of the line `1` took 1,600 MiB
 
 The host in Rattle, being built. **Nothing runs it yet**: the host that runs is `src/host/main.ts`. It reads the same env file, so
 that one can take the place of the other. So far it answers `GET /v1/offer` and `GET /v1/health`, and judges whether a request to a route of
-a lease came from the door. It has no leases, so the door gets 404 `not_found` there. `POST /v1/leases`, which opens one, is not there yet
+a lease came from the door. It can take the door's payment for an interval, below, but has no leases yet, so the door gets 404 `not_found` there. `POST /v1/leases`, which opens one, is not there yet
 and is 404 for everybody. The offer has no `home.free`, since how many homes are free is not known before there are leases and disks.
 
 | Command | What it does |
 |---|---|
 | `charter-host run` | Serves on 127.0.0.1 at `CHARTER_HOST_PORT`. It exits with 1 when a setting is wrong, and names it, or when the channel records can't be made ready |
 | `charter-host run --test-door <address>` | The same, with the door's address given, for tests. Refused unless the name in `CHARTER_HOST_URL` ends with `.example`, which nobody can have, so no host that a door can reach runs like this |
+| `charter-host run --test-door <address> --test-lease <folder> [wait held abandoned]` | The same, with stand-ins for leases in that folder (`host/src/stand_in.rt`), for tests of paid ticks. Refused without `--test-door`, so also where that is. The three are as for `ask` |
 | `charter-host ask [data folder [wait held abandoned]]` | Answers questions, below. The three are times of a lock in milliseconds, in place of 5000, 45000 and 60000 |
 
 Without `--test-door` the door is not known yet, and every route that needs it answers 401 to everybody.
 
 **What Rattle checked:** the code does not panic. Of `paid.rt`, which `build.sh` copies from `core/`, the contract that it has there.
-Nothing calls it yet. And of `payment::charge` what `host/specs/Charge.antt` says, under "Payments", below. **No contract says who is let in**, or that a setting is read rightly.
+No lease calls it yet. And of `payment::charge` what `host/specs/Charge.antt` says, under "Payments", below. **No contract says who is let in**, or that a setting is read rightly.
 
 **What is only tested** (`src/rattle-host/`):
 
@@ -513,10 +514,12 @@ Nothing calls it yet. And of `payment::charge` what `host/specs/Charge.antt` say
   the same, or the request is in a table below and Rattle refuses it. In none did Rattle let in what the TypeScript host refuses.
 - `config.test.ts`: 10,000 random sets of variables. Either both refuse, or both give the same offer and the same settings, or
   the difference is in a table below.
+- `paid-tick.test.ts` and `shared-records.test.ts`: under "A paid tick" and "The collector", below.
 - `payment.test.ts` and `channels.test.ts`: under "Payments" and "Channel records", below.
 
 The claim key's file is never opened: `CHARTER_CLAIM_KEY_FILE` has to be set, as for the other host, and is not looked at. The address comes from
-`CHARTER_CLAIM_ADDRESS`, and nothing here can tell that it is the key's.
+`CHARTER_CLAIM_ADDRESS`, and nothing here can tell that it is the key's. The collector, below, can. If a channel on record names another claim address,
+the host stops at start and says both, before it changes anything.
 
 ### Settings that it refuses
 
@@ -559,7 +562,7 @@ The body is judged before the signature, as by the TypeScript host.
 ### Payments
 
 The door pays with x402's `batch-settlement` of `@x402/evm` 2.28.0: one channel for each host, and vouchers that it signs for a running total.
-`payment::judge` says whether a payment is to be charged, and nothing that a client can send to it over HTTP reaches it yet.
+`payment::judge` says whether a payment is to be charged.
 
 **What Rattle checked:** `payment::charge` gives a new total only if it is the old total and one price, is the number that was signed, is
 within the channel's balance and is over what the host has collected. Where the old total comes from is not part of that: with no record it
@@ -572,7 +575,9 @@ total, and it asked for the facilitator exactly when the library did. Four proce
 Rattle's side:** `reserve` and `commit`, which do the charging, have only the cases of `channels.test.ts`.
 
 The facilitator is to be asked, by the library's rule, about each deposit, about a channel with no record, and about one whose numbers are more than
-5 minutes old. Rattle then judges again with what the facilitator said.
+5 minutes old. Rattle then judges again with what the facilitator said. **Between two such questions the chain may change**, and then the numbers on
+record are wrong for up to 5 minutes. A refund that was sent earlier can be mined, or the door's withdrawal can end, also while a payment is
+reserved. The balance on record is then too high, and vouchers over the real one are taken. The library has the same 5 minutes.
 
 The library takes these, or the TypeScript host with it, and Rattle refuses them. The door's own client makes none of them:
 
@@ -588,7 +593,7 @@ The library takes these, or the TypeScript host with it, and Rattle refuses them
 | `extensions` with anything in it | Not read |
 | `x402Version` 1 | Not read |
 | Base64 with no padding, or bytes that are not UTF-8 | Not read |
-| A refund, or a deposit by Permit2. The TypeScript host refuses them too, later | Not read |
+| A refund, which the TypeScript host has the facilitator settle, or a deposit by Permit2, which it refuses later | Not read |
 | A price of 0 | There are no such terms |
 
 ### Channel records
@@ -629,6 +634,57 @@ None of these can happen while everybody holds locks for less than a minute, and
 | A file with another name than a channel's, or an id in capitals | `list` reads it, and fails if it is no record | Passed over |
 | A record that is JSON, with an amount or a time that is not in form | Used, or fails later | An error |
 | A new record | Renamed | Synced to the disk first |
+
+### A paid tick
+
+`routes::paid` takes the door's payment for one interval. The lease is given to it as two calls: `credit`, which gives the time, and `take_back`.
+
+1. Read the payment header and judge it.
+2. If it says so, ask the facilitator (`/verify`), and judge again with its numbers.
+3. Reserve the channel. If its record changed meanwhile, go back to 1, three times at most.
+4. `credit`. If the lease says no (400 or more), end the reservation and pass on its answer.
+5. For a deposit, have the facilitator settle it (`/settle`). It is asked once.
+6. Charge the channel, and answer. If 5 or 6 fails: `take_back`, end the reservation, and answer 500.
+
+No lock is held while the facilitator is asked. If the door hangs up after 3, the rest is done all the same.
+
+**The facilitator** is asked over loopback, at `CHARTER_EGRESS_FACILITATOR_PORT`, with 30 seconds and 64 KiB for each answer. Its yes counts only with a status of
+2xx, `true`, the door as the payer, and this channel's id beside the four numbers. A settlement also has to name Base and a transaction. Numbers beside a no
+are never used.
+
+**After a deposit that failed** the money may be in the channel. The host then asks the facilitator about the next payment, which sees it. The door's
+own client gets through this by itself: if the deposit is there it pays with a voucher alone, and if it is not it waits until the signature of the deposit
+has run out, 5 minutes after it was made, and signs another.
+
+**If the reservation can't be ended** the channel takes no payment, and with it no home on this host. That is logged as `can't free channel`, and the host tries again
+each second until it can, logged as `freed channel`. The usual reason is the lock of a collector that died, which goes with a sweep, so within about
+2 minutes. The reservation ends by itself after 5, and a start of the host ends it.
+
+`paid-tick.test.ts` has the door's real client (`doorPayer`) pay both hosts, and compares answers, records and what the facilitator is asked. No contract says
+that these steps are done, or in this order. It differs from the TypeScript host here:
+
+| | The TypeScript host | Here | Test in `paid-tick.test.ts` |
+|---|---|---|---|
+| `/verify` fails, can't be read, or says no with another status than 2xx | 402 with the reason, or 502 | 500 | `/verify fails` |
+| `/settle` fails or says no, or the charge fails | 402 with a `PAYMENT-RESPONSE` that says no, or 502 | 500 with none | `after each failure the tick is taken back` |
+| `/settle` says `settlement_pending` | Asked again | As any other no | The same |
+| A yes that does not name the door as the payer, or a settlement with no transaction or for another network | Taken | A failure | The same, and `/verify fails` |
+| A settlement with numbers that are not in form, or of another channel | Taken as they are | A failure | `after each failure the tick is taken back` |
+| Both `payment-signature` and `x-payment` | The facilitator may be asked, and the channel is reserved, before the 403 | 403 at once | `a payment header that comes twice` |
+| A refund | Sent to the facilitator (`/verify` and `/settle`), and no tick | 402, as for no payment, and nobody is asked | `a refund on the tick route changes nothing` |
+| A reservation that can't be ended | Waits for the lock without end | Tries for 5 minutes | `a reservation that can't be cleared` |
+| Time for an answer of the facilitator | 90 seconds | 30 | `/settle takes the deposit and is slow` |
+
+### The collector
+
+`charter-host collect`, in TypeScript (`src/host/collect.ts`), has the claim key and collects what this host charged: the TypeScript host's own code for
+that, on the same records. The two run at the same time and share only the files. It also removes locks older than 60 seconds, once a minute.
+
+`shared-records.test.ts` runs both on one folder: 5,000 ticks on 4 channels, a collection every 50 ms, and 30 kills of one or the other with `SIGKILL`,
+half of them while somebody holds a lock. No total goes down, each tick that is accepted adds one price, all is collected in the end, and no tick is charged that
+was not credited. The locks have shorter times there. It prints its seed, and `SEED=<number>` takes that again, though the kills do not fall in the same place twice.
+
+A tick that was credited and not charged when the host was killed stays credited: the door's next try is for the same tick.
 
 ### Questions
 

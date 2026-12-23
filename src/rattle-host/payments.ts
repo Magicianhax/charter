@@ -20,8 +20,8 @@ import { DOOR } from './programs.js';
 
 export const NETWORK = 'eip155:8453';
 export const PAY_TO = '0x00000000000000000000000000000000000000b1';
-const CLAIM_KEY: Hex = `0x${'ab'.repeat(32)}`;
-/** The claim key's address. The key is for tests only. */
+/** The claim key of these tests, which holds nothing, and its address. */
+export const CLAIM_KEY: Hex = `0x${'ab'.repeat(32)}`;
 export const CLAIM = claimSigner(CLAIM_KEY).address;
 export const STRANGER = privateKeyToAccount(`0x${'ef'.repeat(32)}`);
 const ZERO = `0x${'0'.repeat(40)}`;
@@ -75,8 +75,7 @@ const MULTICALL = parseAbi([
 
 export interface Library {
   storage: ChannelStorage;
-  /** By channel id in lower case. */
-  chain: Map<string, { balance: bigint; claimed: bigint }>;
+  chain: Chain;
   requirements(price: bigint): Promise<PaymentRequirements>;
   /** What the facilitator says now of a channel, as `verify` or `settle` would. */
   says(id: string): Seen;
@@ -89,10 +88,13 @@ export interface Library {
   take(header: string, price: bigint): Promise<{ total?: bigint; why?: string; asked: boolean; seen?: Seen }>;
 }
 
-export async function library(storage: ChannelStorage = new InMemoryChannelStorage()): Promise<Library> {
-  const chain: Library['chain'] = new Map();
+/** What the chain has of each channel, by its id in lower case. */
+export type Chain = Map<string, { balance: bigint; claimed: bigint }>;
+
+/** The library's own facilitator, on a chain that is a map. */
+export function facilitatorOn(chain: Chain): Facilitator {
   const at = (id: unknown) => chain.get(String(id).toLowerCase()) ?? { balance: 0n, claimed: 0n };
-  const facilitator = new Facilitator({
+  return new Facilitator({
     getAddresses: () => [STRANGER.address],
     getCode: async () => undefined,
     readContract: async ({ functionName, args }: { functionName: string; args: unknown[] }) => {
@@ -112,6 +114,12 @@ export async function library(storage: ChannelStorage = new InMemoryChannelStora
     },
     waitForTransactionReceipt: async () => ({ status: 'success' }),
   } as never);
+}
+
+export async function library(storage: ChannelStorage = new InMemoryChannelStorage()): Promise<Library> {
+  const chain: Chain = new Map();
+  const at = (id: unknown) => chain.get(String(id).toLowerCase()) ?? { balance: 0n, claimed: 0n };
+  const facilitator = facilitatorOn(chain);
   let asked = false;
   let seen: Seen | undefined;
   const client = {

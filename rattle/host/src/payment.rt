@@ -15,7 +15,7 @@ use crate::offer::{add, number};
 
 const SCHEME: &str = "batch-settlement";
 /// Base, as x402 names it and as typed data does.
-const NETWORK: &str = "eip155:8453";
+pub const NETWORK: &str = "eip155:8453";
 const CHAIN: u64 = 8453;
 
 /// USDC on Base, and x402's `x402BatchSettlement`.
