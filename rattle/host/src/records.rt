@@ -20,7 +20,7 @@ use crate::base::json::{self, Json};
 use crate::base::store;
 use crate::kept::HomeRecord;
 use crate::lease::Lease;
-use crate::shapes::Record;
+use crate::shapes::{Record, whole_pairs};
 
 /// A file over this is warned of: 16 MiB. `store` writes none over 64 MiB, and then no lease could be opened or paid.
 const LARGE: usize = 16777216;
@@ -145,20 +145,26 @@ impl Records {
         f(&held.contents)
     }
 
-    /// Lets the function change the records, saves them, and gives what it gave. After an error nothing changed, but for one case that
-    /// only a stop of the host can bring out: if the files could not be put back either, `homes.json` may have the change that is not
-    /// in `leases.json`. The next change that is saved puts both right.
+    /// Lets the function change the records, saves them, and gives what it gave. **If the function gives an `Err` of its own, nothing is
+    /// saved** and what it changed is dropped: that is `Ok(Err(..))`. An outer `Err` is that of a write.
     ///
-    /// The homes are written first, so that a paid home is never closed in one file and unpaid in the other. If nothing changed,
-    /// nothing is written.
+    /// After either nothing changed, but for one case that only a stop of the host can bring out: if the files could not be put back
+    /// after a write that failed, `homes.json` may have the change that is not in `leases.json`. The next change that is saved puts
+    /// both right.
+    ///
+    /// The homes are written first, so that a paid home is never closed in one file and unpaid in the other. A file whose records did not
+    /// change is not written, unless its last write failed: what it holds is then not known.
     #[unconfined]
-    pub fn change<T: Drop, F: FnOnce(&mut Contents) -> T + Unconditional>(&self, f: F) -> io::Result<T> {
+    pub fn change<T: Drop, E: Drop, F: FnOnce(&mut Contents) -> Result<T, E> + Unconditional>(&self, f: F) -> io::Result<Result<T, E>> {
         let mut held = self.held.lock();
         let mut next = held.contents.clone();
-        let given = f(&mut next);
+        let given = match f(&mut next) {
+            Ok(it) => it,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         held.save(&next)?;
         held.contents = next;
-        Ok(given)
+        Ok(Ok(given))
     }
 
     /// A line for the log and the alerts while a file is over 16 MiB, at most once a day.
@@ -222,7 +228,7 @@ impl Kept {
         let mut path = data_dir.trim_end_matches('/').to_string();
         path.push('/');
         path.push_str(name);
-        let held = match store::load(path.as_str()) {
+        let held = match load(path.as_str()) {
             Ok(held) => held,
             Err(error) => return Err(cannot(name, match error.kind() {
                 ErrorKind::InvalidData => "it is not JSON",
@@ -270,6 +276,16 @@ impl Kept {
         self.length = next.len();
         self.text = Some(next);
         Ok(())
+    }
+}
+
+/// As `store::load`, but that it takes half of a surrogate pair (`whole_pairs`).
+#[unconfined]
+fn load(path: &str) -> io::Result<Option<Json>> {
+    let Some(bytes) = store::load_bytes(path)? else { return Ok(None); };
+    match json::read(whole_pairs(bytes.as_slice()).as_slice()) {
+        Ok(v) => Ok(Some(v)),
+        Err(_) => Err(io::Error::from(ErrorKind::InvalidData)),
     }
 }
 

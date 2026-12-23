@@ -48,7 +48,7 @@ fn answer(operation: u8, bytes: &[u8]) -> Result<Json, String> {
             Ok(written(&c))
         }
         b'a' => request(bytes),
-        b'R' | b'S' | b'l' | b't' => crate::ask_rules::answer(operation, bytes),
+        b'R' | b'S' | b'N' | b'l' | b't' => crate::ask_rules::answer(operation, bytes),
         _ => Err("op".to_string()),
     }
 }

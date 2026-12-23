@@ -197,6 +197,10 @@ pub fn woke_up(l: &mut Lease, now: u64) {
 
 /// Takes back an interval, at the rate in force now: one that was paid awake may have been stretched since. Says whether it did: with
 /// no interval to take back, or less paid time than one, nothing changes. After a tick that `on_tick` added there always is.
+///
+/// **A lease's first tick is not undone by this alone.** Its count is 0 again, but it stays `Running`, and `paid_through` stays at the
+/// time that the tick started from, where it was None before. So the caller has to close it, or to put both back, as `undoTick` in
+/// src/host/server.ts does.
 pub fn without_interval(l: &mut Lease, interval: u64) -> bool
     ensures gives_back {
         (before : types.lease-Lease) (index now : ℕ) → specs.Counted before l.old index now interval

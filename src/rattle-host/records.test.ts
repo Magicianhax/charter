@@ -1,7 +1,8 @@
 // The files of the leases and the homes in Rattle (rattle/host/src/{records,shapes}.rt), against LeaseStore and HomeStore.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { coreRunsHere, seeded } from '../door/test-core.js';
@@ -10,7 +11,7 @@ import { LeaseStore } from '../host/store.js';
 import { freePort } from '../rattle-base/serve.js';
 import type { Lease } from '../types.js';
 import { askHost } from './ask.js';
-import { HOME_IDS, NOW, randomHome, randomLease } from './leases.js';
+import { HOME_IDS, NOW, pick, randomHome, randomLease } from './leases.js';
 import { ENV, startProgram } from './programs.js';
 
 const skip = coreRunsHere();
@@ -210,9 +211,126 @@ test('a listed difference: an edit by hand while the host runs is not seen, and 
   store.put(LEASE);
   assert.deepEqual(store.all(), [OTHER, LEASE]);
 
-  const third = { ...LEASE, id: '03'.repeat(16) };
-  assert.deepEqual(await records(dir, [['edit', '[]'], ['read'], ['putLease', third]]), ['ok', json([[OTHER, LEASE], []]), 'ok']);
-  assert.deepEqual(held(dir, 'leases.json'), json([OTHER, LEASE, third]));
+  // A new start reads the edit.
+  assert.deepEqual(await records(dir, [['read']]), [json([[OTHER, LEASE], []])]);
+
+  // Of a host that runs, it is lost: once some of these changes are saved the file is emptied, and the last one still has them all.
+  writeFileSync(join(dir, 'leases.json'), JSON.stringify([{ ...LEASE, restarts: 0 }]));
+  let isOver = false;
+  let isEdited = false;
+  const asked = askHost([{ op: 't', bytes: Buffer.from(JSON.stringify([dir, 8, 300])) }], 120_000).finally(() => { isOver = true; });
+  while (!isOver && !isEdited) {
+    if ((held(dir, 'leases.json') as Lease[])[0]!.restarts! > 0) {
+      writeFileSync(join(dir, 'by-hand'), '[]');
+      renameSync(join(dir, 'by-hand'), join(dir, 'leases.json'));
+      isEdited = true;
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const [a] = await asked;
+  assert.ok(isEdited && a!.ok);
+  assert.equal((JSON.parse(a!.bytes.toString()) as number[])[0], 1600);
+  assert.equal((held(dir, 'leases.json') as Lease[])[0]!.restarts, 1600);
+
+  // Nor can a question of a test make one.
+  assert.equal(await records(dir, [['edit', '[]']]), 'shape');
+});
+
+test('a change that refuses after it changed something saves nothing, and is not visible', { skip }, async (t) => {
+  const dir = folder(t);
+  assert.deepEqual(await records(dir, [['putBoth', LEASE, HOME]]), ['ok']);
+  const before = ['leases.json', 'homes.json'].map((name) => [readFileSync(join(dir, name), 'utf8'), statSync(join(dir, name)).ino]);
+  assert.deepEqual(await records(dir, [['putBothAndRefuse', OTHER, { ...HOME, paidMs: 8 }], ['read']]), ['refused', json([[LEASE], [HOME]])]);
+  assert.deepEqual(['leases.json', 'homes.json'].map((name) => [readFileSync(join(dir, name), 'utf8'), statSync(join(dir, name)).ino]), before);
+});
+
+test('a change of the leases alone does not write homes.json, and one of the homes alone not leases.json', { skip }, async (t) => {
+  const dir = folder(t);
+  const files = (): number[] => ['leases.json', 'homes.json'].map((name) => statSync(join(dir, name)).ino);
+  // As TypeScript writes them, with a home twice, so that this host would write other bytes.
+  writeFileSync(join(dir, 'leases.json'), JSON.stringify([LEASE], null, 1));
+  writeFileSync(join(dir, 'homes.json'), JSON.stringify([HOME, HOME], null, 1));
+  const [leases, homes] = files();
+  assert.deepEqual(await records(dir, [['putHome', HOME], ['putLease', OTHER]]), ['ok', 'ok']);
+  // One write at most, since the second of two could have the first number again.
+  const [leases2, homes2] = files();
+  assert.ok(leases2 !== leases && homes2 === homes);
+  assert.deepEqual(await records(dir, [['putHome', { ...HOME, paidMs: 8 }]]), ['ok']);
+  const [leases3, homes3] = files();
+  assert.ok(leases3 === leases2 && homes3 !== homes2);
+});
+
+/** What `Records` makes of a text before it looks at the records in it. */
+const askText = (texts: string[]) => askHost(texts.map((it) => ({ op: 'N', bytes: Buffer.from(it) })));
+
+/** With each half of a surrogate pair as U+FFFD, in names too, which is what docker is given of it. */
+const wellFormed = (v: unknown): unknown =>
+  typeof v === 'string' ? v.toWellFormed()
+    : Array.isArray(v) ? v.map(wellFormed)
+      : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([name, it]) => [name.toWellFormed(), wellFormed(it)])) : v;
+
+test('a listed difference: half of a surrogate pair in a lease is read as U+FFFD, which is what its box got', { skip }, async (t) => {
+  // What Node hands to docker.
+  assert.equal(Buffer.from('\ud800').toString('hex'), 'efbfbd');
+  assert.equal(execFileSync(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', 'a\udc00\ud800b']).toString('hex'), '61efbfbdefbfbd62');
+
+  const dir = folder(t);
+  const script = 'print(1) # \ud800 \udc00 \ud83d\ude00 \ud800\ud800x \\ud800 é\u0000';
+  const odd: Lease = { ...LEASE, id: '04'.repeat(16), job: { image: 'x\udfff', args: { SCRIPT: script, 'A\ud800': '\ud800' } } };
+  const store = new LeaseStore(join(dir, 'leases.json'));
+  for (const l of [LEASE, odd, OTHER]) store.put(l);
+  const text = readFileSync(join(dir, 'leases.json'), 'utf8');
+  assert.ok(text.includes('# \\ud800 \\udc00'));
+
+  const want = wellFormed(json([LEASE, odd, OTHER])) as Lease[];
+  assert.equal(want[1]!.job.args.SCRIPT, 'print(1) # \ufffd \ufffd \ud83d\ude00 \ufffd\ufffdx \\ud800 é\u0000');
+  assert.deepEqual(await records(dir, [['read']]), [[want, []]]);
+  // Not written before something changes.
+  assert.equal(readFileSync(join(dir, 'leases.json'), 'utf8'), text);
+  const third = { ...LEASE, id: '05'.repeat(16) };
+  assert.deepEqual(await records(dir, [['putLease', third]]), ['ok']);
+  assert.deepEqual(store.all(), [...want, json(third)]);
+
+  writeFileSync(join(dir, 'homes.json'), JSON.stringify([{ ...HOME, sys: ['\ud800'], later: '\udc00' }]));
+  assert.deepEqual((await records(dir, [['read']]) as [[unknown, unknown]])[0][1], [json({ ...HOME, sys: ['\ufffd'], later: '\ufffd' })]);
+});
+
+test('100,000 random texts of backslashes, u, digits, quotes and halves: the string that JSON.parse(..).toWellFormed() gives, or refused by both', { skip }, async () => {
+  const random = seeded(16);
+  const PARTS = ['\\', '\\', '\\\\', 'u', 'U', '"', 'd', '8', '0', 'F', 'g', 'n', ' ', 'é', '😀', '\\ud800', '\\uDBFF', '\\udc00', '\\uDfFf', '\\ud83d\\ude00', '\\uD83D\\uDE00', '\\ud7ff', '\\ue000', '\\u0000', '\\u005c', '\\ud80', '\\\\ud800', '\\"', '\\n'];
+  const fixed = ['"\\ud800"', '"\\ud800', '"\\ud800\\"', '\\ud800', '"" \\ud800', '["\\ud800"\\udc00]', '"\\ud800\\ud83d\\ude00"', '"\\udc00\\ud800"', '"\\ud800\\n\\udc00"', '"\\ud800udc00"', '"\\\\ud800"', '"\\\\\\ud800"', '"\\ud800\\', '"\\ud800\\u', '"\\ud800\\udc0', '"\\ud800\\\\udc00"', ''];
+  const texts = [...fixed, ...Array.from({ length: 100_000 - fixed.length }, () => {
+    // Half of them only of parts that a string may have, or few would be JSON.
+    const from = random(2) ? PARTS : PARTS.slice(13, 25).concat(PARTS.slice(26));
+    const inner = Array.from({ length: random(9) }, () => pick(random, from)).join('');
+    return random(20) ? `"${inner}"` : inner;
+  })];
+  let [read, changed, refused] = [0, 0, 0];
+  const got = await askText(texts);
+  texts.forEach((text, i) => {
+    let theirs: unknown;
+    try { theirs = JSON.parse(text); } catch { refused++; return assert.equal(got[i]!.ok, false, text); }
+    read++;
+    if (JSON.stringify(theirs) !== JSON.stringify(wellFormed(theirs))) changed++;
+    assert.ok(got[i]!.ok, text);
+    assert.deepEqual(JSON.parse(got[i]!.bytes.toString()), wellFormed(theirs), text);
+  });
+  assert.ok(read > 40_000 && changed > 20_000 && refused > 20_000, `${read} read, ${changed} changed, ${refused} refused`);
+});
+
+test('any other text that JSON.parse takes: one that the host in TypeScript can write is read', { skip }, async (t) => {
+  const dir = folder(t);
+  const every = Array.from({ length: 0x3000 }, (_, i) => String.fromCharCode(i)).join('');
+  const args = { [every]: every, '': '', b: '1', 2: '2', ['__proto__']: 'x', SCRIPT: '\ufeff\u2028\u2029\uffff\u{10ffff}\0' };
+  const l = { ...LEASE, job: { image: every, args } };
+  new LeaseStore(join(dir, 'leases.json')).put(l);
+  assert.deepEqual(await records(dir, [['read']]), [[[json(l)], []]]);
+  // What that host never writes: more than 64 deep, and bytes that are not UTF-8. Both stop the start.
+  const deep = `${'['.repeat(65)}${']'.repeat(65)}`;
+  for (const text of [`[{"id":${deep}}]`, Buffer.concat([Buffer.from('[{"id":"'), Buffer.from([0xff]), Buffer.from('"}]')])]) {
+    JSON.parse(text.toString());
+    assert.equal(await withText(t, text), "can't read leases.json in CHARTER_DATA_DIR: it is not JSON");
+  }
 });
 
 test('over 16 MiB warns, once a day', { skip }, async (t) => {

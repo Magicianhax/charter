@@ -585,9 +585,11 @@ with the reason, and is left as it is. A second record with the same id takes th
 | A record whose member is not what `src/types.ts` says, such as an unknown `state`, a time that is no whole number from 0 to 2^53 - 1, `null` for a member that may be missing (but for `access`), an id that is not 32 digits of lower-case hex, or 16 for a home, a port that is 0 or over 65535, `false` where only `true` is written, a `layout` other than 2, `hoursPerPaidHour` of 0, or only one of `everyMinutes` and `awakeMinutes` | Read | The host does not start, and names the file, the record and the member |
 | A damaged `homes.json` | The host runs, and fails each time that it looks at the homes | The host does not start. With no homes it is not looked at, as there |
 | A file that somebody edits while the host runs | Counts at once | Not seen, and the next change writes over it. Stop the host first |
+| Half of a surrogate pair alone in a `\u` escape, which a job may have, such as `"\ud800"` | Kept | Read as U+FFFD, and so written with the next change. The box got that too: Node gives docker the job as UTF-8, where such a half is U+FFFD |
 | A tick, or another change, that would give a number over 2^53 - 1 | A rounded number is written | The tick is refused as `NoTime`, and any other change is not saved |
 | Taking back an interval from a lease with none, or with less paid time than one interval | The number or the time goes below 0 | Nothing changes, and it says so |
 | A number in a body for `/sleep` written as `1e3` or `60.0` | Read as 1000 and 60 | `bad_request` |
+| A file with more than 64 arrays and objects one inside another, with bytes that are not UTF-8, or over 64 MiB | Read | The host does not start. The TypeScript host never writes the first two: a job's arguments are strings, and it writes UTF-8 |
 | A write that failed | The next change writes one file | The next change writes that file again, and fails too while it can't |
 
 A log line warns when either file is over 16 MiB, at most once a day (`Records::warning`, which nothing calls yet). Over 64 MiB none is written.
@@ -604,11 +606,12 @@ A log line warns when either file is over 16 MiB, at most once a day (`Records::
 | `a` | The body of a request that is let in. A line with `[origin, door, now]`, where `door` is an address or null, comes first, then the head of the request, then its body | `shape`, `head`, `bad_request`, `not_door` |
 | `R` | What each rule says of a lease, and the lease after it, for `[lease, [[rule, argument, ..], ..]]`: each step works on the lease that the last one left. The rules have their names in TypeScript | `shape`, or the member of the lease that is wrong |
 | `S` | A rule about places, homes or many leases, for `[rule, argument, ..]` | The same |
+| `N` | The value of a text, as these two files are read | `not_json` |
 | `l` | What `Records` says to each step, for `[folder, with homes, [[step, argument, ..], ..]]`. **It writes in that folder** | The same, or why the files can't be read |
 | `t` | How many changes were saved and how many reads saw another thing than the file, for `[folder, threads, changes]` | The same |
 | any other | | `op` |
 
-`R`, `S`, `l` and `t` are in `host/src/ask_rules.rt`. To add one, add a line to `answer` in `host/src/ask.rt` and to this table. A test asks it with `askHost()`. To add a setting, add its name to
+`R`, `S`, `N`, `l` and `t` are in `host/src/ask_rules.rt`. To add one, add a line to `answer` in `host/src/ask.rt` and to this table. A test asks it with `askHost()`. To add a setting, add its name to
 `KNOWN` and its line to `read` in `host/src/config.rt`, its values to `VALUES` in `config.test.ts`, and a row to `docs/env.md`. To add a
 route, see `host/src/routes.rt`.
 
