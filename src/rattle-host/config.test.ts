@@ -1,6 +1,9 @@
 // The settings of the host in Rattle, against those of the host in TypeScript: loadConfig in src/host/config.ts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { constants, mkdtempSync, openSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { modeOf } from '../core/rules.js';
 import { coreRunsHere, seeded } from '../door/test-core.js';
@@ -60,6 +63,9 @@ function isPlainUrl(text: string): boolean {
   return !/^(\d+|0x.*)$/i.test(host.split('.').at(-1)!) || host.split('.').every((label) => /^(0|[1-9]\d*)$/.test(label)) && host.split('.').length === 4;
 }
 
+/** Whether a folder has a part `.` or `..`, or an empty one. Slashes at its end are no part. */
+const isOddFolder = (path: string): boolean => /[^/]/.test(path) && path.replace(/\/+$/, '').replace(/^\//, '').split('/').some((part) => ['', '.', '..'].includes(part));
+
 /** What the Rattle host refuses and the TypeScript host takes: the setting that it names, when, and why. rattle/README.md lists them too. */
 const DIFFERENT: Array<{ setting: RegExp; when: (env: Env, name: string) => boolean; why: string }> = [
   { setting: /./, when: (env, name) => /[^ -~]/.test((env[name] ?? '').replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '')), why: 'JavaScript and Rattle trim, lower and match such characters in other ways' },
@@ -70,6 +76,7 @@ const DIFFERENT: Array<{ setting: RegExp; when: (env: Env, name: string) => bool
   { setting: /^CHARTER_ANON_(HS_DIR|PIDFILE)$/, when: (env, name) => trimmed(env, name) !== '', why: 'only onion homes use them, and a host whose homes have no public address needs them' },
   { setting: /^CHARTER_HOME_WEB_(DOMAIN|LISTEN_PORT)$/, when: (env, name) => trimmed(env, name) !== '', why: 'no web names here yet' },
   { setting: /^CHARTER_CORE_PAID$/, when: (env, name) => ['off', 'shadow'].includes(trimmed(env, name)), why: 'the rule is always on here' },
+  { setting: /^CHARTER_(DATA|HOME)_DIR$/, when: (env, name) => isOddFolder(trimmed(env, name)), why: 'path.join drops such parts, and after a link that can be another folder' },
   { setting: /^CHARTER_CLAIM_ADDRESS$/, when: (env, name) => !/^0x[0-9a-f]{40}$/.test(trimmed(env, name)), why: 'new: this host never sees the key' },
   { setting: /^CHARTER_EGRESS_(DOOR|FACILITATOR)_PORT$/, when: (env, name) => !(/^\d+$/.test(trimmed(env, name)) && Number(trimmed(env, name)) >= 1 && Number(trimmed(env, name)) <= 65535), why: 'new' },
 ];
@@ -98,6 +105,9 @@ function compare(env: Env, free: number | null, our: Read): 'same' | 'both refus
 
 // ---- Random settings
 
+/** Folders that `path.join` writes in another way than they are given, or that lead out of where they start. */
+const ODD_FOLDERS = ['/srv//data', './data', '.', '..', '/srv/x/../data', '//srv/data', '/srv/./data', '/srv/data/..', '../data', '/srv/data/.'];
+
 /** For each setting some values that a host may take, and some that it should not. */
 const VALUES: Record<string, [good: string[], bad: string[]]> = {
   CHARTER_HOST_URL: [
@@ -112,7 +122,7 @@ const VALUES: Record<string, [good: string[], bad: string[]]> = {
   CHARTER_CLAIM_KEY_FILE: [['/k', 'k'], []],
   CHARTER_CLAIM_ADDRESS: [[`0x${'cd'.repeat(20)}`], ['0x', `0x${'CD'.repeat(20)}`, `0x${'c'.repeat(39)}`, 'x']],
   X402_FACILITATOR_URL: [['https://facilitator.payai.network'], ['https://other.example']],
-  CHARTER_DATA_DIR: [['/srv/data', '/srv/data/', 'data', '/'], []],
+  CHARTER_DATA_DIR: [['/srv/data', '/srv/data/', '/srv/data//', 'data', 'a/b', '/', '//', '/srv/.data', '/srv/..data'], ODD_FOLDERS],
   CHARTER_ALLOW_IMAGES: [['charter-job-python', ' charter-job-python , charter-job-fetch,', 'a,a', 'charter-job-python,charter-home', 'charter-hermes', 'charter-rattle-home,x', 'charter-job-rattle'], [',', ' , ,']],
   CHARTER_PROXY: [['socks5://172.17.0.1:9150', 'x'], []],
   CHARTER_JOB_DNS: [['172.17.0.1', '010.0.0.255'], ['172.17.0', '1.2.3.4.5', '1.2.3.256', '1.2.3.0001', '1..2.3', 'a.b.c.d']],
@@ -130,7 +140,7 @@ const VALUES: Record<string, [good: string[], bad: string[]]> = {
   CHARTER_ANON_PIDFILE: [[], ['/pid']],
   CHARTER_HOME_WEB_DOMAIN: [[], ['homes.example.net', '*.x', 'a']],
   CHARTER_HOME_WEB_LISTEN_PORT: [[], ['7402', '0', '65536']],
-  CHARTER_HOME_DIR: [['/srv/homes'], []],
+  CHARTER_HOME_DIR: [['/srv/homes', '/srv/homes/', 'homes', '/'], ODD_FOLDERS],
   CHARTER_HOME_NETWORK: [['net'], []],
   CHARTER_HOME_SOCKS_PORT: [['1', '9150', '65535'], ['0', '65536', 'x']],
   CHARTER_HOME_HTTP_PORT: [['1', '9180', '65535'], ['0', '65536', 'x']],
@@ -190,8 +200,9 @@ test('10,000 random env files: both refuse, or both give the same offer', { skip
     const how = compare(env, free, got[i]!);
     counts[how] = (counts[how] ?? 0) + 1;
   });
-  const said = JSON.stringify(counts);
-  assert.ok(counts.same! > 3_000 && counts['both refuse']! > 1_000, said);
+  const withHomes = cases.filter(({ env }, i) => 'offer' in got[i]! && Number(env.CHARTER_MAX_HOMES) > 0).length;
+  const said = JSON.stringify({ ...counts, withHomes });
+  assert.ok(counts.same! > 3_000 && counts['both refuse']! > 1_000 && withHomes > 2_000, said);
   DIFFERENT.forEach(({ setting }, i) => assert.ok(counts[i]! >= 5, `${setting}: ${said}`));
 });
 
@@ -255,6 +266,11 @@ test('refused at start, by name', { skip }, async () => {
     ['CHARTER_HOME_WEB_DOMAIN', { ...HOMES, CHARTER_HOME_WEB_DOMAIN: 'homes.example.net' }],
     ['CHARTER_HOME_WEB_DOMAIN', { ...FULL, CHARTER_HOME_WEB_DOMAIN: 'homes.example.net' }],
     ['CHARTER_ANON_HS_DIR', { ...HOMES, CHARTER_ANON_HS_DIR: '/x' }],
+    ...['/srv//data', './data', '.', '..', '/srv/x/../data'].flatMap((dir): Array<[string, Env]> => [
+      ['CHARTER_DATA_DIR', { ...HOMES, CHARTER_DATA_DIR: dir }],
+      ['CHARTER_DATA_DIR', { ...FULL, CHARTER_DATA_DIR: dir }],
+      ['CHARTER_HOME_DIR', { ...HOMES, CHARTER_HOME_DIR: dir }],
+    ]),
     // A name with a slip in it, one of another program, an empty one, and one in lower case.
     ['CHARTER_MAX_HOME', { ...FULL, CHARTER_MAX_HOME: '1' }],
     ['CHARTER_DOOR_PORT', { ...FULL, CHARTER_DOOR_PORT: '1' }],
@@ -292,11 +308,17 @@ test('a door for tests is refused on an address that a door could reach', { skip
   }
 });
 
-test('the claim key file is never opened', { skip }, async (t) => {
-  // It is not there, as ENV says, so a host that opened it would not start.
-  const { ours } = await startHosts(t);
+test('the claim key file is never opened', { skip, timeout: 20_000 }, async (t) => {
+  // Nobody writes to this pipe, so a host that opened it to read would wait there, and never listen.
+  const dir = mkdtempSync(join(tmpdir(), 'charter-key-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pipe = join(dir, 'key');
+  execFileSync('mkfifo', [pipe]);
+  const { ours } = await startHosts(t, { CHARTER_CLAIM_KEY_FILE: pipe });
   const res = await fetch(`http://127.0.0.1:${ours.port}/v1/health`);
   assert.deepEqual([res.status, await res.json()], [200, { ok: true }]);
+  // Linux gives this for a pipe that nobody has open to read, or waits to: so none of its threads does either.
+  assert.throws(() => openSync(pipe, constants.O_WRONLY | constants.O_NONBLOCK), { code: 'ENXIO' });
 });
 
 test('ask refuses what is no question, by name', { skip }, async () => {
@@ -306,7 +328,7 @@ test('ask refuses what is no question, by name', { skip }, async () => {
 });
 
 test('a home folder is the one of the TypeScript host', { skip }, async () => {
-  const dirs = ['/srv/data', '/srv/data/', '/', 'data'];
+  const dirs = VALUES.CHARTER_DATA_DIR![0];
   const got = await ours(dirs.map((dir) => ({ env: { ...HOMES, CHARTER_DATA_DIR: dir }, free: null })));
   assert.deepEqual(got.map((it) => (it as { settings: { home: { dir: string } } }).settings.home.dir), dirs.map((dir) => join(dir, 'homes')));
 });

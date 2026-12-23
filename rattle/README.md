@@ -526,6 +526,7 @@ The TypeScript host takes these. The message starts with the name of the setting
 | Any other name that starts with `CHARTER_` | Always, also when it is empty | It may be a name with a slip in it. The variables of `deploy/egress/Caddyfile` are such names, but for the two ports, so they need a file of their own |
 | Any setting | With a character inside that is not printable ASCII, or a vertical tab at an end | JavaScript trims, lowers and matches these in ways of its own |
 | `CHARTER_HOST_URL` | Unless it is `https://` in lower case, a name of letters, digits, `-` and `_` with a dot in it, or a public IPv4 address as four plain numbers, and maybe a port, and slashes. So no `xn--`, no IPv6, no user, no escape, no path that `URL` would drop | `URL` writes these in another way, and the door signs for the name |
+| `CHARTER_DATA_DIR`, and `CHARTER_HOME_DIR` with homes | With a part that is empty, `.` or `..`, such as `/srv//data`, `./data` or `/srv/x/../data`. Slashes at its end are no part | `path.join` drops such parts, and after a link that can be another folder |
 | `CHARTER_TICK_PRICE` | Over 2^64 - 1 | Money is 64 bits |
 | `X402_FACILITATOR_URL` | Another than `https://facilitator.payai.network` | The way out has its address |
 | `CHARTER_HOME_ONION` | On | There are no onion homes |
@@ -614,8 +615,8 @@ COPYFILE_DISABLE=1 tar --no-xattrs -cf - --exclude bin rattle core/src/rules/pai
 scp 'root@<server>:/root/charter-rattle/rattle/bin/*' rattle/bin/
 ```
 
-The tests in `src/rattle-base/` need four things there, and those in `src/rattle-host/` none of them, or some of them skip: a user that is not root, since root may read
-everything; a tmpfs of 64 KiB, in `RATTLE_SMALL_DISK`; Caddy 2.10.2, in `CADDY`; and Docker's socket,
+The tests in `src/rattle-host/` need nothing more there. Those in `src/rattle-base/` need four things, or some of them skip: a user that
+is not root, since root may read everything; a tmpfs of 64 KiB, in `RATTLE_SMALL_DISK`; Caddy 2.10.2, in `CADDY`; and Docker's socket,
 which one test asks for `/version` and nothing else. From a copy of the repo with its
 `node_modules` for Linux, all of it readable by that user:
 

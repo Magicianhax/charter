@@ -149,7 +149,7 @@ pub fn read(env: &[(String, String)]) -> Result<Config, String> {
     }
 
     let max_leases = whole(env, "CHARTER_MAX_LEASES", 1, 1, LARGEST)?;
-    let data_dir = needed(env, "CHARTER_DATA_DIR")?;
+    let data_dir = folder("CHARTER_DATA_DIR", needed(env, "CHARTER_DATA_DIR")?)?;
     let home = home(env, max_leases, data_dir, runtime)?;
     if home.is_none() && has_any(allow_images.as_slice(), &HOME_IMAGES) {
         return Err(bad("CHARTER_MAX_HOMES", "is 0 but a home image is allowed: set it to at least 1"));
@@ -253,7 +253,7 @@ fn home(env: &[(String, String)], max_leases: u64, data_dir: &str, runtime: Opti
         places,
         sleepers: whole(env, "CHARTER_HOME_SLEEP_MAX", 0, 0, LARGEST)?,
         dir: match value(env, "CHARTER_HOME_DIR") {
-            Some(dir) => dir.to_string(),
+            Some(dir) => folder("CHARTER_HOME_DIR", dir)?.to_string(),
             None => {
                 let mut dir = data_dir.trim_end_matches('/').to_string();
                 dir.push_str("/homes");
@@ -353,6 +353,27 @@ fn port(env: &[(String, String)], name: &str, default: u16) -> Result<u16, Strin
     match u16::try_from(whole(env, name, default as u64, 1, 65535)?) {
         Ok(n) => Ok(n),
         Err(_) => Err(bad(name, "must be a port number")),
+    }
+}
+
+/// A folder as it was given. One with a part `.` or `..`, or an empty one, is refused: `path.join`, which makes every path of the
+/// TypeScript host, drops such parts, and after a link that can be another folder than Linux finds. Slashes at its end are no part.
+fn folder<'a>(name: &str, path: &'a str) -> Result<&'a str, String> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.len() == 0 {
+        return Ok(path);
+    }
+    let mut rest = trimmed.strip_prefix("/").unwrap_or(trimmed);
+    loop {
+        let (part, after) = match rest.split_once('/') {
+            Some((part, after)) => (part, Some(after)),
+            None => (rest, None),
+        };
+        if part.len() == 0 || part == "." || part == ".." {
+            return Err(bad(name, "must be a folder with no part that is empty, . or .."));
+        }
+        let Some(after) = after else { return Ok(path); };
+        rest = after;
     }
 }
 
