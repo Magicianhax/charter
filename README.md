@@ -394,7 +394,8 @@ top for renters.
 6. **Earnings.** Every paid tick is a voucher on the door's channel to you, kept in
    `<CHARTER_DATA_DIR>/x402-channels/`. `charter-host` claims them through the facilitator
    (`X402_FACILITATOR_URL`, PayAI by default, no key) once the channel has been quiet for two of your
-   intervals (10 minutes at least), or at once when the door starts withdrawing it, and settles what it
+   intervals (10 minutes at least), or at once when the door starts withdrawing it, and at least once a day
+   even if it is never quiet (also on the first round after a start, 10 minutes in), and settles what it
    claimed to `CHARTER_HOST_PAY_TO` every 10 minutes; it refunds the door's unspent deposit only after a
    quiet week. `charter-host x402 status` lists the channel, `charter-host x402 claim` claims and settles
    every voucher now. Until claimed, earnings exist only as those vouchers: back the directory up and never

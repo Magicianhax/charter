@@ -13,6 +13,8 @@ export const REFUND_IDLE_HOST_MS = 604_800_000;
 /** Claims, settles and refunds go out this often; a channel still ticking within REFUND_IDLE_MS waits for the next round unless withdrawing. */
 export const CLAIM_INTERVAL_SECONDS = 600;
 export const REFUND_INTERVAL_SECONDS = 600;
+/** A host collects what it is owed at least this often, even on a channel that is never quiet. */
+export const COLLECT_AT_LEAST_MS = 86_400_000;
 
 /**
  * The idle window the door uses, given the `intervalSeconds` of every lease it has opened: twice the
@@ -60,13 +62,43 @@ export function selectClaimable(channels: Channel[], now: number, idleMs = REFUN
   );
 }
 
+/**
+ * A claim selector for channels that are never quiet: several homes paying at different times keep a
+ * host's one channel busy for good, so selectClaimable never picks it. This one picks a channel that owes
+ * something, has no live request, and whose `totalClaimed` has not moved for `maxAgeMs`. It remembers what
+ * it saw, so make one per process and call it with the full channel list on every round. The channels on
+ * the first round are due at once, because how long they have waited is not known (a restart must not put
+ * the collection off by another day); one first seen later starts its day then. A claim that failed leaves
+ * `totalClaimed` where it was, so the channel is picked again next round. The age is measured from the last
+ * change of `totalClaimed`, not from the oldest voucher owed, so the first voucher after a long unused spell
+ * may be collected when it is only minutes old, which only brings a collection forward.
+ */
+export function overdueClaims(maxAgeMs: number): (channels: Channel[], now: number) => Channel[] {
+  let seen = new Map<string, { claimed: string; since: number }>();
+  let firstRound = true;
+  return (channels, now) => {
+    // Rebuilt on every round, so channels that are no longer listed are forgotten.
+    const next: typeof seen = new Map();
+    for (const c of channels) {
+      const last = seen.get(c.channelId);
+      if (last?.claimed === c.totalClaimed) next.set(c.channelId, last);
+      else next.set(c.channelId, { claimed: c.totalClaimed, since: !last && firstRound ? -Infinity : now });
+    }
+    seen = next;
+    firstRound = false;
+    return channels.filter((c) => unclaimed(c) > 0n && !pending(c, now) && now - next.get(c.channelId)!.since >= maxAgeMs);
+  };
+}
+
 /** Milliseconds after a refund round before the settle that moves what the refund claimed to payTo. */
 const SETTLE_AFTER_REFUND_MS = 5_000;
 
 /**
- * Every 10 min: claim what selectClaimable picks and settle it, and refund idle channels. A refund claims
+ * Every 10 min: claim what selectClaimable picks (and, with `collectAtLeastMs`, what overdueClaims picks)
+ * and settle it, and refund idle channels. A refund claims
  * the channel's vouchers in the same transaction but settles nothing, so a settle follows each refund round.
- * Claims wait `idleMs`; refunds wait `refundIdleMs` (default the same). Errors are logged, never thrown.
+ * Claims wait `idleMs`, but no longer than `collectAtLeastMs` when it is given; refunds wait `refundIdleMs`
+ * (default `idleMs`). Errors are logged, never thrown.
  */
 export function startClaims(
   m: ClaimManager,
@@ -75,18 +107,25 @@ export function startClaims(
     idleMs: () => number;
     /** The refund idle window, read on each round: a host's is REFUND_IDLE_HOST_MS. Default: `idleMs`. */
     refundIdleMs?: () => number;
+    /** Claim a channel at least this often even if it is never quiet: a host's is COLLECT_AT_LEAST_MS. Default: only by idleness or withdrawal. */
+    collectAtLeastMs?: number;
     log: (m: string) => void;
     schedule?: (fn: () => void, ms: number) => unknown;
   },
 ): void {
   const { idleMs, log, schedule = setTimeout } = opts;
   const refundIdleMs = opts.refundIdleMs ?? idleMs;
+  const overdue = opts.collectAtLeastMs === undefined ? undefined : overdueClaims(opts.collectAtLeastMs);
   let settleDue = false;
   m.start({
     claimIntervalSecs: CLAIM_INTERVAL_SECONDS,
     settleIntervalSecs: CLAIM_INTERVAL_SECONDS,
     refundIntervalSecs: REFUND_INTERVAL_SECONDS,
-    selectClaimChannels: (channels, ctx) => selectClaimable(channels, ctx.now, idleMs()),
+    selectClaimChannels: (channels, ctx) => {
+      const claimable = selectClaimable(channels, ctx.now, idleMs());
+      // A channel picked both ways is claimed once.
+      return overdue ? [...new Set([...claimable, ...overdue(channels, ctx.now)])] : claimable;
+    },
     selectRefundChannels: (channels, ctx) => selectRefundable(channels, ctx.now, refundIdleMs()),
     onClaim: (r) => log(`x402 claimed ${r.vouchers} vouchers tx ${r.transaction}`),
     onSettle: (r) => log(`x402 settled tx ${r.transaction}`),

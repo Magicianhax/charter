@@ -6,7 +6,7 @@ import { BatchSettlementChannelManager } from '@x402/evm/batch-settlement/server
 import { execBytes, execFileExec } from '../exec.js';
 import { offerToJson } from '../offer.js';
 import type { Offer } from '../types.js';
-import { hostX402Command, idleMsFor, REFUND_IDLE_HOST_MS, startClaims } from '../x402/claims.js';
+import { COLLECT_AT_LEAST_MS, hostX402Command, idleMsFor, REFUND_IDLE_HOST_MS, startClaims } from '../x402/claims.js';
 import { BASE_USDC, buildSchemes, facilitatorOffersBatch, parseClaimKey, type X402Config } from '../x402/seller.js';
 import { loadConfig } from './config.js';
 import { doorWatch, hostRegistrar } from './door-link.js';
@@ -180,9 +180,10 @@ async function main(argv: string[]): Promise<number> {
   if (web) console.log(`charter-host web router on 127.0.0.1:${h!.webListenPort} for *.${h!.webDomain}`);
   const claims = claimManager(cfg, x402, schemes);
   // Vouchers are claimed once the channel has been quiet for two intervals (10 minutes at least), as the door
-  // claims its own; the door's unspent deposit is refunded only after a quiet week, so a renter's home outlives
-  // a quiet few days.
-  startClaims(claims, { log: (m) => console.log(m), idleMs: () => idleMsFor([cfg.offer.intervalSeconds]), refundIdleMs: () => REFUND_IDLE_HOST_MS });
+  // claims its own, and at least once a day, because homes paying at different times can keep the channel from
+  // ever being quiet; the door's unspent deposit is refunded only after a quiet week, so a renter's home
+  // outlives a quiet few days.
+  startClaims(claims, { log: (m) => console.log(m), idleMs: () => idleMsFor([cfg.offer.intervalSeconds]), refundIdleMs: () => REFUND_IDLE_HOST_MS, collectAtLeastMs: COLLECT_AT_LEAST_MS });
 
   const registrar = hostRegistrar({ doorUrl: cfg.doorUrl, hostUrl: cfg.hostUrl, log });
   let lastFree = cfg.offer.home ? homesFree(store, cfg.maxHomes, disksFit) : undefined;
