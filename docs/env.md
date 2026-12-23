@@ -5,11 +5,19 @@ Secrets never go in these variables: a variable names the file that holds one.
 
 ## charter-host
 
-`charter-host run | offer --print | x402 status | claim`. The host serves its offer and lease routes over HTTPS (a TLS proxy such as
+`charter-host run | collect | claim-address | offer --print | x402 status | claim`. The host serves its offer and lease routes over HTTPS (a TLS proxy such as
 Caddy in front of the loopback port; `deploy/host/install-host.sh` with `HOST_NAME` sets one up), answers only
 requests signed by its door, and is paid per tick by the door's x402 `batch-settlement` vouchers on Base, which
 it claims through the facilitator. Opens and status reads are free. Template: `deploy/host/env.example`; the
 steps: README.md, "Run a host".
+
+Two commands are for the Rattle host (`rattle/README.md`, "charter-host"), which never has the claim key, and which nothing runs yet:
+
+- `charter-host collect` runs beside it, reads the same variables, and claims and refunds what that host charged, as `charter-host run`
+  does for its own. It opens no port, starts no container and registers nowhere. It needs `CHARTER_CLAIM_ADDRESS` too, and stops at
+  start if that is not the address of the key in `CHARTER_CLAIM_KEY_FILE`. Once a minute it removes locks on channel records that are older than
+  60 seconds. Never run it beside `charter-host run`, which collects by itself.
+- `charter-host claim-address` prints the address of the key in `CHARTER_CLAIM_KEY_FILE`, for `CHARTER_CLAIM_ADDRESS`. It reads no other variable.
 
 | variable | required | default | what it is |
 | --- | --- | --- | --- |
@@ -18,7 +26,7 @@ steps: README.md, "Run a host".
 | `CHARTER_HOST_URL` | yes | | This host's public `https://` address (a name with a dot, or a public IP; no path or query). Its normalized form is the host's identity: its `hostId` is the sha256 of it, and the door's signatures name its origin. |
 | `CHARTER_HOST_PAY_TO` | yes | | The Base address ticks are paid to. |
 | `CHARTER_CLAIM_KEY_FILE` | yes | | File holding the host's x402 claim key: one `0x` + 64 hex secp256k1 private key (`deploy/door/new-claim-key.mjs`). It authorizes claims and refunds on the door's channel and holds no funds. Channel records live in `<CHARTER_DATA_DIR>/x402-channels/`; the door's channel is refunded after 7 idle days. |
-| `CHARTER_CLAIM_ADDRESS` | Rattle host only: yes | | **For the Rattle host only** (`rattle/README.md`, "charter-host"), which nothing runs yet; the TypeScript host does not read it. The address of the key in `CHARTER_CLAIM_KEY_FILE`, `0x` and 40 hex digits in lower case or with its checksum. That host never opens the key's file. |
+| `CHARTER_CLAIM_ADDRESS` | Rattle host only: yes | | **For the Rattle host** (`rattle/README.md`, "charter-host") **and `charter-host collect` only**, which nothing runs yet; `charter-host run` does not read it. `charter-host claim-address` prints it. The address of the key in `CHARTER_CLAIM_KEY_FILE`, `0x` and 40 hex digits in lower case or with its checksum. That host never opens the key's file. |
 | `CHARTER_EGRESS_DOOR_PORT` | no | `3781` | **For the Rattle host only.** The port of 127.0.0.1 where `deploy/egress/Caddyfile` takes its calls to the door. |
 | `CHARTER_EGRESS_FACILITATOR_PORT` | no | `3782` | **For the Rattle host only.** The same for its calls to the facilitator. |
 | `CHARTER_HOST_PORT` | no | `7401` | Loopback port the host app listens on, behind the TLS proxy. |
