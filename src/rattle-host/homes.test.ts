@@ -4,7 +4,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, truncateSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { coreRunsHere } from '../door/test-core.js';
@@ -157,6 +157,27 @@ test('a disk that comes into the place while another is made stays as it is', { 
   ok(await ask('ensure', A, NOW));
   assert.equal(statSync(diskOf(env, A)).ino, planted);
   whole(m, env, A);
+});
+
+test('a disk that was left in the folder of an unfinished one is never formatted again', { skip }, async (t) => {
+  // A host that was stopped after it gave a disk its name, and before it took away the first of its two.
+  for (const hasName of [true, false]) {
+    const { m, env, ask } = await machine(t);
+    const ino = plant(m, env, A);
+    const unfinished = join(diskOf(env, A), '../new-0123456789abcdef');
+    mkdirSync(unfinished);
+    linkSync(diskOf(env, A), join(unfinished, 'disk.img'));
+    if (!hasName) rmSync(diskOf(env, A));
+    const formats = m.formats.length;
+    // Refused or not, no file that was formatted is formatted.
+    await ask('make', A);
+    await ask('ensure', A, NOW);
+    assert.deepEqual(m.twice, []);
+    ok(await ask('ensure', A, NOW));
+    whole(m, env, A);
+    assert.deepEqual([statSync(diskOf(env, A)).ino === ino, m.formats.length - formats], hasName ? [true, 0] : [false, 1]);
+    assert.equal(existsSync(unfinished), hasName);
+  }
 });
 
 test('two hosts that open one home at once: one disk is made, and never formatted after it has its name', { skip, timeout: 120_000 }, async (t) => {
