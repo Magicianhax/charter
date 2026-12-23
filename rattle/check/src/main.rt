@@ -1,27 +1,26 @@
 //! base-check: answers questions about rattle/base, one after another, so that a test can compare it with JavaScript on
 //! the same bytes (src/rattle-base/check.ts). Nothing else uses it.
 //!
-//! A question is one byte that names an operation, a length as 4 bytes, the lowest first, and that many bytes. An answer
-//! is one byte, 0 for ok and 1 for refused, a length the same way, and the bytes: of a refusal they are its name. The
-//! operations are in `answer`, and any other is refused as `op`.
+//! What a question and an answer are is in base/src/framed.rt. The operations are in `answer`, and any other is refused as `op`.
 //!
 //!     base-check [folder]
 //!
 //! The operations on files work on those under the folder, and are refused without one.
 //!
-//! It exits with 0 when its input ends after a question, and with 2 when a length is over `LONGEST`, when the input ends
+//! It exits with 0 when its input ends after a question, and with 2 when a length is over 4 MiB, when the input ends
 //! inside a question, when it can't be read or written, or when there are more arguments. No contract speaks of any of this.
 
 #![targets("x86_64-linux")]
 #![never_panics]
 
 use std::env;
-use std::io::{self, Errno, ErrorKind};
+use std::io::{self, ErrorKind};
 
 mod base;
 
 use base::base64;
 use base::door_message::door_message;
+use base::framed;
 use base::http::body::{BodyBad, Length, length_of, unchunk};
 use base::http::head::{HeadBad, cut, read_request, read_response, write_request, write_response};
 use base::json::{self, Bad, Json};
@@ -29,12 +28,6 @@ use base::keccak::keccak256;
 use base::sha256::{hex, sha256, unhex};
 use base::signer::{self, Address};
 use base::store;
-
-const INPUT: u32 = 0;
-const OUTPUT: u32 = 1;
-
-/// The most bytes that one question may bring: 4 MiB.
-const LONGEST: usize = 4194304;
 
 /// The most bytes that a body may have, when a head says how many.
 const LONGEST_BODY: usize = 163840;
@@ -357,45 +350,6 @@ fn read(text: &[u8]) -> Result<Json, &'static str> {
     }
 }
 
-/// The next `count` bytes of input, or fewer when it ends first. Memory is taken as they come.
-#[unconfined]
-fn take(count: usize) -> Result<Vec<u8>, Errno> {
-    let mut buffer = [0; 4096];
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut left = count;
-    while left > 0 {
-        let most = if left < 4096 { left } else { 4096 };
-        let came = io::read(INPUT, buffer.split_at_mut(most).0)?;
-        if came == 0 {
-            return Ok(bytes);
-        }
-        bytes.extend_from_slice(buffer.split_at(came).0);
-        left -= came;
-    }
-    Ok(bytes)
-}
-
-/// A write may take only some of the bytes.
-#[unconfined]
-fn write_all(mut bytes: &[u8]) -> Result<(), Errno> {
-    while bytes.len() > 0 {
-        let written = io::write(OUTPUT, bytes)?;
-        bytes = bytes.split_at(written).1;
-    }
-    Ok(())
-}
-
-/// Writes one answer, in one piece, and says whether that could be done.
-#[unconfined]
-fn reply(status: u8, bytes: &[u8]) -> bool {
-    let Ok(length) = u32::try_from(bytes.len()) else { return false; };
-    let mut out: Vec<u8> = Vec::new();
-    out.push(status);
-    out.extend_from_slice(&length.to_le_bytes());
-    out.extend_from_slice(bytes);
-    write_all(out.as_slice()).is_ok()
-}
-
 /// The folder that the only argument names, if there is one. None if the arguments are not these. The program's own name is
 /// the first.
 fn read_arguments() -> Option<Option<String>> {
@@ -417,22 +371,14 @@ fn main() -> u8 {
         None => None,
     };
     loop {
-        let Ok(head) = take(5) else { return 2; };
-        if head.len() == 0 {
-            return 0;
-        }
-        let &[operation, a, b, c, d] = head.as_slice() else { return 2; };
-        let length = u32::from_le_bytes([a, b, c, d]) as usize;
-        if length > LONGEST {
-            return 2;
-        }
-        let Ok(bytes) = take(length) else { return 2; };
-        if bytes.len() < length {
-            return 2;
-        }
+        let (operation, bytes) = match framed::question() {
+            Ok(Some(it)) => it,
+            Ok(None) => return 0,
+            Err(_) => return 2,
+        };
         let sent = match answer(operation, bytes.as_slice(), folder) {
-            Ok(out) => reply(0, out.as_slice()),
-            Err(name) => reply(1, name.as_bytes()),
+            Ok(out) => framed::reply(0, out.as_slice()),
+            Err(name) => framed::reply(1, name.as_bytes()),
         };
         if !sent {
             return 2;

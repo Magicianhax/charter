@@ -14,6 +14,10 @@
 #
 # A program says `mod base;` in src/main.rt, and `pub mod Base` in specs/Lib.antt, proofs/Lib.antt and
 # proofs/Invariants.antt. A new module of `base/` is named in base.rt and the two Base.antt, and nowhere else.
+#
+# The rule of paid time has one source, in `core/`. Its two files are copied into the crate of `host`:
+#
+#   core/src/rules/paid.rt, core/specs/Paid.antt     src/paid.rt, specs/Paid.antt
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -30,7 +34,9 @@ chmod 755 "$work"
 compiler=$(docker run --rm --network none --entrypoint sha256sum "$image" /opt/rattle/root/rattle | cut -d' ' -f1)
 [ "$compiler" = "$COMPILER" ] || die "the image has another compiler: $compiler"
 
-# lay_out <program> <crate>: the program's folder with `base/` in it, as above.
+PAID=(../core/src/rules/paid.rt ../core/specs/Paid.antt)
+
+# lay_out <program> <crate>: the program's folder with `base/` in it, and the rule of paid time in that of `host`, as above.
 lay_out() {
   local part module
   mkdir -p "$2"
@@ -42,6 +48,10 @@ lay_out() {
   done
   mkdir -p "$2/proofs/Invariants"
   mv "$2/proofs/Base/Invariants.antt" "$2/proofs/Invariants/Base.antt"
+  if [ "$1" = host ]; then
+    cp "${PAID[0]}" "$2/src/"
+    cp "${PAID[1]}" "$2/specs/"
+  fi
   chmod -R a+rX "$2"
 }
 
@@ -102,7 +112,7 @@ finish() { while [ "$running" -gt 0 ]; do wait -n; running=$((running - 1)); don
 goals() { echo "error: \`$1\` has goals that its tactic doesn't prove"; }
 
 programs=()
-for program in check serve; do
+for program in check serve host; do
   if [ -d "$program" ]; then programs+=("$program"); fi
 done
 for program in "${programs[@]}"; do as_many twice "$program"; done
@@ -150,22 +160,27 @@ as_many refused a-handler-that-may-panic serve "$may_panic" src/main.rt 'body: &
 # SHA-256 and Keccak promise only that they never panic: one word more than there is room for, or than the block has.
 as_many refused past-the-words check "$(goals base-sha256-compress)" src/base/sha256.rt 'while i < 48 {' 'while i < 49 {'
 as_many refused past-the-block check "$(goals base-keccak-absorb)" src/base/keccak.rt 'while i < 17 {' 'while i < 18 {'
+# Paid time, which `host` has from core/. core/build.sh has more of these: this one shows that the contract came along.
+as_many refused credits-half-the-time host "$(goals paid-decide)" src/paid.rt 'Credited::Until(from + add)' 'Credited::Until(from + add / 2)'
 finish
 
 rm -rf bin
 mkdir bin
 hashes=
 for program in "${programs[@]}"; do
-  install -m 755 "$work/$program/program" "bin/base-$program"
-  hashes+="${hashes:+, }\"base-$program\": \"$(sha256sum "bin/base-$program" | cut -d' ' -f1)\""
+  name=base-$program
+  [ "$program" != host ] || name=charter-host
+  install -m 755 "$work/$program/program" "bin/$name"
+  hashes+="${hashes:+, }\"$name\": \"$(sha256sum "bin/$name" | cut -d' ' -f1)\""
 done
 # src/rattle-base/built.test.ts checks this file against the source and the programs. The fields are those of
-# core/bin/built.json, but `program` has a hash for each program, by its name.
+# core/bin/built.json, but `program` has a hash for each program, by its name, and `paid` is that of the files from `core/`.
 cat >bin/built.json <<JSON
 {
   "rattle": "$RATTLE",
   "compiler": "$compiler",
   "source": "$(find . -type f -not -path './bin/*' -not -path ./README.md | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1)",
+  "paid": "$(cat "${PAID[@]}" | sha256sum | cut -d' ' -f1)",
   "program": { $hashes }
 }
 JSON

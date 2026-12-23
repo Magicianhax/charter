@@ -12,8 +12,11 @@ test('the committed Rattle programs were built from the committed source (else r
   const files = (readdirSync(rattle, { recursive: true }) as string[]).filter((f) => !f.startsWith('bin/') && f !== 'README.md' && statSync(join(rattle, f)).isFile()).sort();
   // As rattle/build.sh does: sha256 of `sha256sum`'s lines, files in byte order.
   const source = sha256(files.map((f) => `${sha256(readFileSync(join(rattle, f)))}  ./${f}\n`).join(''));
-  const built = JSON.parse(readFileSync(join(rattle, 'bin/built.json'), 'utf8')) as { rattle: string; compiler: string; source: string; program: Record<string, string> };
+  const built = JSON.parse(readFileSync(join(rattle, 'bin/built.json'), 'utf8')) as { rattle: string; compiler: string; source: string; paid: string; program: Record<string, string> };
   assert.equal(built.source, source);
+  // The rule of paid time is that of charter-core: the two files that build.sh copies from there.
+  const paid = ['src/rules/paid.rt', 'specs/Paid.antt'].map((f) => readFileSync(join(rattle, '../core', f)));
+  assert.equal(built.paid, sha256(Buffer.concat(paid)));
   const programs = readdirSync(join(rattle, 'bin')).filter((f) => f !== 'built.json');
   assert.deepEqual(built.program, Object.fromEntries(programs.map((p) => [p, sha256(readFileSync(join(rattle, 'bin', p)))])));
   const script = readFileSync(join(rattle, 'build.sh'), 'utf8');

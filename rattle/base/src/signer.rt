@@ -3,8 +3,8 @@
 //!
 //! A signature is taken in the one form that viem writes: `0x`, then r, s and v as 65 bytes in lower-case hex, with v as 27
 //! or 28 and s in the lower half. None is the answer to any other text, and to one that no key can have made. **An address
-//! says only whose key it was.** Nearly every text in that form gives some address, so the caller has to compare it with
-//! the one that it expects.
+//! says only whose key it was.** About half of all r and s in that form give some address, so the caller has to compare it
+//! with the one that it expects.
 
 use super::keccak::keccak256;
 use super::secp256k1::{number, recover};

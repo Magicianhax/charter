@@ -2,16 +2,17 @@
 
 What Charter's services need when they are written in [Rattle](https://github.com/anthropics/rattle), a language like Rust
 whose compiler checks proofs. `base/` is that code, and each program beside it is built with a copy of it. No service uses
-any of this yet. `core/` is a program of its own and shares nothing with it.
+any of this yet. `core/` is a program of its own, and shares one rule with this: `host/` is built with a copy of its rule of paid time.
 
 | Path | What it is |
 |---|---|
-| `base/src/` | The shared modules. `json.rt` reads and writes JSON, `http/` reads and writes the heads and bodies of HTTP/1.1, and has a server and a client, `sha256.rt` makes a digest, `door_message.rt` makes the text that the door signs, `signer.rt` finds who signed a message, with `keccak.rt` and `secp256k1.rt`, `base64.rt` is base64, `lines.rt` splits a file of lines, and `store.rt` keeps files |
+| `base/src/` | The shared modules. `json.rt` reads and writes JSON, `http/` reads and writes the heads and bodies of HTTP/1.1, and has a server and a client, `sha256.rt` makes a digest, `door_message.rt` makes the text that the door signs, `signer.rt` finds who signed a message, with `keccak.rt` and `secp256k1.rt`, `base64.rt` is base64, `lines.rt` splits a file of lines, `store.rt` keeps files, and `framed.rt` reads the questions of tests |
 | `base/specs/` | What the contracts mean. **To know what is promised, read these**, `Json.antt` for JSON, `Http.antt` for HTTP and `Lines.antt` for a file of lines. `Reading.antt`, and the last part of `Http.antt` and of `Lines.antt`, are what private functions promise one another, but for `Fits` in `Http.antt`, which is in the contracts of `Chunks::new` and `Chunks::add` |
 | `base/proofs/` | Why it holds. Rattle checks these, so you need not. `Examples.antt` has worked examples |
 | `check/` | `base-check`, which answers questions about `base/` for the tests (`src/rattle-base/check.ts`) |
 | `serve/` | `base-serve`, a small service on 127.0.0.1 and a caller, to test the server and the client of `base/` (`src/rattle-base/server.test.ts`, `client.test.ts`) |
-| `bin/` | The programs, and what they were built from: `built.json` has the fields of `core/bin/built.json`, but `program` has a hash for each program, by its name |
+| `host/` | `charter-host`, the host in Rattle, which is being built (`src/rattle-host/`) |
+| `bin/` | The programs, and what they were built from: `built.json` has the fields of `core/bin/built.json`, but `program` has a hash for each program, by its name, and `paid` is that of the two files copied from `core/` |
 | `build.sh` | Proves each program, checks that broken versions are refused, and writes `bin/` |
 
 ## JSON
@@ -142,13 +143,15 @@ viem writes itself, and which the door sends. The others are refused, as None:
 | Text that is not hex, of 65 bytes | Takes its bytes for `r`, `s` and `v` |
 
 A test pins each of these. No other difference is known. Both refuse a `v` of 29 or 30, which is how an `x` of n or more would be
-said. About one signature in 2^128 has one.
+said. About one signature in 2^127.65 has one.
 
 ### What is left to the caller
 
 - **To compare the address with the one that it expects.** An answer is no yes: about half of all `r` and `s` give some
   address, whoever made them up.
 - To make the digest of typed data, with the domain in it, and to see that a message is not one from before.
+- To limit the length of what is hashed. `of_message` and `keccak256` have no limit of their own, and `of_message` copies the
+  message.
 
 ## Base64
 
@@ -249,7 +252,7 @@ to those that concern a response.
 ### Requests from the door
 
 The host in TypeScript reads these in another way than `base/` does, so a host in Rattle has to refuse them, or do as it does.
-`src/rattle-base/door.test.ts` shows both sides of each.
+`src/rattle-base/door.test.ts` shows both sides of each. What `charter-host` does with them is under "Requests that it refuses", below.
 
 | | `rawJson` and `requireDoor` | Here |
 |---|---|---|
@@ -486,6 +489,87 @@ short numbers takes many times its length. 64 MiB of the line `1` took 1,600 MiB
 | A file over 64 MiB | An error | Read |
 | The temporary file | `<path>.tmp-rt`, and one that is left is removed by the next `replace` | `<path>.tmp-<pid>`, which stays |
 
+## charter-host
+
+The host in Rattle, being built. **Nothing runs it yet**: the host that runs is `src/host/main.ts`. It reads the same env file, so
+that one can take the place of the other. So far it answers `GET /v1/offer` and `GET /v1/health`, and judges whether a request to a route of
+a lease came from the door. It has no leases, so the door gets 404 `not_found` there. `POST /v1/leases`, which opens one, is not there yet
+and is 404 for everybody. The offer has no `home.free`, since how many homes are free is not known before there are leases and disks.
+
+| Command | What it does |
+|---|---|
+| `charter-host run` | Serves on 127.0.0.1 at `CHARTER_HOST_PORT`. It exits with 1 when a setting is wrong, and names it |
+| `charter-host run --test-door <address>` | The same, with the door's address given, for tests. Refused unless the name in `CHARTER_HOST_URL` ends with `.example`, which nobody can have, so no host that a door can reach runs like this |
+| `charter-host ask` | Answers questions, below |
+
+Without `--test-door` the door is not known yet, and every route that needs it answers 401 to everybody.
+
+**What Rattle checked:** the code does not panic. And of `paid.rt`, which `build.sh` copies from `core/`, the contract that it has there.
+Nothing calls it yet. **No contract says who is let in**, or that a setting is read rightly.
+
+**What is only tested** (`src/rattle-host/`):
+
+- `admit.test.ts`: about 100 requests, sent as the same bytes to both hosts, and 5,000 random ones to the rule alone on both sides. Either both say
+  the same, or the request is in a table below and Rattle refuses it. In none did Rattle let in what the TypeScript host refuses.
+- `config.test.ts`: 10,000 random sets of variables. Either both refuse, or both give the same offer and the same settings, or
+  the difference is in a table below.
+
+The claim key's file is never opened: `CHARTER_CLAIM_KEY_FILE` has to be set, as for the other host, and is not looked at. The address comes from
+`CHARTER_CLAIM_ADDRESS`, and nothing here can tell that it is the key's.
+
+### Settings that it refuses
+
+The TypeScript host takes these. The message starts with the name of the setting.
+
+| Setting | Refused | Why |
+|---|---|---|
+| Any other name that starts with `CHARTER_` | Always, also when it is empty | It may be a name with a slip in it. The variables of `deploy/egress/Caddyfile` are such names, but for the two ports, so they need a file of their own |
+| Any setting | With a character inside that is not printable ASCII, or a vertical tab at an end | JavaScript trims, lowers and matches these in ways of its own |
+| `CHARTER_HOST_URL` | Unless it is `https://` in lower case, a name of letters, digits, `-` and `_` with a dot in it, or a public IPv4 address as four plain numbers, and maybe a port, and slashes. So no `xn--`, no IPv6, no user, no escape, no path that `URL` would drop | `URL` writes these in another way, and the door signs for the name |
+| `CHARTER_TICK_PRICE` | Over 2^64 - 1 | Money is 64 bits |
+| `X402_FACILITATOR_URL` | Another than `https://facilitator.payai.network` | The way out has its address |
+| `CHARTER_HOME_ONION` | On | There are no onion homes |
+| `CHARTER_ANON_HS_DIR`, `CHARTER_ANON_PIDFILE` | Unless empty | Only onion homes use them. Homes with no `CHARTER_HOME_PUBLIC_HOST` are onion homes, so that is refused too |
+| `CHARTER_HOME_WEB_DOMAIN`, `CHARTER_HOME_WEB_LISTEN_PORT` | Unless empty | There are no web names yet |
+| `CHARTER_CORE_PAID` | `off` and `shadow` | The rule is always on. Not set is the same as `on` here, where it is `off` for the TypeScript host |
+| `CHARTER_CLAIM_ADDRESS` | If it is missing, or not in lower case or with its checksum | New: the TypeScript host does not read it |
+| `CHARTER_EGRESS_DOOR_PORT`, `CHARTER_EGRESS_FACILITATOR_PORT` | If it is no port | New |
+
+### Requests that it refuses
+
+The body is judged before the signature, as by the TypeScript host.
+
+| Request | TypeScript | Here |
+|---|---|---|
+| Any `Content-Encoding`, also on a GET | Unpacked, or passed over | 400 |
+| `Content-Type` twice | The first counts | 400 |
+| A POST with no `Content-Type`, or another than `application/json` | The body is not read, and the hash is that of the empty text | 400 |
+| Another `charset` than `utf-8`, or another parameter of the type | Read, or 415 | 400 |
+| A POST with no body | Read as `{}` | 400 |
+| A body with a byte order mark, or that is not UTF-8, or has half of a surrogate pair, or is over 64 deep | Read | 400 |
+| A GET with a body | Read | 400 |
+| A signature with `s` in the upper half, with `v` as 0 or 1, or in capitals | Taken | 401 |
+| A path in capitals or with a slash at the end, such as `/V1/Offer` and `/v1/health/` | Taken | 404 |
+| A lease's path with an escape that can't be read, such as `%zz` | 400 | Judged as any other: 401, or 404 for the door |
+
+`DIFFERENT` in each test has the same lists. No other difference is known, but for those of the server and of HTTP heads, above.
+
+### Questions
+
+`charter-host ask` opens no file and no socket, and reads no setting. A question and an answer have the form that they have for
+`base-check`, below.
+
+| Operation | What it does | Refusals |
+|---|---|---|
+| `o` | The offer, for `[[[name, value], ..], free, now]`: variables, how many homes are free or null, and the time | `shape`, or what is wrong with a setting |
+| `s` | The settings that the same variables say, with the names of `HostConfig` in `src/host/config.ts` | The same |
+| `a` | The body of a request that is let in. A line with `[origin, door, now]`, where `door` is an address or null, comes first, then the head of the request, then its body | `shape`, `head`, `bad_request`, `not_door` |
+| any other | | `op` |
+
+To add one, add a line to `answer` in `host/src/ask.rt` and to this table. A test asks it with `askHost()`. To add a setting, add its name to
+`KNOWN` and its line to `read` in `host/src/config.rt`, its values to `VALUES` in `config.test.ts`, and a row to `docs/env.md`. To add a
+route, see `host/src/routes.rt`.
+
 ## base-check
 
 A question is one byte that names an operation, a length as 4 bytes with the lowest first, and that many bytes. An answer is
@@ -526,11 +610,11 @@ To add one, add a line to `answer` in `check/src/main.rt` and to this table. A t
 The programs run on x86-64 Linux with AVX2 only, and are built on the Rattle server, in about 3 minutes:
 
 ```sh
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - --exclude bin rattle | ssh root@<server> 'rm -rf /root/charter-rattle/rattle && mkdir -p /root/charter-rattle && tar xf - -C /root/charter-rattle && /root/charter-rattle/rattle/build.sh'
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - --exclude bin rattle core/src/rules/paid.rt core/specs/Paid.antt | ssh root@<server> 'rm -rf /root/charter-rattle/rattle && mkdir -p /root/charter-rattle && tar xf - -C /root/charter-rattle && /root/charter-rattle/rattle/build.sh'
 scp 'root@<server>:/root/charter-rattle/rattle/bin/*' rattle/bin/
 ```
 
-The tests in `src/rattle-base/` need four things there, or some of them skip: a user that is not root, since root may read
+The tests in `src/rattle-base/` need four things there, and those in `src/rattle-host/` none of them, or some of them skip: a user that is not root, since root may read
 everything; a tmpfs of 64 KiB, in `RATTLE_SMALL_DISK`; Caddy 2.10.2, in `CADDY`; and Docker's socket,
 which one test asks for `/version` and nothing else. From a copy of the repo with its
 `node_modules` for Linux, all of it readable by that user:
@@ -538,10 +622,10 @@ which one test asks for `/version` and nothing else. From a copy of the repo wit
 ```sh
 docker run --rm --init --user 1000:1000 --group-add "$(stat -c %g /var/run/docker.sock)" -v /var/run/docker.sock:/var/run/docker.sock --cpus 6 --memory 6g -v "$PWD:/w:ro" -w /w -v <folder>/caddy:/caddy:ro \
   -e CADDY=/caddy -e HOME=/tmp -e RATTLE_SMALL_DISK=/small --tmpfs /small:size=64k,mode=1777 \
-  node:22 node --test --import tsx 'src/rattle-base/*.test.ts'
+  node:22 node --test --import tsx 'src/rattle-base/*.test.ts' 'src/rattle-host/*.test.ts'
 ```
 
-`src/rattle-base/built.test.ts` fails when anything here but this file changed and `bin/` did not.
+`src/rattle-base/built.test.ts` fails when anything here but this file, or either of the two files from `core/`, changed and `bin/` did not.
 
 The programs also contain parts of Rattle's standard library, under Apache-2.0 (`core/LICENSE-APACHE`) and the licenses named
 in Rattle's `NOTICE` at the commit in `bin/built.json`.

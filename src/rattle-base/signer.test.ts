@@ -184,6 +184,9 @@ test("100,000 signatures: the signer is the one viem's recoverMessageAddress giv
   assert.deepEqual(taken.good, [MANY - Math.ceil(MANY / 3), MANY - Math.ceil(MANY / 3)], said);
   // Where the two may differ, viem did give a signer, so the refusal is one of ours.
   for (const kind of ['s in the upper half', 'v as 0 or 1 for the same signer', 'upper case']) assert.ok(viem(kind) >= each && rattle(kind) === 0, said);
+  // Of 0, n - 1, n and n + 1, no r is the x of a point, and s as n - 1 is a signature with s in the upper half.
+  assert.ok(viem('r at an edge') === 0 && rattle('r at an edge') === 0, said);
+  assert.ok(viem('s at an edge') > each / 5 && rattle('s at an edge') === 0, said);
   for (const kind of ['64 bytes', '66 bytes', 'no 0x']) assert.ok(viem(kind) === 0 && rattle(kind) === 0, said);
   // And of a changed r or v some are still a signature, of someone else.
   for (const kind of ['a bit', 'another v']) assert.ok(rattle(kind) > each / 5 && rattle(kind) < each, said);
@@ -202,7 +205,8 @@ test('a digest at the edges: 0, n and beyond, and sums that are a point twice, o
   let none = 0;
   for (const [k, { r, v }] of xOf) {
     for (const s of [1n, 2n, N / 2n, 0xfedcba9876543210n]) {
-      // The last four make the multiple of G the same as that of R, its opposite, and those one step away.
+      // Of the last six, two make the multiple of G the same as that of R, and its opposite. Two are one step of G from the first, and
+      // two are the digests beside it.
       for (const digest of [0n, 1n, N - 1n, N, N + 1n, 2n ** 256n - 1n, mod(s * k), mod(-s * k), mod(s * k - r), mod(s * k + r), mod(s * k - 1n), mod(s * k + 1n)]) {
         questions.push([`0x${word(digest)}`, compact(r, s, v)], [`0x${word(digest)}`, compact(r, s, 55 - v)]);
       }
@@ -238,6 +242,13 @@ test('a digest at the edges: 0, n and beyond, and sums that are a point twice, o
     if (got[i] === '!None') refused++;
   }
   assert.ok(refused >= none + 50 + 30 && refused < questions.length / 2, `${refused} of ${questions.length} refused`);
+});
+
+test('s may be (n - 1) / 2, and (n + 1) / 2 is refused', { skip }, async () => {
+  const [last, first] = [N / 2n, N / 2n + 1n].map((s) => ({ hash: `0x${word(7n)}` as Hex, signature: compact(G_X, s, 27) }));
+  const signer = await recoverAddress(last!);
+  assert.match(await recoverAddress(first!), /^0x/);
+  assert.deepEqual(await answers('E', [last!, first!].map((q) => JSON.stringify([q.hash, q.signature]))), [signer.toLowerCase(), '!None']);
 });
 
 test('the signatures that viem takes and Rattle refuses', { skip }, async () => {

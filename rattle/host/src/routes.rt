@@ -1,0 +1,54 @@
+//! What each path answers. The paths are those of src/host/http.ts, and only as they are written here: Express also takes them in
+//! capitals and with a slash at the end.
+//!
+//! A new route of a lease goes in `is_lease_route`, and what it does behind `admit` in `answer`.
+
+use crate::admit::{Refusal, admit, is_get};
+use crate::base::http::head::{Request, cut};
+use crate::base::http::server::Answer;
+use crate::base::json::Json;
+use crate::base::signer::Address;
+use crate::config::Config;
+use crate::offer;
+
+/// Answers one request. `now` is in milliseconds.
+pub fn answer(c: &Config, door: Option<Address>, request: &Request, body: &[u8], now: u64) -> Answer {
+    let path = match cut(request.target.as_bytes(), b'?') {
+        Some((path, _)) => path,
+        None => request.target.as_bytes(),
+    };
+    if is_get(request) {
+        if path == b"/v1/health" {
+            let mut members: Vec<(String, Json)> = Vec::new();
+            offer::add(&mut members, "ok", Json::Bool(true));
+            return Answer::json(200, &Json::Obj(members));
+        }
+        if path == b"/v1/offer" {
+            // How many homes are free is not known before there are leases and disks.
+            return Answer::json(200, &offer::json(c, None, now));
+        }
+    }
+    let Some(rest) = path.strip_prefix(b"/v1/leases/") else { return Answer::error(404, "not_found"); };
+    if !is_lease_route(request, rest) {
+        return Answer::error(404, "not_found");
+    }
+    match admit(request, body, c.host_url.as_str(), door, now) {
+        Err(Refusal::BadRequest) => Answer::error(400, "bad_request"),
+        Err(Refusal::NotDoor) => Answer::error(401, "not_door"),
+        // There are no leases yet, so none has this id.
+        Ok(_) => Answer::error(404, "not_found"),
+    }
+}
+
+/// Whether a lease has this route, by what follows `/v1/leases/`: an id, and maybe a name. The id may be any text here.
+fn is_lease_route(request: &Request, rest: &[u8]) -> bool {
+    let Some((id, name)) = cut(rest, b'/') else { return is_get(request) && rest.len() > 0; };
+    if id.len() == 0 {
+        return false;
+    }
+    if is_get(request) {
+        let Some(part) = name.strip_prefix(b"output/") else { return false; };
+        return part.len() > 0 && cut(part, b'/').is_none();
+    }
+    request.method.as_str() == "POST" && (name == b"ticks" || name == b"web" || name == b"sleep" || name == b"wake")
+}
