@@ -1,7 +1,7 @@
 //! SHA-256 (FIPS 180-4). No contract says that the digest is right: src/rattle-base/message.test.ts compares it with
 //! node:crypto. That it never panics is checked, as for all of this crate.
 
-use super::json::hex_digit;
+use super::json::{hex_digit, nibble};
 
 /// The first 32 bits of the fractional parts of the cube roots of the first 64 primes.
 const ROUND: [u32; 64] = [
@@ -106,4 +106,22 @@ pub fn hex(bytes: &[u8]) -> String {
         out.push(hex_digit(byte % 16) as char);
     }
     out
+}
+
+/// The bytes that `hex` writes as this very text. None for any other text, so also for one with a capital in it.
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = text.as_bytes();
+    while let Some((&[high, low], after)) = rest.split_first_chunk::<2>() {
+        if high.is_ascii_uppercase() || low.is_ascii_uppercase() {
+            return None;
+        }
+        let [_, _, _, byte] = ((nibble(high)? << 4) | nibble(low)?).to_be_bytes();
+        out.push(byte);
+        rest = after;
+    }
+    if rest.len() > 0 {
+        return None;
+    }
+    Some(out)
 }

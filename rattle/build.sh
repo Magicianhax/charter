@@ -125,6 +125,8 @@ empty_array='goal returns-then-next-eq93-clause-gives'
 too_large='`positive_part n` = `9007199254740992`'
 as_many refused sixty-five-deep check "$empty_array" src/base/json.rt 'pub const DEPTH: usize = 64;' 'pub const DEPTH: usize = 65;'
 as_many refused two-to-the-53 check "$too_large" src/base/json.rt 'const LARGEST: i64 = 9007199254740991;' 'const LARGEST: i64 = 9007199254740992;'
+# The member that `get` gives of two with the same key: the first in place of the last.
+as_many refused the-first-of-two check 'goal returns-then-eq-clause-gives_the_last' src/base/json.rt 'found = Some(item);' 'return Some(item);'
 # HTTP. A header that brings a line of its own; a line that ends in a line feed alone, which a lenient reader would cut the
 # same; two lengths, of which one is believed.
 line_feed="$(goals base-http-head-is_text)"
@@ -145,8 +147,9 @@ as_many refused on-the-torn-line check "$glued" src/base/lines.rt "if is_torn {
 # The server asks that its handler never panics: one that says it may.
 may_panic='goal serve-requires-clause-never_panics'
 as_many refused a-handler-that-may-panic serve "$may_panic" src/main.rt 'body: &[u8]| answer(request, body, keeper.as_ref());' 'body: &[u8]| -> Answer panics_only_if { ⊤ } { answer(request, body, keeper.as_ref()) };'
-# SHA-256 promises only that it never panics: one word more than there is room for.
+# SHA-256 and Keccak promise only that they never panic: one word more than there is room for, or than the block has.
 as_many refused past-the-words check "$(goals base-sha256-compress)" src/base/sha256.rt 'while i < 48 {' 'while i < 49 {'
+as_many refused past-the-block check "$(goals base-keccak-absorb)" src/base/keccak.rt 'while i < 17 {' 'while i < 18 {'
 finish
 
 rm -rf bin

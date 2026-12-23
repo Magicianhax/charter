@@ -1,0 +1,83 @@
+//! Base64 in the standard alphabet, with padding (RFC 4648, section 4). No contract says that it is right:
+//! src/rattle-base/signer.test.ts compares it with `Buffer`.
+
+const ALPHABET: [u8; 64] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let mut rest = bytes;
+    while let Some((&[a, b, c], after)) = rest.split_first_chunk::<3>() {
+        let n = u32::from_be_bytes([0, a, b, c]);
+        out.push(digit(n >> 18));
+        out.push(digit(n >> 12));
+        out.push(digit(n >> 6));
+        out.push(digit(n));
+        rest = after;
+    }
+    match rest {
+        [a, b] => {
+            let n = u32::from_be_bytes([0, *a, *b, 0]);
+            out.push(digit(n >> 18));
+            out.push(digit(n >> 12));
+            out.push(digit(n >> 6));
+            out.push('=');
+        }
+        [a] => {
+            let n = u32::from_be_bytes([0, *a, 0, 0]);
+            out.push(digit(n >> 18));
+            out.push(digit(n >> 12));
+            out.push_str("==");
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The digit for the lowest six bits.
+fn digit(n: u32) -> char {
+    ALPHABET[(n % 64) as usize] as char
+}
+
+/// The bytes that `encode` writes as this very text. None for any other text, so also for one with space, without its
+/// padding, or with bits in its last digit that belong to no byte.
+pub fn decode(text: &str) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = text.as_bytes();
+    while let Some((&[a, b, c, d], after)) = rest.split_first_chunk::<4>() {
+        // How many bytes these four digits stand for.
+        let mut count = 3;
+        if after.len() == 0 && d == b'=' {
+            count = if c == b'=' { 1 } else { 2 };
+        }
+        let c = if count < 2 { 0 } else { value(c)? };
+        let d = if count < 3 { 0 } else { value(d)? };
+        let [_, x, y, z] = ((value(a)? << 18) | (value(b)? << 12) | (c << 6) | d).to_be_bytes();
+        if (count < 2 && y != 0) || (count < 3 && z != 0) {
+            return None;
+        }
+        out.push(x);
+        if count > 1 {
+            out.push(y);
+        }
+        if count > 2 {
+            out.push(z);
+        }
+        rest = after;
+    }
+    if rest.len() > 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// What a digit stands for.
+fn value(byte: u8) -> Option<u32> {
+    match byte {
+        b'A'..=b'Z' => Some((byte - b'A') as u32),
+        b'a'..=b'z' => Some((byte - b'a') as u32 + 26),
+        b'0'..=b'9' => Some((byte - b'0') as u32 + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}

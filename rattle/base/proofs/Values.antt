@@ -3,7 +3,7 @@
 from Rattle.job.crate.proofs.Base.Numbers use in_is_line, no_number, number_is_in, number_starts, numeric_is_number
 from Rattle.job.crate.proofs.Base.Strings use line_append, quoted_is_line
 from Rattle.job.specs.Base.Json use
-    IsLine, ItemValues, MemberValues, Values, is_digit, is_number, item_depth, later_items, later_members,
+    HasNone, IsLast, IsLine, ItemValues, MemberValues, Values, is_digit, is_number, item_depth, later_items, later_members,
     member_depth, quoted, written, written_items, written_member, written_members
 from Rattle.job.specs.Base.Reading use Fits, FitsMember, IsEnd, IsNumeric, Reads, at, closed, is_space, member, skip
 from Rattle.job.types use
@@ -14,7 +14,7 @@ from Rattle.job.types use
     base-json-Json-list-back as back_items, base-json-Json-list-cons as Items-cons,
     base-json-Json-list-nil as Items-nil
 from RattleGenerated.Prelude use
-    Bool, List, Ok, Result, [], cond, eqb, false, inl, inr, refl, true, ℕ, ◌++◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌,
+    Bool, List, None, Ok, Option, Result, Some, [], cond, eqb, false, inl, inr, refl, true, ℕ, ◌++◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌,
     ◌⊎◌
 from RattleOwnership.References use RefValue
 from std.List use append_assoc
@@ -425,3 +425,25 @@ mutual
       (omega, line_append (quoted key ++ 58 ∷ written item) (later_members rest)
         (line_append (quoted key) (58 ∷ written item) (quoted_is_line key) (omega, written_is_line item first))
         (later_members_are_line rest later))
+
+-- ---- Looking up a key
+
+-- What `get` answers of some members.
+abbrev pub Answers : List ℕ → Option (RefValue Json) → Members → Type 0
+Answers key None all = HasNone key all
+Answers key (Some it) all = IsLast key it.now all
+
+-- Of `all`, those in `left` are still to come: the last member with the key is one of them, or `found` is the answer.
+abbrev pub Settles : List ℕ → Option (RefValue Json) → (left all : Members) → Type 0
+Settles key found left all = ((it : Json) → IsLast key it left → IsLast key it all) × (HasNone key left → Answers key found all)
+
+pub settles_with : (key name : List ℕ) (item : Json) (found : Option (RefValue Json)) (left all : Members)
+    → name ≡ key → Settles key found (Members-cons (Member-make name item) left) all
+    → Settles key (Some (record { now = item })) left all
+settles_with key name item found left all same settles =
+    (λ it last. settles.0 it (inr last), λ none. settles.0 item (inl (same, refl, none)))
+
+pub settles_past : (key name : List ℕ) (item : Json) (found : Option (RefValue Json)) (left all : Members)
+    → name ≢ key → Settles key found (Members-cons (Member-make name item) left) all → Settles key found left all
+settles_past key name item found left all other settles =
+    (λ it last. settles.0 it (inr last), λ none. settles.1 (other, none))

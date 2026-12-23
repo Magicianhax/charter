@@ -6,7 +6,7 @@ any of this yet. `core/` is a program of its own and shares nothing with it.
 
 | Path | What it is |
 |---|---|
-| `base/src/` | The shared modules. `json.rt` reads and writes JSON, `http/` reads and writes the heads and bodies of HTTP/1.1, and has a server and a client, `sha256.rt` makes a digest, `door_message.rt` makes the text that the door signs, `lines.rt` splits a file of lines, and `store.rt` keeps files |
+| `base/src/` | The shared modules. `json.rt` reads and writes JSON, `http/` reads and writes the heads and bodies of HTTP/1.1, and has a server and a client, `sha256.rt` makes a digest, `door_message.rt` makes the text that the door signs, `signer.rt` finds who signed a message, with `keccak.rt` and `secp256k1.rt`, `base64.rt` is base64, `lines.rt` splits a file of lines, and `store.rt` keeps files |
 | `base/specs/` | What the contracts mean. **To know what is promised, read these**, `Json.antt` for JSON, `Http.antt` for HTTP and `Lines.antt` for a file of lines. `Reading.antt`, and the last part of `Http.antt` and of `Lines.antt`, are what private functions promise one another, but for `Fits` in `Http.antt`, which is in the contracts of `Chunks::new` and `Chunks::add` |
 | `base/proofs/` | Why it holds. Rattle checks these, so you need not. `Examples.antt` has worked examples |
 | `check/` | `base-check`, which answers questions about `base/` for the tests (`src/rattle-base/check.ts`) |
@@ -16,7 +16,7 @@ any of this yet. `core/` is a program of its own and shares nothing with it.
 
 ## JSON
 
-**What Rattle checked** (the contracts of `read` and `write` in `base/src/json.rt`):
+**What Rattle checked** (the contracts of `read`, `write` and `get` in `base/src/json.rt`):
 
 - If a text is exactly what is written of a well-formed value, `read` gives that value back.
 - `write` adds exactly what is written of the value, and changes nothing before it. So reading what was written of a
@@ -24,6 +24,8 @@ any of this yet. `core/` is a program of its own and shares nothing with it.
 - Whatever bytes `read` is given, a value that it accepts is well formed: at most 64 arrays and objects one inside another,
   each `Int` from -(2^53 - 1) to 2^53 - 1, each `Raw` a JSON number that `Int` does not cover, each string and key UTF-8.
 - What is written of such a value has no byte under 32 in it, so it is one line. The byte 127 is written as it is.
+- `gives_the_last`: what `get` gives of an object is the value of a member with the key, and no later member has that key. It
+  gives None only when no member has it, and for anything but an object.
 - The code does not panic.
 
 **What is only tested** (`src/rattle-base/json.test.ts`, against `JSON.parse` and `JSON.stringify` on the same bytes):
@@ -32,6 +34,7 @@ any of this yet. `core/` is a program of its own and shares nothing with it.
   JavaScript is not proved.
 - How a text is read that `write` would not write: with space, or with other escapes, such as `\/` and `\u00e9`.
 - That what is not JSON is refused, and by which name.
+- That the member `get` gives is the one that `JSON.parse` keeps, on 100,000 random objects.
 - Everything `base-check` itself does with its input and output. It has no contract.
 
 **The contracts do not say that a call ends.** Each holds of a call that returns. `read` goes at most 64 deep, but `write`
@@ -61,9 +64,9 @@ see "Requests from the door", below.
 
 ### What is left to the caller
 
-- **To choose among members with the same key.** An `Obj` is a list with every member, in order, and there is no `get` yet. JavaScript
-  has the last of them. So a caller takes the last, or refuses an object that has a key twice. `member` in `serve/src/main.rt` gives
-  the first, and may, since its callers refuse any object with a member too many. It is not one to copy.
+- **To look a key up with `get`, or to refuse an object that has a key twice.** An `Obj` is a list with every member, in order, and
+  JavaScript has the last of those with the same key, as `get` does. `member` in `serve/src/main.rt` gives the first, and may,
+  since its callers refuse any object with a member too many. It is not one to copy.
 - To give `read` a text of a length that it has the memory for.
 
 ## SHA-256 and the door's message
@@ -102,6 +105,63 @@ see "Requests from the door", below.
 A test pins each of these, that the origin is taken as it is given, and that a body which is not UTF-8 is hashed as it is.
 `m` can't bring `door_message` such a body or a larger `ts`, so the body is pinned through `s`, and the time by its refusal.
 No other difference is known.
+
+## Who signed
+
+`signer.rt` finds the address whose key signed: `of_message` for a message that was signed as `personal_sign` does it (EIP-191), and
+`of_digest` for a digest, such as that of typed data. `parse_address` reads an address. `keccak.rt` is the hash that both need,
+and `secp256k1.rt` finds the key. All of it works on public data, and **the time it takes depends on that data, so none of it is
+to be used with a private key**.
+
+**What Rattle checked:** the code does not panic. Nothing else. That the right signer is found rests on the tests alone.
+
+**What is only tested** (`src/rattle-base/signer.test.ts`):
+
+- That a digest is right, against five published ones and against viem's `keccak256` on 20,000 random inputs, of every length from 0
+  to 300 bytes among them.
+- That the signer is the one that viem's `recoverMessageAddress` gives, or that both refuse, on 100,000 signatures, of which a third
+  are damaged: a bit flipped, `r` or `s` as 0, n - 1, n or n + 1, another `v`, another length.
+- The same for `of_digest` against `recoverAddress`, where the sums on the curve are of a point and itself, or of a point and its
+  opposite, where no key is left, and where a digest is n or more.
+- The 252 cases of `ecdsa_secp256k1_sha256_p1363_test.json` of Wycheproof (`src/rattle-base/vectors/`). They have no `v`, so both are
+  tried: a comment in the test says how.
+- That `parse_address` takes what viem's `isAddress` takes: `0x` and 40 hex digits, in lower case or with the right checksum.
+
+A signer is found in about a third of a millisecond on the Rattle server.
+
+### Where it differs from viem
+
+viem, whose `recoverAddress` the x402 library calls too, takes more than one text for the same signature. `signer` takes the one that
+viem writes itself, and which the door sends. The others are refused, as None:
+
+| A signature | viem |
+|---|---|
+| With `s` in the upper half, over (n - 1) / 2. Anyone can make it from the one with `s` in the lower half, with no key | Gives the same signer |
+| With `v` as 0 or 1, also with one digit, so 129 digits in all | Takes them for 27 and 28 |
+| With a capital in its hex | Takes it |
+| Text that is not hex, of 65 bytes | Takes its bytes for `r`, `s` and `v` |
+
+A test pins each of these. No other difference is known. Both refuse a `v` of 29 or 30, which is how an `x` of n or more would be
+said. About one signature in 2^128 has one.
+
+### What is left to the caller
+
+- **To compare the address with the one that it expects.** An answer is no yes: about half of all `r` and `s` give some
+  address, whoever made them up.
+- To make the digest of typed data, with the domain in it, and to see that a message is not one from before.
+
+## Base64
+
+`base64.rt` writes and reads the standard alphabet with its padding.
+
+**What Rattle checked:** the code does not panic. Nothing else.
+
+**What is only tested** (`src/rattle-base/signer.test.ts`): that `encode` writes what `Buffer` does, and that `decode` gives those bytes
+back, on 5,000 inputs of 0 to 300 bytes; and that `decode` refuses any text that `encode` does not write, on 50,000 damaged ones.
+
+Refused by `decode`, though `Buffer` reads it: text with no padding, with space, with `-` and `_`, with more after its padding, or
+with bits in its last digit that belong to no byte, such as `QR==`. A test pins each. `decode` has no limit on the length of its text,
+so its caller has to have one.
 
 ## HTTP heads and bodies
 
@@ -437,6 +497,13 @@ one byte, 0 for ok or 1 for refused, a length the same way, and the bytes, which
 | `j` | Reads JSON and writes it back | `Syntax`, `Depth`, `Utf8`, `Trailing` |
 | `s` | The SHA-256 of the bytes, in hex | |
 | `m` | The door's message for a JSON array `[origin, method, path, body, ts]`: four strings and a whole number that is not negative | Those of `j`; `shape` for anything but five items of these types; `ts` for another number; `method` for one that is not ASCII |
+| `g` | The value of a key, for `[value, key]`, written as `j` does | Those of `j`; `shape` for anything but a value and a string; `None` when `get` gives none |
+| `b` | The bytes in base64 | |
+| `B` | The bytes that base64 stands for | `Utf8`; `None` for a text that `decode` refuses |
+| `k` | The Keccak-256 of the bytes, in hex | |
+| `e` | Who signed, for `[message, signature]`: `0x` and 40 hex digits in lower case | Those of `j`; `shape` for anything but two strings; `None` for no signer |
+| `E` | The same for `[digest, signature]`. The digest is `0x` and 64 hex digits in lower case | The same, and `shape` for another digest |
+| `A` | Reads an address and writes it in lower case | `Utf8`; `None` for a text that `parse_address` refuses |
 | `q` | The head of a request as JSON: `method`, `target`, `headers` as pairs, and `length`, which is a number up to 163,840, `"chunked"` or null | `Syntax`, `TooLong`, `Version`, `Conflict` |
 | `p` | The same for a response, with `status` in place of `method` and `target` | The same |
 | `w` | Writes a head: of a response for `[status, headers, length]`, of a request for `[method, target, headers, length]` | Those of `j`; `shape`; `None` for a head that it does not write |
@@ -456,7 +523,7 @@ To add one, add a line to `answer` in `check/src/main.rt` and to this table. A t
 
 ## Changing it
 
-The programs run on x86-64 Linux with AVX2 only, and are built on the Rattle server, in 2 minutes to 2 minutes and 20 seconds:
+The programs run on x86-64 Linux with AVX2 only, and are built on the Rattle server, in about 3 minutes:
 
 ```sh
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - --exclude bin rattle | ssh root@<server> 'rm -rf /root/charter-rattle/rattle && mkdir -p /root/charter-rattle && tar xf - -C /root/charter-rattle && /root/charter-rattle/rattle/build.sh'

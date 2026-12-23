@@ -4,6 +4,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod Json ⦃this_target : ThisTarget⦄ where
 
 from Rattle.job.crate.needs use
+    base-json-get-loop-name-preserved-goal,
     base-json-array-returns-then-outer-ge64-clause-reads-goal,
     base-json-array-returns-then-next-eq93-clause-reads-goal, base-json-array-each-init-goal,
     base-json-array-returns-in_err-item-clause-reads-goal, base-json-array-returns-else-next-clause-reads-goal,
@@ -60,20 +61,51 @@ from Rattle.job.crate.proofs.Base.Numbers use
     split_number
 from Rattle.job.crate.proofs.Base.Strings use starts_itself, string_goes_on
 from Rattle.job.crate.proofs.Base.Values use
-    ItemsFit, ItemsLeft, MembersFit, MembersLeft, array_fits, closes_items, closes_members, front, is_array,
+    ItemsFit, ItemsLeft, MembersFit, MembersLeft, Settles, array_fits, closes_items, closes_members, front, is_array,
     is_false, is_null, is_numeric, is_object, is_text, is_true, items_go_on, items_start, members_go_on,
-    members_start, numeric_fits, object_fits, one_more_fits, one_more_member_fits, skip_value, some_first,
+    members_start, numeric_fits, object_fits, one_more_fits, one_more_member_fits, settles_past, settles_with, skip_value, some_first,
     written_is_line
-from Rattle.job.specs.Base.Json use Values, is_number, of_integer, written
+from Rattle.job.specs.Base.Json use Values, is_number, members, of_integer, written
 from Rattle.job.specs.Base.Reading use Fits, at, closed, skip
 from Rattle.job.types use
     Arr, Null, Obj, Str, Bool as Truth, base-json-Json-Obj-pair-list-back as back_members,
     base-json-Json-list-back as back_items
 from RattleGenerated.Prelude use
-    List, Ok, Some, [], drop, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌
+    List, Ok, Some, [], drop, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≢◌
 from RattleIntegers.Proofs.Integer use integers
 from std.List use append-nil, append_assoc
 from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- get
+
+pub base-json-get-loop-name-preserved {𝓁} : base-json-get-loop-name-preserved-goal {𝓁}
+base-json-get-loop-name-preserved known =
+    let key = known.args.key.now in
+    let name = known.in-Some.field-0.now.0 in
+    let item = known.in-Some.field-0.now.1 in
+    let left = back_members known.borrow-next.new in
+    let all = members known.args.v.now in
+    let first : known.loop-name.name-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+      grind_qf only (known.next.ensures.value, known.in-Some.is) in
+    let before = subst (λ it. Settles key known.loop-name.found (back_members it) all) first known.loop-name.invariant in
+    elim known.if-eq.branch [
+      inl way ↦
+        let equal = same_if_list_eq _ known.as_bytes.result.now known.as_bytes-2.result.now
+              (sym known.eq.ensures.value ∙ way.if-eq.is) (λ x y alike. grind) in
+        let same : name ≡ key = sym known.as_bytes.ensures.same ∙ equal ∙ known.as_bytes-2.ensures.same in
+        subst (λ it. Settles key it left all) (sym way.found-is)
+          (settles_with key name item known.loop-name.found left all same before)
+      | inr way ↦
+        let other : name ≢ key = λ same.
+          let equal : known.eq.result ≡ true =
+            known.eq.ensures.value
+            ∙ ap (list_eq _ known.as_bytes.result.now)
+                (known.as_bytes-2.ensures.same ∙ sym same ∙ sym known.as_bytes.ensures.same)
+            ∙ list_eq_itself _ known.as_bytes.result.now (λ n. grind) in
+          absurd (cc only (equal, way.if-eq.is)) in
+        subst (λ it. Settles key it left all) (sym way.found-is)
+          (settles_past key name item known.loop-name.found left all other before)
+    ]
 
 -- ---- value
 

@@ -20,11 +20,14 @@ use std::io::{self, Errno, ErrorKind};
 
 mod base;
 
+use base::base64;
 use base::door_message::door_message;
 use base::http::body::{BodyBad, Length, length_of, unchunk};
 use base::http::head::{HeadBad, cut, read_request, read_response, write_request, write_response};
 use base::json::{self, Bad, Json};
-use base::sha256::{hex, sha256};
+use base::keccak::keccak256;
+use base::sha256::{hex, sha256, unhex};
+use base::signer::{self, Address};
 use base::store;
 
 const INPUT: u32 = 0;
@@ -43,6 +46,13 @@ fn answer(operation: u8, bytes: &[u8], folder: Option<&str>) -> Result<Vec<u8>, 
         b'j' => rewrite(bytes),
         b's' => Ok(hex(&sha256(bytes)).into_bytes()),
         b'm' => message(bytes),
+        b'g' => get(bytes),
+        b'b' => Ok(base64::encode(bytes).into_bytes()),
+        b'B' => decode(bytes),
+        b'k' => Ok(hex(&keccak256(bytes)).into_bytes()),
+        b'e' => message_signer(bytes),
+        b'E' => digest_signer(bytes),
+        b'A' => address(bytes),
         b'q' => request(bytes),
         b'p' => response(bytes),
         b'w' => head(bytes),
@@ -76,6 +86,55 @@ fn message(text: &[u8]) -> Result<Vec<u8>, &'static str> {
         return Err("method");
     }
     Ok(door_message(origin.as_str(), method.as_str(), path.as_str(), body.as_bytes(), ts).into_bytes())
+}
+
+/// The value of a key, for `[value, key]`.
+fn get(text: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let Json::Arr(items) = read(text)? else { return Err("shape"); };
+    let [v, Json::Str(key)] = items.as_slice() else { return Err("shape"); };
+    let Some(found) = json::get(v, key.as_str()) else { return Err("None"); };
+    let mut out: Vec<u8> = Vec::new();
+    json::write(found, &mut out);
+    Ok(out)
+}
+
+/// The bytes that base64 stands for.
+fn decode(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let Ok(text) = str::from_utf8(bytes) else { return Err("Utf8"); };
+    match base64::decode(text) {
+        Some(out) => Ok(out),
+        None => Err("None"),
+    }
+}
+
+/// Who signed, for `[message, signature]`.
+fn message_signer(text: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let Json::Arr(items) = read(text)? else { return Err("shape"); };
+    let [Json::Str(message), Json::Str(signature)] = items.as_slice() else { return Err("shape"); };
+    written_address(signer::of_message(message.as_str(), signature.as_str()))
+}
+
+/// Who signed, for `[digest, signature]`. The digest is `0x` and 64 hex digits in lower case.
+fn digest_signer(text: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let Json::Arr(items) = read(text)? else { return Err("shape"); };
+    let [Json::Str(digest), Json::Str(signature)] = items.as_slice() else { return Err("shape"); };
+    let Some(digits) = digest.as_str().strip_prefix("0x") else { return Err("shape"); };
+    let Some(digest) = unhex(digits) else { return Err("shape"); };
+    let Some((digest, [])) = digest.as_slice().split_first_chunk::<32>() else { return Err("shape"); };
+    written_address(signer::of_digest(digest, signature.as_str()))
+}
+
+/// Reads an address and writes it back.
+fn address(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let Ok(text) = str::from_utf8(bytes) else { return Err("Utf8"); };
+    written_address(signer::parse_address(text))
+}
+
+fn written_address(address: Option<Address>) -> Result<Vec<u8>, &'static str> {
+    let Some(address) = address else { return Err("None"); };
+    let mut out = "0x".to_string();
+    out.push_str(hex(&address).as_str());
+    Ok(out.into_bytes())
 }
 
 /// The head of a request, as `{"method":..,"target":..,"headers":[[name,value],..],"length":..}`. The length is a number,
