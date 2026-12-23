@@ -4,7 +4,7 @@
 //! **What an error says of the other side** is what a caller that moves money has to act on:
 //!
 //! - After `Connect` and `NotSent` no byte of the request was written, so nothing was done.
-//! - After `NoAnswer`, `Head` and `Body` it may have been done. To send it again may do it twice.
+//! - After `NoAnswer`, `Head`, `Body` and `Over` it may have been done. To send it again may do it twice.
 //!
 //! A 502 or 504 is an answer, and says no more than `NoAnswer` does: a proxy gives it also when the service behind it left after
 //! it had read the request.
@@ -15,7 +15,7 @@
 use std::net::TcpStream;
 use std::time::Instant;
 
-use super::body::{Length, length_of};
+use super::body::{BodyBad, Length, length_of};
 use super::head::{LONGEST, is_called, read_response, write_request};
 use super::server::Answer;
 use super::socket::{Stop, after, connect_tcp, connect_unix, read_some, take, take_chunks, take_head, write_by};
@@ -45,9 +45,11 @@ pub enum CallBad {
     NoAnswer,
     /// What came is not the head of an answer, or has over 16384 bytes, or is a 101.
     Head,
-    /// The head of an answer came, and its body is cut short, late, over the limit, or not in the form that it has to have,
-    /// or the head says its length in more than one way.
+    /// The head of an answer came, and its body is cut short, late, or not in the form that it has to have, or the head says its
+    /// length in more than one way.
     Body,
+    /// The head of an answer came, and its body is over the limit, or the extensions and trailers of its chunks over theirs.
+    Over,
 }
 
 /// Sends one request on a connection of its own, and gives the answer. `ms` is for all of it, from the connection to the last
@@ -198,10 +200,7 @@ fn read_answer(
     let body = if is_head || response.status == 204 || response.status == 304 {
         Vec::new()
     } else {
-        let Some(body) = read_body(stream, buffer, response.headers.as_slice(), is_sent, until, limit) else {
-            return Err(CallBad::Body);
-        };
-        body
+        read_body(stream, buffer, response.headers.as_slice(), is_sent, until, limit)?
     };
     Ok(Answer { status: response.status, headers: response.headers, body })
 }
@@ -215,32 +214,34 @@ fn read_body(
     is_sent: bool,
     until: Instant,
     limit: usize,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, CallBad> {
     match length_of(headers, limit) {
         Ok(Length::Fixed(count)) => {
             while buffer.len() < count {
                 if read_some(stream, &mut buffer, until).is_err() {
-                    return None;
+                    return Err(CallBad::Body);
                 }
             }
-            Some(take(&mut buffer, count))
+            Ok(take(&mut buffer, count))
         }
         Ok(Length::Chunked) => match take_chunks(stream, &mut buffer, limit, until) {
-            Ok(body) => Some(body),
-            Err(_) => None,
+            Ok(body) => Ok(body),
+            Err(Stop::Body(BodyBad::TooLong)) => Err(CallBad::Over),
+            Err(_) => Err(CallBad::Body),
         },
         // Its end would be the end of the connection, and that may be a reset which the failed write used up.
-        Ok(Length::None) if !is_sent => None,
+        Ok(Length::None) if !is_sent => Err(CallBad::Body),
         Ok(Length::None) => loop {
             if buffer.len() > limit {
-                return None;
+                return Err(CallBad::Over);
             }
             match read_some(stream, &mut buffer, until) {
                 Ok(()) => {}
-                Err(Stop::End) => return Some(buffer),
-                Err(_) => return None,
+                Err(Stop::End) => return Ok(buffer),
+                Err(_) => return Err(CallBad::Body),
             }
         },
-        Err(_) => None,
+        Err(BodyBad::TooLong) => Err(CallBad::Over),
+        Err(_) => Err(CallBad::Body),
     }
 }

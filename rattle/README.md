@@ -347,7 +347,7 @@ answer.
 `sign_with` sends one message to a signer on a Unix socket and gives its signature. Both have one limit of time, `ms`, for all of
 it, the connecting too. Neither ever tries again. There is no TLS: a call that leaves the machine goes through a proxy on it, below.
 
-**What an error says.** Code that moves money has to treat the first two and the last three differently:
+**What an error says.** Code that moves money has to treat the first two and the others differently:
 
 | Error | What happened | Can the other side have acted? |
 |---|---|---|
@@ -355,7 +355,8 @@ it, the connecting too. Neither ever tries again. There is no TLS: a call that l
 | `NotSent` | No byte of the request was written: it can't be, as it was given, or the connection took none | No |
 | `NoAnswer` | All of the request was written, or a part, and the other side closed or was silent before the head was whole | **Yes** |
 | `Head` | What came is not the head of an answer, or has over 16,384 bytes with those passed over, or is a 101 | **Yes** |
-| `Body` | The body is cut short, late, malformed or over `limit`, or the head says its length in more than one way, or in none after a request that was written only in part | **Yes** |
+| `Body` | The body is cut short, late or malformed, or the head says its length in more than one way, or in none after a request that was written only in part | **Yes** |
+| `Over` | The body is over `limit`, or the extensions and trailers of its chunks are over theirs | **Yes** |
 
 **What Rattle checked:** the client does not panic, and is memory safe. That holds with the two `unsafe` calls in `unix_socket`
 (`http/socket.rt`) too, which put a new socket in the place of another and close its first descriptor. What is not covered is which
@@ -386,7 +387,7 @@ can't be written.
 
 ### What is left to the caller
 
-- **After `NoAnswer`, `Head` or `Body`, not to take it that nothing was done, and not to send it again** unless twice does no harm.
+- **After `NoAnswer`, `Head`, `Body` or `Over`, not to take it that nothing was done, and not to send it again** unless twice does no harm.
   Find out first what became of it.
 - **Any status from 200 to 599 is an answer, also a 502 from a proxy, and that does not say that nothing was done.** Caddy gives the
   same 502 when it could not connect and when the other side left after it had read the request.
@@ -493,14 +494,15 @@ short numbers takes many times its length. 64 MiB of the line `1` took 1,600 MiB
 
 The host in Rattle, being built. **Nothing runs it yet**: the host that runs is `src/host/main.ts`. It reads the same env file, so
 that one can take the place of the other, and the same `leases.json` and `homes.json`. So far it answers `GET /v1/offer` and `GET /v1/health`, and judges whether a request to a route of
-a lease came from the door. It reads the records when it starts and has the rules of leases and homes, but no route uses them yet, so the door gets 404 `not_found` there. `POST /v1/leases`, which opens one, is not there yet
+a lease came from the door. It reads the records when it starts, and has the rules of leases and homes and the way to make their boxes, but no route uses them yet, so the door gets 404 `not_found` there. `POST /v1/leases`, which opens one, is not there yet
 and is 404 for everybody. The offer has no `home.free`, since how many homes are free is not known before there are leases and disks.
 
 | Command | What it does |
 |---|---|
 | `charter-host run` | Serves on 127.0.0.1 at `CHARTER_HOST_PORT`. It exits with 1 when a setting is wrong, and names it |
 | `charter-host run --test-door <address>` | The same, with the door's address given, for tests. Refused unless the name in `CHARTER_HOST_URL` ends with `.example`, which nobody can have, so no host that a door can reach runs like this |
-| `charter-host ask` | Answers questions, below |
+| `charter-host run --test-docker <socket>`, `charter-host ask --test-docker <socket>` | Speaks to Docker at another socket, for tests. The name of the socket has to end with `.test.sock`, which `/var/run/docker.sock` does not, and `run` asks for `.example` as above. The two options of `run` go together too |
+| `charter-host ask` | Answers questions, below. Without `--test-docker` it opens no socket |
 
 Without `--test-door` the door is not known yet, and every route that needs it answers 401 to everybody.
 
@@ -527,6 +529,9 @@ No contract says that the leases are counted rightly, when a lease is due, when 
   often each answer came, so no rule passes for want of a case.
 - `records.test.ts`: the two files, written by each host and read by the other, with members that neither knows at every level. Damaged files,
   writes that fail (no permission, a full disk, the second file after the first), and 16 threads at once.
+- `boxes.test.ts`: what each kind of box is given and which jobs are refused, against `src/host/runner.ts`, with 5,000 random jobs and settings. And each
+  call to Docker against a stand-in that is gone, slow, cuts its answers, or fails in every way that is known here.
+- `inspect.test.ts` and `docker.test.ts`, only with `CHARTER_REAL_DOCKER=1`: the same on a real Docker, below.
 
 The claim key's file is never opened: `CHARTER_CLAIM_KEY_FILE` has to be set, as for the other host, and is not looked at. The address comes from
 `CHARTER_CLAIM_ADDRESS`, and nothing here can tell that it is the key's.
@@ -542,6 +547,7 @@ The TypeScript host takes these. The message starts with the name of the setting
 | `CHARTER_HOST_URL` | Unless it is `https://` in lower case, a name of letters, digits, `-` and `_` with a dot in it, or a public IPv4 address as four plain numbers, and maybe a port, and slashes. So no `xn--`, no IPv6, no user, no escape, no path that `URL` would drop | `URL` writes these in another way, and the door signs for the name |
 | `CHARTER_DATA_DIR`, and `CHARTER_HOME_DIR` with homes | With a part that is empty, `.` or `..`, such as `/srv//data`, `./data` or `/srv/x/../data`. Slashes at its end are no part | `path.join` drops such parts, and after a link that can be another folder |
 | `CHARTER_TICK_PRICE` | Over 2^64 - 1 | Money is 64 bits |
+| `CHARTER_PROXY` | Unless it is `http`, `https`, `socks5` or `socks5h`, `://`, a name in lower case or an IPv4 address as four plain numbers, and maybe a port and one slash. So no user and no password | For a proxy on the host's loopback `URL` writes the address anew, and only for these forms is it known here how. The TypeScript host also starts with a text that is no address, and then every fetch job fails |
 | `X402_FACILITATOR_URL` | Another than `https://facilitator.payai.network` | The way out has its address |
 | `CHARTER_HOME_ONION` | On | There are no onion homes |
 | `CHARTER_ANON_HS_DIR`, `CHARTER_ANON_PIDFILE` | Unless empty | Only onion homes use them. Homes with no `CHARTER_HOME_PUBLIC_HOST` are onion homes, so that is refused too |
@@ -594,9 +600,44 @@ with the reason, and is left as it is. A second record with the same id takes th
 
 A log line warns when either file is over 16 MiB, at most once a day (`Records::warning`, which nothing calls yet). Over 64 MiB none is written.
 
+### Boxes and Docker
+
+`boxes.rt` says what the container of a lease is given, and `docker.rt` speaks to Docker at `/var/run/docker.sock`. The TypeScript host runs the
+`docker` command for both. That command fills in settings that the socket does not, so `boxes::spec` writes them all out.
+
+**What was compared:** `inspect.test.ts` makes each kind of box both ways on a real Docker, starts none, and compares all that `docker inspect` says: a fetch
+job with a proxy and DNS, a Python job, a Rattle job, a home, a root home, a home with a web port, and the copy of the system folders. Then it takes each
+setting out of our box, one at a time, and the comparison has to notice. Left out of it are the container's id and name, wherever they stand, and
+`Created`. The variables and the binds are compared as sorted lists, because the `docker` command itself sends them in another order from run to run. Ours are
+in the order of the TypeScript host's line, which is compared too. It was run with Docker 29.10.2. Taking one of these away changes nothing, since it says Docker's own default:
+`RestartPolicy` of a job, and `NetworkMode` of a fetch job.
+
+**`Missing`** is said only for a 404 with Docker's own words, `No such container: ` and the very name. A host closes a paid home when its box is gone. So a 404 for a
+path or a version that Docker does not have, any other answer, and none at all are `Unavailable` from `running`, or `Refused` from calls that change something.
+
+| Call | At most | Bytes of the answer |
+|---|---|---|
+| `ready` | 30 s for its two questions together, as in TypeScript | 4 MiB |
+| `running`, `volume_device`, and the log in `run_once` | 30 s | 4 MiB, and 1 MiB for the log |
+| `create`, `start`, `remove`, `volume_make`, `volume_remove` | 120 s | 4 MiB |
+| `wait`, and the run in `run_once` | What the caller says. A `wait` that is over says that the box still runs. The copy of the system folders has 120 s | 4 MiB |
+| `copy_out` | What the caller says, as for `docker cp` in `src/host/site.ts` | The same |
+
+Each call has a connection of its own, so a `wait` of days holds up no other.
+
+| What | TypeScript | Here |
+|---|---|---|
+| A call to Docker, but `ready` and the copy of a home's files | Waits without end, and takes 64 MiB | The limits above |
+| Docker older than 26, whose API is below 1.45, or one so new that it dropped 1.45 | Tried, and it may fail when a home is made | The host does not start, and `ready` refuses it. If Docker does not answer within 5 seconds at start, the host goes on |
+| A root home, when `CHARTER_RUNTIME` is not `runsc` | Refused when the home is made. One that was made before is started with the runtime that is set | Refused both times, as `boot_failed` |
+| The copy of the system folders for a root home | Part of `create` | A call of its own before it, `boxes::seed`, so that no lock is held meanwhile. `create` without it is `boot_failed` |
+| The container that makes this copy | Has no name of ours, and Docker removes it (`--rm`) | Is `charter-seed-<home>`, and the host removes it. If the host is stopped in the middle, the next copy for that home does |
+| `result.json` that is not there | The error of the file system. Each caller takes any error alike | `bad_output` |
+| `result.json` that grows over 8 MiB while it is read | Read | `bad_output` |
+
 ### Questions
 
-`charter-host ask` opens no socket and reads no setting, and only `l` and `t` open files. A question and an answer have the form that they have for
+`charter-host ask` reads no setting, only `l`, `t` and `O` open files, and only `0` opens a socket. A question and an answer have the form that they have for
 `base-check`, below.
 
 | Operation | What it does | Refusals |
@@ -609,9 +650,14 @@ A log line warns when either file is over 16 MiB, at most once a day (`Records::
 | `N` | The value of a text, as these two files are read | `not_json` |
 | `l` | What `Records` says to each step, for `[folder, with homes, [[step, argument, ..], ..]]`. **It writes in that folder** | The same, or why the files can't be read |
 | `t` | How many changes were saved and how many reads saw another thing than the file, for `[folder, threads, changes]` | The same |
+| `P` | What Docker is asked to make, for `[[[name, value], ..], with web port, lease, home or null]` | The codes of `RunnerErrorCode`, or as `s` and `R` |
+| `Q` | The same for the copy of the system folders, for `[home id, image]` | The codes |
+| `X` | A proxy as a box reaches it, for `[proxy]`, or null if it is not taken | `shape` |
+| `O` | The output of a job in base64, for `[data folder, lease id]` | The codes |
+| `0` | What one call to Docker gives, for `[call, argument, ..]`: `{"ok": ..}`, or `{"bad": .., "why": ..}`. **It does what it says to the Docker of `--test-docker`** | `op` without that option, `shape` |
 | any other | | `op` |
 
-`R`, `S`, `N`, `l` and `t` are in `host/src/ask_rules.rt`. To add one, add a line to `answer` in `host/src/ask.rt` and to this table. A test asks it with `askHost()`. To add a setting, add its name to
+`R`, `S`, `N`, `l` and `t` are in `host/src/ask_rules.rt`, and `P`, `Q`, `X`, `O` and `0` in `host/src/ask_boxes.rt`. To add one, add a line to `answer` in `host/src/ask.rt` and to this table. A test asks it with `askHost()`. To add a setting, add its name to
 `KNOWN` and its line to `read` in `host/src/config.rt`, its values to `VALUES` in `config.test.ts`, and a row to `docs/env.md`. To add a
 route, see `host/src/routes.rt`.
 
@@ -659,7 +705,7 @@ COPYFILE_DISABLE=1 tar --no-xattrs -cf - --exclude bin rattle core/src/rules/pai
 scp 'root@<server>:/root/charter-rattle/rattle/bin/*' rattle/bin/
 ```
 
-The tests in `src/rattle-host/` need nothing more there. Those in `src/rattle-base/` need four things, or some of them skip: a user that
+The tests in `src/rattle-host/` need nothing more there, but for the two with a real Docker, below. Those in `src/rattle-base/` need four things, or some of them skip: a user that
 is not root, since root may read everything; a tmpfs of 64 KiB, in `RATTLE_SMALL_DISK`; Caddy 2.10.2, in `CADDY`; and Docker's socket,
 which one test asks for `/version` and nothing else. From a copy of the repo with its
 `node_modules` for Linux, all of it readable by that user:
@@ -668,6 +714,16 @@ which one test asks for `/version` and nothing else. From a copy of the repo wit
 docker run --rm --init --user 1000:1000 --group-add "$(stat -c %g /var/run/docker.sock)" -v /var/run/docker.sock:/var/run/docker.sock --cpus 6 --memory 6g -v "$PWD:/w:ro" -w /w -v <folder>/caddy:/caddy:ro \
   -e CADDY=/caddy -e HOME=/tmp -e RATTLE_SMALL_DISK=/small --tmpfs /small:size=64k,mode=1777 \
   node:22 node --test --import tsx 'src/rattle-base/*.test.ts' 'src/rattle-host/*.test.ts'
+```
+
+`inspect.test.ts` and `docker.test.ts` need `CHARTER_REAL_DOCKER=1`, Docker's socket as a user that may use it, the `docker` command, the images `charter-home`, `charter-job-python` and
+`charter-job-rattle`, a network `charter-home`, and in `TMPDIR` a folder that Docker sees at the same path. They pull nothing, publish no port, and touch no container and no volume but their
+own, which are named `charter-stage3-t7-*` and go by their names when a test ends. So they may run beside a live host, which looks only for the names of its own
+leases:
+
+```sh
+docker run --rm --init --user 0:0 -v /var/run/docker.sock:/var/run/docker.sock -v /usr/bin/docker:/usr/local/bin/docker:ro -v <scratch>:<scratch> --cpus 4 --memory 6g -v "$PWD:/w:ro" -w /w \
+  -e CHARTER_REAL_DOCKER=1 -e HOME=/tmp -e TMPDIR=<scratch> --network none node:22 node --test --import tsx src/rattle-host/inspect.test.ts src/rattle-host/docker.test.ts
 ```
 
 `src/rattle-base/built.test.ts` fails when anything here but this file, or either of the two files from `core/`, changed and `bin/` did not.

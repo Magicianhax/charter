@@ -1,6 +1,7 @@
 //! `charter-host ask`: answers questions about the pure rules, one after another, so that a test can compare them with the
-//! TypeScript host on the same bytes (src/rattle-host/ask.ts). It opens no socket and reads no setting, and only `l` and
-//! `t` open files. What a question and an answer are is in base/src/framed.rt.
+//! TypeScript host on the same bytes (src/rattle-host/ask.ts). It reads no setting, only `l`, `t` and `O`
+//! open files, and only `0` opens a socket: one for tests, which the program has to be given (main.rt). What a question and an answer
+//! are is in base/src/framed.rt.
 //!
 //! A new operation goes in `answer`. The refusal of any other is `op`, and of a question of another shape `shape`.
 
@@ -15,14 +16,14 @@ use crate::offer::{self, add, number, text, texts};
 
 /// Answers until the input ends. 2 if it ends in a question, or can't be read, or an answer can't be written.
 #[unconfined]
-pub fn serve() -> u8 {
+pub fn serve(socket: Option<&str>) -> u8 {
     loop {
         let (operation, bytes) = match framed::question() {
             Ok(Some(it)) => it,
             Ok(None) => return 0,
             Err(_) => return 2,
         };
-        let is_sent = match answer(operation, bytes.as_slice()) {
+        let is_sent = match answer(operation, bytes.as_slice(), socket) {
             Ok(v) => {
                 let mut out: Vec<u8> = Vec::new();
                 json::write(&v, &mut out);
@@ -37,7 +38,7 @@ pub fn serve() -> u8 {
 }
 
 #[unconfined]
-fn answer(operation: u8, bytes: &[u8]) -> Result<Json, String> {
+fn answer(operation: u8, bytes: &[u8], socket: Option<&str>) -> Result<Json, String> {
     match operation {
         b'o' => {
             let (c, free, now) = settings(bytes)?;
@@ -49,6 +50,7 @@ fn answer(operation: u8, bytes: &[u8]) -> Result<Json, String> {
         }
         b'a' => request(bytes),
         b'R' | b'S' | b'N' | b'l' | b't' => crate::ask_rules::answer(operation, bytes),
+        b'P' | b'Q' | b'X' | b'O' | b'0' => crate::ask_boxes::answer(operation, bytes, socket),
         _ => Err("op".to_string()),
     }
 }
@@ -61,19 +63,33 @@ pub fn shape() -> String {
 /// What the settings refuse is the refusal.
 fn settings(bytes: &[u8]) -> Result<(Config, Option<u64>, u64), String> {
     let Ok(Json::Arr(items)) = json::read(bytes) else { return Err(shape()); };
-    let [Json::Arr(pairs), free, now] = items.as_slice() else { return Err(shape()); };
+    let [pairs, free, now] = items.as_slice() else { return Err(shape()); };
+    let free = match free {
+        Json::Null => None,
+        _ => Some(count(free)?),
+    };
+    let now = count(now)?;
+    Ok((read_settings(pairs)?, free, now))
+}
+
+/// The settings for a list of variables, with each home's web port published or not, which no setting says yet.
+pub fn home_flag(pairs: &Json, has_web: bool) -> Result<Config, String> {
+    let mut c = read_settings(pairs)?;
+    if let Some(it) = &mut c.home {
+        it.has_web = has_web;
+    }
+    Ok(c)
+}
+
+fn read_settings(pairs: &Json) -> Result<Config, String> {
+    let Json::Arr(pairs) = pairs else { return Err(shape()); };
     let mut env: Vec<(String, String)> = Vec::new();
     for pair in pairs {
         let Json::Arr(pair) = pair else { return Err(shape()); };
         let [Json::Str(name), Json::Str(value)] = pair.as_slice() else { return Err(shape()); };
         env.push((name.as_str().to_string(), value.as_str().to_string()));
     }
-    let free = match free {
-        Json::Null => None,
-        _ => Some(count(free)?),
-    };
-    let now = count(now)?;
-    Ok((config::read(env.as_slice())?, free, now))
+    config::read(env.as_slice())
 }
 
 pub fn count(v: &Json) -> Result<u64, String> {

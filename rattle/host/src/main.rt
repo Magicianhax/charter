@@ -15,6 +15,9 @@
 //!
 //! Answers questions about the rules, for tests (ask.rt).
 //!
+//! `--test-docker <path>` after either gives another socket for Docker, for tests. The name of the socket has to end with `.test.sock`, which
+//! Docker's own does not, and for `run` the name of the host with `.example`, as above. `ask` speaks to no Docker without it.
+//!
 //! It exits with 2 for any other arguments. No contract speaks of any of this.
 
 #![targets("x86_64-linux")]
@@ -45,6 +48,11 @@ mod paid;
 /// What each path answers.
 mod routes;
 
+/// Boxes: what each is given, and the way to Docker.
+mod ask_boxes;
+mod boxes;
+mod docker;
+
 /// Leases and homes: their rules, their records, and the questions of tests about them.
 mod ask_rules;
 mod kept;
@@ -59,6 +67,7 @@ use base::http::head::Request;
 use base::http::server::{Answer, Limits, serve};
 use base::signer::{Address, parse_address};
 use config::Config;
+use docker::DockerBad;
 
 /// What `paid::decide` answers. It is here since that file and its specs look for it at the root, as in charter-core.
 #[derive(Clone, Copy)]
@@ -71,13 +80,16 @@ pub enum Credited {
     UntilBig,
 }
 
-const USAGE: &str = "usage: charter-host run [--test-door <address>] | ask\n";
+/// How long the host waits at start for Docker to say its version.
+const VERSION_MS: u64 = 5000;
+
+const USAGE: &str = "usage: charter-host run [--test-door <address>] [--test-docker <socket>] | ask [--test-docker <socket>]\n";
 
 /// What the arguments ask for.
-#[derive(Clone, Copy)]
+#[derive(Drop)]
 enum Command {
-    Run(Option<Address>),
-    Ask,
+    Run(Option<Address>, Option<String>),
+    Ask(Option<String>),
 }
 
 /// None if the arguments are not those above. The program's own name is the first.
@@ -85,15 +97,22 @@ fn read_arguments() -> Option<Command> {
     let mut arguments = env::args();
     let _ = arguments.next_bytes()?;
     let name = arguments.next_bytes()?;
-    let Some(option) = arguments.next_bytes() else {
-        return if name == b"run" { Some(Command::Run(None)) } else if name == b"ask" { Some(Command::Ask) } else { None };
-    };
-    let Ok(address) = str::from_utf8(arguments.next_bytes()?) else { return None; };
-    let door = parse_address(address)?;
-    if name != b"run" || option != b"--test-door" || arguments.next_bytes().is_some() {
+    let is_run = name == b"run";
+    if !is_run && name != b"ask" {
         return None;
     }
-    Some(Command::Run(Some(door)))
+    let (mut door, mut socket): (Option<Address>, Option<String>) = (None, None);
+    while let Some(option) = arguments.next_bytes() {
+        let Ok(value) = str::from_utf8(arguments.next_bytes()?) else { return None; };
+        if option == b"--test-door" && is_run && door.is_none() {
+            door = Some(parse_address(value)?);
+        } else if option == b"--test-docker" && socket.is_none() && value.ends_with(".test.sock") {
+            socket = Some(value.to_string());
+        } else {
+            return None;
+        }
+    }
+    Some(if is_run { Command::Run(door, socket) } else { Command::Ask(socket) })
 }
 
 /// The variables, with U+FFFD for what is not UTF-8. `config::read` refuses that where it matters.
@@ -114,13 +133,24 @@ fn now() -> Option<u64> {
 
 /// Serves until it is stopped. It returns only when it can't, with why.
 #[unconfined]
-fn run(test_door: Option<Address>) -> String {
+fn run(test_door: Option<Address>, test_docker: Option<String>) -> String {
     let c = match config::read(variables().as_slice()) {
         Ok(c) => c,
         Err(why) => return why,
     };
     if test_door.is_some() && !is_for_tests(&c) {
         return "--test-door is for tests: the name in CHARTER_HOST_URL has to end with .example".to_string();
+    }
+    if test_docker.is_some() && !is_for_tests(&c) {
+        return "--test-docker is for tests: the name in CHARTER_HOST_URL has to end with .example".to_string();
+    }
+    let socket = match &test_docker {
+        Some(path) => path.as_str(),
+        None => docker::SOCKET,
+    };
+    // Docker may start after this host, so only its own word that it is another version counts here. `docker::ready` asks again.
+    if let Err(DockerBad::Refused(why)) = docker::speaks(socket, VERSION_MS) {
+        return why;
     }
     // Nothing uses them yet. A file that can't be read stops the host here, before it answers anyone.
     let _records = match records::Records::open(c.data_dir.as_str(), c.home.is_some()) {
@@ -165,10 +195,13 @@ fn is_for_tests(c: &Config) -> bool {
 #[unconfined]
 fn main() -> u8 {
     match read_arguments() {
-        Some(Command::Ask) => ask::serve(),
-        Some(Command::Run(door)) => {
+        Some(Command::Ask(socket)) => ask::serve(match &socket {
+            Some(path) => Some(path.as_str()),
+            None => None,
+        }),
+        Some(Command::Run(door, socket)) => {
             let mut line = "charter-host: ".to_string();
-            line.push_str(run(door).as_str());
+            line.push_str(run(door, socket).as_str());
             line.push('\n');
             let _ = write_all(ERRORS, line.as_bytes());
             1

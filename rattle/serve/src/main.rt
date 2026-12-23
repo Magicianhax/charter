@@ -295,6 +295,7 @@ fn failed(bad: CallBad) -> Json {
         CallBad::NoAnswer => "NoAnswer",
         CallBad::Head => "Head",
         CallBad::Body => "Body",
+        CallBad::Over => "Over",
     })
 }
 

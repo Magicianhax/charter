@@ -5,6 +5,7 @@
 //! same list. No contract speaks of any of this.
 
 use crate::base::signer::{Address, parse_address};
+use crate::boxes;
 
 /// Every setting of either host. Any other name that starts with `CHARTER_` is refused, since it may be one with a slip in it.
 /// A new setting goes here and in `read`.
@@ -94,6 +95,8 @@ pub struct Home {
     pub is_root: bool,
     /// The IPv4 address that homes are reached on.
     pub public_host: String,
+    /// Each home's port 8080 is published on 127.0.0.1, for its web name. Always false until this host has web names.
+    pub has_web: bool,
 }
 
 /// The settings that these variables say, or why not: the name of a setting, a space, and what is wrong. Variables of other
@@ -133,6 +136,11 @@ pub fn read(env: &[(String, String)]) -> Result<Config, String> {
         return Err(bad("CHARTER_ALLOW_IMAGES", "is required"));
     }
     let proxy = value(env, "CHARTER_PROXY");
+    if let Some(url) = proxy {
+        if boxes::proxy_in_box(url).is_none() {
+            return Err(bad("CHARTER_PROXY", "must be http, https, socks5 or socks5h, ://, a name in lower case or an IPv4 address, and maybe a port, such as socks5://172.17.0.1:9150"));
+        }
+    }
     let job_dns = value(env, "CHARTER_JOB_DNS");
     if let Some(address) = job_dns {
         if octets(address).is_none() {
@@ -268,6 +276,7 @@ fn home(env: &[(String, String)], max_leases: u64, data_dir: &str, runtime: Opti
         disk_gib: whole(env, "CHARTER_HOME_DISK_GIB", 2, 1, 64)?,
         is_root,
         public_host: public_host.to_string(),
+        has_web: false,
     }))
 }
 
@@ -459,7 +468,7 @@ fn is_runtime(name: &str) -> bool {
 }
 
 /// The four numbers of a dotted IPv4 address, each of one to three digits.
-fn octets(text: &str) -> Option<[u8; 4]> {
+pub fn octets(text: &str) -> Option<[u8; 4]> {
     let (a, rest) = text.split_once('.')?;
     let (b, rest) = rest.split_once('.')?;
     let (c, d) = rest.split_once('.')?;
@@ -544,7 +553,7 @@ fn is_host(name: &str) -> bool {
     dots > 0 && rest != "localhost"
 }
 
-fn is_label(label: &str) -> bool {
+pub fn is_label(label: &str) -> bool {
     for &byte in label.as_bytes() {
         if !byte.is_ascii_alphanumeric() && byte != b'-' && byte != b'_' {
             return false;
@@ -553,7 +562,7 @@ fn is_label(label: &str) -> bool {
     label.len() > 0 && !label.starts_with("xn--")
 }
 
-fn is_digits(text: &str) -> bool {
+pub fn is_digits(text: &str) -> bool {
     for &byte in text.as_bytes() {
         if !byte.is_ascii_digit() {
             return false;
@@ -563,7 +572,7 @@ fn is_digits(text: &str) -> bool {
 }
 
 /// Whether no number of a dotted address has a zero before it.
-fn is_plain(name: &str) -> bool {
+pub fn is_plain(name: &str) -> bool {
     let mut rest = name;
     loop {
         let (number, after) = match rest.split_once('.') {
