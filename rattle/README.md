@@ -494,7 +494,7 @@ short numbers takes many times its length. 64 MiB of the line `1` took 1,600 MiB
 
 The host in Rattle, being built. **Nothing runs it yet**: the host that runs is `src/host/main.ts`. It reads the same env file, so
 that one can take the place of the other, and the same `leases.json` and `homes.json`. So far it answers `GET /v1/offer` and `GET /v1/health`, and judges whether a request to a route of
-a lease came from the door. It reads the records when it starts, and has the rules of leases and homes and the way to make their boxes, but no route uses them yet, so the door gets 404 `not_found` there. `POST /v1/leases`, which opens one, is not there yet
+a lease came from the door. It reads the records when it starts, and has the rules of leases and homes and the way to make their boxes and disks, but no route uses them yet, so the door gets 404 `not_found` there. `POST /v1/leases`, which opens one, is not there yet
 and is 404 for everybody. The offer has no `home.free`, since how many homes are free is not known before there are leases and disks.
 
 | Command | What it does |
@@ -531,7 +531,9 @@ No contract says that the leases are counted rightly, when a lease is due, when 
   writes that fail (no permission, a full disk, the second file after the first), and 16 threads at once.
 - `boxes.test.ts`: what each kind of box is given and which jobs are refused, against `src/host/runner.ts`, with 5,000 random jobs and settings. And each
   call to Docker against a stand-in that is gone, slow, cuts its answers, or fails in every way that is known here.
-- `inspect.test.ts` and `docker.test.ts`, only with `CHARTER_REAL_DOCKER=1`: the same on a real Docker, below.
+- `homes.test.ts`: homes and their disks against `src/host/homes.ts` and `src/host/runner.ts`, on a stand-in for loop devices, volumes and Docker that both
+  hosts share. A failure of every call, a host that is stopped dead at every call, and several requests at once.
+- `inspect.test.ts` and `docker.test.ts`, only with `CHARTER_REAL_DOCKER=1`: boxes on a real Docker, below. And `disks.test.ts`: homes on real loop devices.
 
 The claim key's file is never opened: `CHARTER_CLAIM_KEY_FILE` has to be set, as for the other host, and is not looked at. The address comes from
 `CHARTER_CLAIM_ADDRESS`, and nothing here can tell that it is the key's.
@@ -637,9 +639,43 @@ Each call has a connection of its own, so a `wait` of days holds up no other.
 | `result.json` that is not there | The error of the file system. Each caller takes any error alike | `bad_output` |
 | `result.json` that grows over 8 MiB while it is read | Read | `bad_output` |
 
+### Homes and their disks
+
+A home's files are in an ext4 file system in `<homes folder>/<home>/disk.img`, a sparse file. A loop device shows the file as a disk, and the volume
+`charter-home-<home>` mounts that device in the box. `homes.rt` makes and removes homes, one at a time in a host, and `disks.rt` has the disks. This program can't
+start another, so it makes the file itself, and `mkfs.ext4` and `losetup` run in containers of the image `charter-disk` (`jobs/disk`), named `charter-disk-<home>`,
+or `charter-disk-<home>-<time>` for `mkfs.ext4`. Each has no network, a read-only system, 1 CPU and at most 60 seconds:
+
+| Tool | Runs as | Gets |
+|---|---|---|
+| `mkfs.ext4` | The host's user, with no capability | A new folder with the new file in it, and nothing else |
+| `losetup`, to list or to let go | Root, privileged | `/dev` |
+| `losetup`, to attach | Root, privileged | `/dev`, and the folder of the one home |
+
+**No contract speaks of disks.** What the code does, and the tests look at:
+
+- **A disk is formatted before it has its name.** The file is made in a new folder `new-<time>`, where one that is there is an error, and formatted there.
+  Only then is it linked as `disk.img`, which Linux refuses if there is one. So `disk.img` is never given to `mkfs.ext4`, and one that this host made is whole.
+- **A device is known by the device and inode number of the file behind it.** A path says nothing: `losetup` shows the one that its container saw, which is
+  `/disk.img` for every home. Nor does the device's own number, which goes to another file after a restart of the machine.
+- **Before each start of a box, `Homes::ensure` looks where the disk is now**, and makes the volume again if it is on another device. If a box has that
+  volume, the open fails.
+
+| What | TypeScript | Here |
+|---|---|---|
+| A stop of the host, or of the machine, while a disk is made | Leaves a `disk.img` that has no file system, or half of one. The next open takes it for a disk, and the home does not start. Neither does it here with such a file: nothing here formats a `disk.img` | Leaves a folder `new-<time>`, which the next open of that home removes |
+| A disk attached twice | Takes the first device in the list | `boot_failed` with the reason, until all but one are detached (`docs/ops.md`) |
+| A device that is read-only, shows a part of the file, or goes when its last user does | Used | `boot_failed` with the reason |
+| A home that is to be removed while a box has its volume, or something has its device | The errors are passed over and the disk is deleted. Its space comes back when the last user is gone | Not removed. Disk and record stay, and the next removal tries again |
+| A homes folder that can't be read | Other disks count as 0 when it is asked what fits | No new disk is made |
+| A record that can't be saved when a home is made | The error is passed on. The new disk, its device and its volume stay | They are removed, or the error ends with `its new disk is left` |
+| A root home whose disk had to be made again | Its record still says which system folders were copied, so they are missing | That list is emptied, and they are copied again |
+| `mkfs.ext4` and `losetup` | The machine's own, `losetup` with `sudo`, with no time limit | Those in `charter-disk`. Without that image the host says so at start and goes on, and no home can be made, opened or removed. Another version of `mkfs.ext4` may turn on other features of ext4: that of Debian trixie adds `orphan_file` and `metadata_csum_seed` to what Ubuntu 24.04 has. Linux 6.8 mounts both |
+| Onion addresses | Made if they are on | Never made, and the settings for them are refused, above. An `onion` that a lease's record has is kept |
+
 ### Questions
 
-`charter-host ask` reads no setting, only `l`, `t` and `O` open files, and only `0` opens a socket. A question and an answer have the form that they have for
+`charter-host ask` reads no setting, only `l`, `t`, `O` and `D` open files, and only `0` opens a socket. A question and an answer have the form that they have for
 `base-check`, below.
 
 | Operation | What it does | Refusals |
@@ -657,9 +693,11 @@ Each call has a connection of its own, so a `wait` of days holds up no other.
 | `X` | A proxy as a box reaches it, for `[proxy]`, or null if it is not taken | `shape` |
 | `O` | The output of a job in base64, for `[data folder, lease id]` | The codes |
 | `0` | What one call to Docker gives, for `[call, argument, ..]`: `{"ok": ..}`, or `{"bad": .., "why": ..}`. **It does what it says to the Docker of `--test-docker`** | `op` without that option, `shape` |
+| `D` | How many disks fit, for `["fit", free, pending, GiB of one]`, or what is free and what disks may still grow by, for `["room", folder]`. Bytes are written as strings | `shape` |
 | any other | | `op` |
 
-`R`, `S`, `N`, `l` and `t` are in `host/src/ask_rules.rt`, and `P`, `Q`, `X`, `O` and `0` in `host/src/ask_boxes.rt`. To add one, add a line to `answer` in `host/src/ask.rt` and to this table. A test asks it with `askHost()`. To add a setting, add its name to
+The call `homes` of `0`, for `[settings, MiB of a disk for each GiB of the settings, [[[step, argument, ..], ..], ..]]`, is one host with several requests at once, each a list of steps. **It writes in the folders of
+those settings.** `R`, `S`, `N`, `l` and `t` are in `host/src/ask_rules.rt`, `D` and `homes` in `host/src/ask_disks.rt`, and `P`, `Q`, `X`, `O` and `0` in `host/src/ask_boxes.rt`. To add one, add a line to `answer` in `host/src/ask.rt` and to this table. A test asks it with `askHost()`. To add a setting, add its name to
 `KNOWN` and its line to `read` in `host/src/config.rt`, its values to `VALUES` in `config.test.ts`, and a row to `docs/env.md`. To add a
 route, see `host/src/routes.rt`.
 
@@ -707,7 +745,7 @@ COPYFILE_DISABLE=1 tar --no-xattrs -cf - --exclude bin rattle core/src/rules/pai
 scp 'root@<server>:/root/charter-rattle/rattle/bin/*' rattle/bin/
 ```
 
-The tests in `src/rattle-host/` need nothing more there, but for the two with a real Docker, below. Those in `src/rattle-base/` need four things, or some of them skip: a user that
+The tests in `src/rattle-host/` need nothing more there, but for the three with a real Docker, below. Those in `src/rattle-base/` need four things, or some of them skip: a user that
 is not root, since root may read everything; a tmpfs of 64 KiB, in `RATTLE_SMALL_DISK`; Caddy 2.10.2, in `CADDY`; and Docker's socket,
 which one test asks for `/version` and nothing else. From a copy of the repo with its
 `node_modules` for Linux, all of it readable by that user:
@@ -727,6 +765,11 @@ leases:
 docker run --rm --init --user 0:0 -v /var/run/docker.sock:/var/run/docker.sock -v /usr/bin/docker:/usr/local/bin/docker:ro -v <scratch>:<scratch> --cpus 4 --memory 6g -v "$PWD:/w:ro" -w /w \
   -e CHARTER_REAL_DOCKER=1 -e HOME=/tmp -e TMPDIR=<scratch> --network none node:22 node --test --import tsx src/rattle-host/inspect.test.ts src/rattle-host/docker.test.ts
 ```
+
+`disks.test.ts` makes real loop devices, and so is for the Rattle server only. It runs with the same line, but for two things. It needs the image of `jobs/disk` under the name
+`charter-stage3-t8-disk` and no other, and `TMPDIR` has to be a folder under `/root/charter-stage3`. Its disks have 64 MiB. `real-disks.ts` stands between
+the hosts and Docker: it gives containers and volumes names of the run, and lets a device be mounted or detached only if the file behind it has the inode of a file in
+the test's own folder. The TypeScript host's `sudo losetup` and `mkfs.ext4` go through it too. If something can't be cleaned up, the test fails and says what is left.
 
 `src/rattle-base/built.test.ts` fails when anything here but this file, or either of the two files from `core/`, changed and `bin/` did not.
 

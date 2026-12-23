@@ -1751,6 +1751,33 @@ docker logs -f soak     # a line a minute, then one with "passed"
 docker rm -f soak-serve soak
 ```
 
+### Home disks of the host in Rattle
+
+**Nothing runs it yet**, as above. The host in Rattle does not use `sudo losetup` or the machine's `mkfs.ext4`. It runs both in containers of the image
+`charter-disk`, which is on no live host yet. The name is fixed and is no setting. From the repo root:
+
+```sh
+docker build -t charter-disk jobs/disk
+```
+
+Without the image the host starts, writes `there is no image charter-disk` to its log, and can make, open and remove no home. It never pulls it. **`docker image prune -a`
+removes it**, since no container uses it for longer than a moment. Build it again after that.
+
+**These containers give the host's user no new power.** The ones that list, attach and detach run privileged, with the machine's `/dev`. That user can already use Docker,
+and using Docker is as good as root on the machine. So keep that account as you would keep root. The line in `/etc/sudoers.d/charter-home`
+stays while the TypeScript host may run there.
+
+`losetup -a` shows `/disk.img` for the disks that this host attached, whichever home they are of: that is the path in the tool's container. To see which device a home has:
+
+```sh
+losetup -j <homes folder>/<home id>/disk.img            # goes by the inode, so it finds either host's
+docker volume inspect -f '{{index .Options "device"}}' charter-home-<home id>   # has to say the same device
+```
+
+**An open that fails with `the disk is attached 2 times`** needs a person, since two file systems on one disk damage it. Close the box that has the volume first, then detach every device
+that the first line above names with `sudo losetup -d <device>`, and check that the line then prints nothing. The next open attaches the disk once. Never use `losetup -D`,
+which lets go of every home's disk.
+
 ## The Rattle host
 
 `charter-rattle-hel1`, 2.30.148.119: 12 shared CPUs, 24 GB of memory, 40 GB of swap, 451 GB of disk, Ubuntu 24.04. Log in
