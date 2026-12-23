@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { InMemoryChannelStorage, type Channel } from '@x402/evm/batch-settlement/server';
-import { hostX402Command, REFUND_IDLE_HOST_MS, REFUND_IDLE_MS, idleMsFor, selectClaimable, selectRefundable, startClaims, x402Command, type ClaimManager } from './claims.js';
+import { COLLECT_AT_LEAST_MS, hostX402Command, overdueClaims, REFUND_IDLE_HOST_MS, REFUND_IDLE_MS, idleMsFor, selectClaimable, selectRefundable, startClaims, x402Command, type ClaimManager } from './claims.js';
 
 const NOW = 1_000_000_000;
 const addr = (c: string) => `0x${c.repeat(40)}` as `0x${string}`;
@@ -235,4 +235,75 @@ test('I1: charter-host x402 status | claim; anything else prints its usage', asy
     assert.equal(await hostX402Command(bad, m, storage, () => NOW, (msg) => out.push(msg)), 2);
     assert.deepEqual(out, ['usage: charter-host x402 status | claim']);
   }
+});
+
+test('overdueClaims: a channel seen on the first round is due (a restart may have left it uncollected for days)', () => {
+  assert.equal(COLLECT_AT_LEAST_MS, 86_400_000);
+  const c = channel({ lastRequestTimestamp: NOW });
+  assert.deepEqual(overdueClaims(COLLECT_AT_LEAST_MS)([c], NOW), [c]);
+});
+
+test('overdueClaims: after totalClaimed moves, not due until a day later', () => {
+  const overdue = overdueClaims(COLLECT_AT_LEAST_MS);
+  overdue([channel()], NOW);
+  const claimed = channel({ totalClaimed: '15000', chargedCumulativeAmount: '20000' });
+  assert.deepEqual(overdue([claimed], NOW + 1), []);
+  assert.deepEqual(overdue([claimed], NOW + 86_400_000), []);
+  assert.deepEqual(overdue([claimed], NOW + 1 + 86_400_000), [claimed]);
+});
+
+test('overdueClaims: a claim that failed is due again next round', () => {
+  const overdue = overdueClaims(COLLECT_AT_LEAST_MS);
+  const c = channel();
+  assert.deepEqual(overdue([c], NOW), [c]);
+  assert.deepEqual(overdue([c], NOW + 600_000), [c]);
+});
+
+test('overdueClaims: nothing owed, or a live pendingRequest, is not due; the first round\'s channel is due as soon as it is claimable', () => {
+  const overdue = overdueClaims(COLLECT_AT_LEAST_MS);
+  const nothing = channel({ totalClaimed: '15000' });
+  const live = channel({ channelId: '0x' + 'c2'.repeat(32), pendingRequest: { pendingId: 'p', signedMaxClaimable: '20000', expiresAt: NOW + 1 } });
+  assert.deepEqual(overdue([nothing, live], NOW), []);
+  const owing = channel({ totalClaimed: '15000', chargedCumulativeAmount: '20000' });
+  assert.deepEqual(overdue([owing, live], NOW + 600_000), [owing, live]);
+});
+
+test('overdueClaims: a channel first seen after the first round starts its day then, and so does one that left the list and came back', () => {
+  const overdue = overdueClaims(COLLECT_AT_LEAST_MS);
+  overdue([], NOW);
+  const c = channel();
+  assert.deepEqual(overdue([c], NOW + 1), []);
+  assert.deepEqual(overdue([c], NOW + 86_400_000), []);
+  assert.deepEqual(overdue([c], NOW + 1 + 86_400_000), [c]);
+  overdue([], NOW + 2 * 86_400_000);
+  assert.deepEqual(overdue([c], NOW + 3 * 86_400_000), []);
+});
+
+/** The claim selector startClaims hands the manager. */
+function claimSelector(opts: { collectAtLeastMs?: number }): (channels: Channel[], now: number) => Channel[] {
+  let config: Parameters<ClaimManager['start']>[0] | undefined;
+  startClaims({ ...silent, start: (c) => { config = c; } }, { log: () => undefined, idleMs: () => REFUND_IDLE_MS, schedule: () => 0, ...opts });
+  return (channels, now) => config!.selectClaimChannels!(channels, { now } as Parameters<NonNullable<NonNullable<typeof config>['selectClaimChannels']>>[1]) as Channel[];
+}
+
+test('startClaims: a channel that is never quiet is claimed with collectAtLeastMs, and not without it', () => {
+  const at = (now: number) => channel({ lastRequestTimestamp: now });
+  const daily = claimSelector({ collectAtLeastMs: COLLECT_AT_LEAST_MS });
+  assert.deepEqual(daily([at(NOW)], NOW), [at(NOW)]);
+  const without = claimSelector({});
+  assert.deepEqual(without([at(NOW)], NOW), []);
+  assert.deepEqual(without([at(NOW + 86_400_000)], NOW + 86_400_000), []);
+});
+
+test('startClaims: the selector remembers across rounds, so a channel just collected is left alone', () => {
+  const daily = claimSelector({ collectAtLeastMs: COLLECT_AT_LEAST_MS });
+  const owing = channel({ lastRequestTimestamp: NOW });
+  assert.deepEqual(daily([owing], NOW), [owing]);
+  const after = channel({ lastRequestTimestamp: NOW + 600_000, totalClaimed: '15000', chargedCumulativeAmount: '20000' });
+  assert.deepEqual(daily([after], NOW + 600_000), []);
+});
+
+test('startClaims: a channel that is both quiet and overdue is given once', () => {
+  const quiet = channel();
+  assert.deepEqual(claimSelector({ collectAtLeastMs: COLLECT_AT_LEAST_MS })([quiet], NOW), [quiet]);
 });
