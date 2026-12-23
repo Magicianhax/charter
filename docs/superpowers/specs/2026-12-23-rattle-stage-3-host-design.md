@@ -17,7 +17,7 @@ sign with it: collecting what the door owes the host, and giving an idle deposit
 - Option 1 (2026-12-23): Rattle runs the host and checks each payment. Collecting stays TypeScript until stage 6.
 - Checking signatures comes forward from stage 6. Signing does not.
 - A helper outside Rattle only if it is truly needed. It is not: see "Disks".
-- No shadow periods. Merging, each switch, and anything that spends money need his yes, each time.
+- No shadow periods and no waiting periods (2026-12-23): checks that pass decide when the next step starts, not days. Merging, each switch, and anything that spends money need his yes, each time.
 - No change to public wording about a helper. While any TypeScript is left, nothing says "all" or "100%".
 
 ## Goals
@@ -172,7 +172,7 @@ A test on the Rattle server on 2026-12-23 settled this. Nothing outside Rattle a
 
 ## Web names
 
-hel1 needs these, and the Rattle server does not. They are built after the Rattle server has switched.
+hel1 needs these, and the Rattle server does not. They can be built while the Rattle server is being switched.
 
 - The Rattle web server learns to pass a request and its answer through in pieces, with no limit on size and little memory.
 - Published files are served from Docker's copy of the folder, with today's limits and checks: no links followed, no hidden
@@ -225,17 +225,19 @@ between ticks.
 
 - **Rattle server:** when no renter has a lease there. Then one full life of a home, paid by us: open, renew, close, open again.
   Sleep is off there, so it is tested on scratch homes. The door's daily check is the other real payment.
-- **hel1:** after 3 clean days on the Rattle server. The first ticks are watched, as for rule 10.
+- **hel1:** as soon as web names are done and the Rattle server's checks have passed, the same day if it can be. The first tick of
+  each home is watched, as for rule 10.
 - **Alerts:** the watch on `charter-core` is replaced on a switched host by one on the host and the collector: not running,
   a tick refused for a reason of our own, a lock removed, a voucher uncollected for 26 hours.
 
 ## Done when
 
-hel1 has run the Rattle host for 14 days with the collector as its only TypeScript process of Charter's. The public list then says:
-the host is Rattle, with which rules checked, and collecting is still TypeScript.
+hel1 runs the Rattle host with the collector as its only TypeScript process of Charter's, every home there has had a paid tick on it, one
+home has slept and woken, and a collection has settled on Base. Stage 4 starts then. The public list then says: the host is Rattle,
+with which rules checked, and collecting is still TypeScript.
 
-30 days after hel1 switches, the way back is retired: the units, the `sudo losetup` permission, and `charter-core` on the hosts.
-The TypeScript host stays in the repo for other operators.
+The way back (the units, the `sudo losetup` permission, `charter-core` on the hosts) stays in place and holds nothing up. It is
+removed when Drew says so. The TypeScript host stays in the repo for other operators.
 
 ## Risks
 

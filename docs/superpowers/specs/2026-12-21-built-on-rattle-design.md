@@ -71,7 +71,7 @@ Sizes are lines of TypeScript today, tests left out.
 |---|---|---|---|
 | 1 | The money rules in `charter-core` | 4 rules | Each rule below is proved and in charge |
 | 2 | Building blocks | new code | JSON, HTTP/1.1 and a signed-request client exist in Rattle with tests against the TypeScript ones |
-| 3 | The host (`2026-12-23-rattle-stage-3-host-design.md`) | 2,900 | hel1 runs the Rattle host for 14 days, with the collector (claim key, until stage 6) as the only TypeScript process |
+| 3 | The host (`2026-12-23-rattle-stage-3-host-design.md`) | 2,900 | hel1 runs the Rattle host, its checks passed, with the collector (claim key, until stage 6) as the only TypeScript process |
 | 4 | The door | 10,300 | Every route is answered by Rattle; the TypeScript door is off |
 | 5 | Fund, allowances, residents, bots, the rest of `src/` | about 11,000 | Same, per service |
 | 6 | Signing | new code | Keys are held and used by a Rattle program; no key is in a TypeScript process |
