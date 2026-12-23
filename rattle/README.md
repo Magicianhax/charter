@@ -606,7 +606,7 @@ payments the two write the same bytes, and members that are not known here stay.
 - To change a record is to hold `<id>.json.lock`, write a new file and rename it. `reserve`, `commit` and `clear` wait at most 5 seconds for the lock.
 - At start, before the port opens, every reservation is cleared, and the numbers of its channel are marked as stale. If a lock stays for
   5 seconds then, the host does not start. Only a channel with a reservation is locked for this. A program that dies with a lock leaves it, so a start in the next minute may fail, and a later one removes it.
-- Once a minute, and at start, locks older than 60 seconds are removed. One that can't be removed is logged, and the others go.
+- Every 10 seconds, and at start, locks older than 60 seconds are removed, so one that a dead program left lasts about 70 seconds at most. One that can't be removed is logged, and the others go.
 - These times are constants, and no setting changes them. `charter-host ask` takes others, for tests.
 - `reserve` is told whether there was a record when the payment was judged. If that is not so any more it gives `changed`, and the payment has to be judged again.
 - The balance after a deposit is what the facilitator says of the settlement, or, if that is more, what it said before and the deposit. It may answer from
@@ -643,14 +643,14 @@ None of these can happen while everybody holds locks for less than a minute, and
 2. If it says so, ask the facilitator (`/verify`), and judge again with its numbers.
 3. Reserve the channel. If its record changed meanwhile, go back to 1, three times at most.
 4. `credit`. If the lease says no (400 or more), end the reservation and pass on its answer.
-5. For a deposit, have the facilitator settle it (`/settle`). It is asked once.
+5. For a deposit, have the facilitator settle it (`/settle`). If it says `settlement_pending` and names the transaction, ask once more, as the library does.
 6. Charge the channel, and answer. If 5 or 6 fails: `take_back`, end the reservation, and answer 500.
 
 No lock is held while the facilitator is asked. If the door hangs up after 3, the rest is done all the same.
 
-**The facilitator** is asked over loopback, at `CHARTER_EGRESS_FACILITATOR_PORT`, with 30 seconds and 64 KiB for each answer. Its yes counts only with a status of
-2xx, `true`, the door as the payer, and this channel's id beside the four numbers. A settlement also has to name Base and a transaction. Numbers beside a no
-are never used.
+**The facilitator** is asked over loopback, at `CHARTER_EGRESS_FACILITATOR_PORT`, with 90 seconds for each answer, as the library gives it, and 64 KiB. A yes of
+`/verify` counts only with a status of 2xx, `isValid: true`, the door as the payer, and this channel's id beside the four numbers. A settlement is a yes
+with a status of 2xx and `success: true`, unless it names another payer or network. Numbers beside a no are never used.
 
 **After a deposit that failed** the money may be in the channel. The host then asks the facilitator about the next payment, which sees it. The door's
 own client gets through this by itself: if the deposit is there it pays with a voucher alone, and if it is not it waits until the signature of the deposit
@@ -658,7 +658,7 @@ has run out, 5 minutes after it was made, and signs another.
 
 **If the reservation can't be ended** the channel takes no payment, and with it no home on this host. That is logged as `can't free channel`, and the host tries again
 each second until it can, logged as `freed channel`. The usual reason is the lock of a collector that died, which goes with a sweep, so within about
-2 minutes. The reservation ends by itself after 5, and a start of the host ends it.
+70 seconds. The reservation runs out by itself after 5 minutes, which ends the tries too, and a start of the host ends it.
 
 `paid-tick.test.ts` has the door's real client (`doorPayer`) pay both hosts, and compares answers, records and what the facilitator is asked. No contract says
 that these steps are done, or in this order. It differs from the TypeScript host here:
@@ -667,22 +667,21 @@ that these steps are done, or in this order. It differs from the TypeScript host
 |---|---|---|---|
 | `/verify` fails, can't be read, or says no with another status than 2xx | 402 with the reason, or 502 | 500 | `/verify fails` |
 | `/settle` fails or says no, or the charge fails | 402 with a `PAYMENT-RESPONSE` that says no, or 502 | 500 with none | `after each failure the tick is taken back` |
-| `/settle` says `settlement_pending` | Asked again | As any other no | The same |
-| A yes that does not name the door as the payer, or a settlement with no transaction or for another network | Taken | A failure | The same, and `/verify fails` |
-| A settlement with numbers that are not in form, or of another channel | Taken as they are | A failure | `after each failure the tick is taken back` |
+| A yes of `/verify` that does not name the door as the payer, or a settlement that names another payer or network | Taken | A failure | `/verify fails`, `after each failure the tick is taken back` |
+| A settlement with numbers that are not all there, not in form, or of another channel | Taken as they are | Charged, with none of them used: the balance is the one before and the deposit, and the facilitator is asked about the next tick | `a settlement is a yes by its status` |
+| A settlement with a transaction of over 120 characters | Passed on | Charged, and the door is told of none | The same |
 | Both `payment-signature` and `x-payment` | The facilitator may be asked, and the channel is reserved, before the 403 | 403 at once | `a payment header that comes twice` |
 | A refund | Sent to the facilitator (`/verify` and `/settle`), and no tick | 402, as for no payment, and nobody is asked | `a refund on the tick route changes nothing` |
 | A reservation that can't be ended | Waits for the lock without end | Tries for 5 minutes | `a reservation that can't be cleared` |
-| Time for an answer of the facilitator | 90 seconds | 30 | `/settle takes the deposit and is slow` |
 
 ### The collector
 
 `charter-host collect`, in TypeScript (`src/host/collect.ts`), has the claim key and collects what this host charged: the TypeScript host's own code for
-that, on the same records. The two run at the same time and share only the files. It also removes locks older than 60 seconds, once a minute.
+that, on the same records. The two run at the same time and share only the files. It also looks every 10 seconds for locks older than 60 seconds, and removes them.
 
-`shared-records.test.ts` runs both on one folder: 5,000 ticks on 4 channels, a collection every 50 ms, and 30 kills of one or the other with `SIGKILL`,
-half of them while somebody holds a lock. No total goes down, each tick that is accepted adds one price, all is collected in the end, and no tick is charged that
-was not credited. The locks have shorter times there. It prints its seed, and `SEED=<number>` takes that again, though the kills do not fall in the same place twice.
+`shared-records.test.ts` runs both on one folder: 5,000 ticks on 4 channels, a collection every 50 ms, and 30 kills of one or the other with `SIGKILL`.
+The ticks of one channel need 125 deposits. A third of the kills are aimed at a program that holds a lock, and a third at a deposit that is being settled.
+No total goes down, each tick that is accepted adds one price, all is collected in the end, and no tick is charged that was not credited, or was taken back. The locks have shorter times there. It prints its seed, and `SEED=<number>` takes that again, though the kills do not fall in the same place twice.
 
 A tick that was credited and not charged when the host was killed stays credited: the door's next try is for the same tick.
 
@@ -706,7 +705,7 @@ A tick that was credited and not charged when the host was killed stays credited
 | `D` | Reserves, for `[terms, whether there was a record, seen, now, header]`, and gives the reservation's id | Those of `J` and `B`, `ask`, `busy`, `changed`, `locked` |
 | `E` | Charges, for `[terms, settled, now, header, reservation]`, and gives the new total | Those of `D`, `not_reserved`, `other_payment` |
 | `F` | Clears one reservation, for `[id, now, reservation]` | `not_reserved`, `locked`, those of `B` |
-| `G`, `H` | What is done at start, and each minute, for the time. How many were cleared and which can't be read; whose lock was removed and whose could not be | `locked`, those of `B` |
+| `G`, `H` | What is done at start, and every 10 seconds, for the time. How many were cleared and which can't be read; whose lock was removed and whose could not be | `locked`, those of `B` |
 | any other | | `op` |
 
 To add one, add a line to `answer` in `host/src/ask.rt`, or in `host/src/ask/paid.rt` for payments, and to this table. A test asks it with `askHost()`. To add a setting, add its name to

@@ -2,6 +2,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { ReadContract } from '../door/host-http.js';
 import { NETWORK, facilitatorOn, idOf, type Chain, type Config, type Sent } from './payments.js';
 
@@ -24,6 +25,9 @@ export interface StandIn {
   chain: Chain;
   /** Each `/verify` and `/settle` that came, in order. */
   calls: Array<{ path: string; body: Asked }>;
+  /** How many deposits it is settling now, and for how long each takes, in milliseconds. */
+  settling: number;
+  settleMs: number;
   /** What to answer in the place of `usual`, which is what the library's own facilitator answers, and which puts a deposit on the chain. */
   reply?: (path: string, body: Asked, usual: () => Promise<Record<string, unknown>>) => Promise<Reply>;
   /** How the door reads the chain. */
@@ -34,6 +38,8 @@ export interface StandIn {
 export async function startFacilitator(t: TestContext): Promise<StandIn> {
   const chain: Chain = new Map();
   const real = facilitatorOn(chain);
+  // As USDC does: what a deposit's signature allows is moved once.
+  const moved = new Set<string>();
   const usual = async (path: string, { paymentPayload: p, paymentRequirements: r }: Asked): Promise<Record<string, unknown>> => {
     const collected = p.payload as unknown as { type: string; claims?: Array<{ voucher: { channel: Config }; totalClaimed: string }> };
     if (path === '/settle' && (collected.type === 'claim' || collected.type === 'settle')) {
@@ -46,10 +52,20 @@ export async function startFacilitator(t: TestContext): Promise<StandIn> {
       }
       return { success: true, transaction: `0x${'8'.repeat(64)}`, network: NETWORK, amount: '0' };
     }
-    return (path === '/verify' ? await real.verify(p as never, r as never) : await real.settle(p as never, r as never)) as unknown as Record<string, unknown>;
+    if (path === '/verify') return await real.verify(p as never, r as never) as unknown as Record<string, unknown>;
+    const signed = JSON.stringify((p.payload as unknown as { deposit?: unknown }).deposit);
+    if (moved.has(signed)) return { success: false, errorReason: 'invalid_batch_settlement_evm_deposit_transaction_failed', transaction: '', network: NETWORK };
+    moved.add(signed);
+    it.settling++;
+    try {
+      if (it.settleMs > 0) await sleep(it.settleMs);
+      return await real.settle(p as never, r as never) as unknown as Record<string, unknown>;
+    } finally {
+      it.settling--;
+    }
   };
   const it: StandIn = {
-    port: 0, url: '', chain, calls: [],
+    port: 0, url: '', chain, calls: [], settling: 0, settleMs: 0,
     readContract: (async ({ args }: { args: readonly unknown[] }) => {
       const has = chain.get(String(args[0]).toLowerCase()) ?? { balance: 0n, claimed: 0n };
       return [has.balance, has.claimed];

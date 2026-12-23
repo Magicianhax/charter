@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Channel } from '@x402/evm/batch-settlement/server';
 import { FileChannelStorage } from '@x402/evm/batch-settlement/server/file-storage';
+import { httpHostApi } from '../door/host-http.js';
+import { HostQueue } from '../door/host-queue.js';
 import { coreRunsHere } from '../door/test-core.js';
 import { signDoorRequest } from '../door-auth.js';
 import { freePort } from '../rattle-base/serve.js';
@@ -201,25 +203,22 @@ test('a payment header that comes twice, or beside the old one, is refused, and 
   assert.equal(await raw([`payment-signature: ${header}`]), 200);
 });
 
-/** What may go wrong with a deposit after its `/verify`: `lands` says whether it is on the chain all the same. */
-const FAILURES: Array<{ name: string; lands: boolean; reply(it: Till, usual: () => Promise<Record<string, unknown>>): Promise<Reply> }> = [
+const PENDING = { success: false, errorReason: 'settlement_pending', transaction: `0x${'7'.repeat(64)}`, network: NETWORK, payer: DOOR.address };
+
+/** What may go wrong with a deposit after its `/verify`: `lands` says whether it is on the chain all the same, `asked` how often `/settle` is, if not once. */
+const FAILURES: Array<{ name: string; lands: boolean; asked?: number; reply(it: Till, usual: () => Promise<Record<string, unknown>>): Promise<Reply> }> = [
   { name: '/settle says no', lands: false, reply: async () => ({ body: { success: false, errorReason: 'invalid_batch_settlement_evm_deposit_transaction_failed', transaction: '', network: NETWORK, payer: DOOR.address } }) },
   { name: '/settle gives a 500', lands: false, reply: async () => ({ status: 500, body: { error: 'no' } }) },
   { name: '/settle says yes for another network', lands: true, reply: async (_, usual) => ({ body: { ...(await usual()), network: 'eip155:84532' } }) },
   { name: '/settle says yes for another payer', lands: true, reply: async (_, usual) => ({ body: { ...(await usual()), payer: STRANGER.address } }) },
-  { name: '/settle names no transaction', lands: true, reply: async (_, usual) => ({ body: { ...(await usual()), transaction: '0x' } }) },
-  { name: '/settle gives numbers of another channel', lands: true, reply: async (_, usual) => {
-    const said = await usual();
-    const extra = said.extra as { channelState: object };
-    return { body: { ...said, extra: { ...extra, channelState: { ...extra.channelState, channelId: `0x${'2'.repeat(64)}` } } } };
-  } },
   { name: '/settle says yes with a 500', lands: true, reply: async (_, usual) => ({ status: 500, body: await usual() }) },
   { name: '/settle sends half an answer', lands: true, reply: async (_, usual) => ({ half: await usual() }) },
   { name: '/settle takes the deposit and hangs up', lands: true, reply: async (_, usual) => { await usual(); return 'leave'; } },
   { name: '/settle takes the deposit and is slow', lands: true, reply: async (_, usual) => { await usual(); return 'hang'; } },
-  { name: '/settle is still waiting for the chain', lands: true, reply: async (_, usual) => {
-    const { transaction } = await usual();
-    return { body: { success: false, errorReason: 'settlement_pending', transaction, network: NETWORK, payer: DOOR.address } };
+  { name: '/settle is still waiting for the chain, twice', lands: true, asked: 2, reply: async (it, usual) => {
+    // The second time it finds the transaction that it has sent, so nothing more goes to the chain.
+    if (it.facilitator.calls.filter((call) => call.path === '/settle').length === 1) await usual();
+    return { body: PENDING };
   } },
   { name: 'the deposit is settled and the charge fails', lands: true, reply: async (it, usual) => {
     const body = await usual();
@@ -231,8 +230,8 @@ const FAILURES: Array<{ name: string; lands: boolean; reply(it: Till, usual: () 
 ];
 
 for (const isFirst of [true, false]) {
-  test(`${isFirst ? 'the first deposit' : 'a later deposit'}: after each failure the tick is taken back, and the door's next try is charged once`, { skip, timeout: 110_000 }, async (t) => {
-    await Promise.all(FAILURES.map(async ({ name, lands, reply }) => {
+  test(`${isFirst ? 'the first deposit' : 'a later deposit'}: after each failure the tick is taken back, and the door's next try is charged once`, { skip, timeout: 170_000 }, async (t) => {
+    await Promise.all(FAILURES.map(async ({ name, lands, asked: times = 1, reply }) => {
       const it = await ourTill(t);
       // One deposit of the door's pays nine ticks.
       const first = isFirst ? 0 : 9;
@@ -243,10 +242,10 @@ for (const isFirst of [true, false]) {
       it.facilitator.reply = async (path, _, usual) => (path === '/settle' ? reply(it, usual) : { body: await usual() });
       const started = Date.now();
       assert.match((await tick(it, first)) ?? 'paid', /^HostError/, name);
-      assert.ok(Date.now() - started < 60_000, `${name}: ${Date.now() - started} ms`);
+      assert.ok(Date.now() - started < 95_000, `${name}: ${Date.now() - started} ms`);
       const last = it.said.at(-1)!;
       assert.deepEqual([last.status, JSON.parse(last.body), last.headers['payment-response']], [500, { error: 'internal' }, undefined], name);
-      assert.deepEqual(paths(it), ['/verify', '/settle'], `${name}: it was asked once`);
+      assert.deepEqual(paths(it), ['/verify', ...Array<string>(times).fill('/settle')], name);
       assert.deepEqual(it.leases.log(LEASE).slice(first), [`credit ${first}`, `back ${first}`], name);
       const record = it.record()!;
       assert.deepEqual([record.chargedCumulativeAmount, record.pendingRequest, record.onchainSyncedAt], [was.toString(), undefined, undefined], name);
@@ -293,7 +292,77 @@ test('a deposit that is settled with no numbers is charged, and the facilitator 
   assert.equal(it.record()!.chargedCumulativeAmount, (2n * PRICE).toString());
 });
 
-test('/verify fails: nothing is reserved or credited, and the door\'s next try pays', { skip, timeout: 100_000 }, async (t) => {
+test('a settlement is a yes by its status and `success`, whatever else is missing or odd in it', { skip }, async (t) => {
+  const state = (said: Record<string, unknown>) => (said.extra as { channelState: Record<string, unknown> }).channelState;
+  const cases: Record<string, { isTheirs: boolean; transaction?: string; change(said: Record<string, unknown>): Record<string, unknown> }> = {
+    'no payer': { isTheirs: true, change: ({ payer: _, ...said }) => said },
+    'null for a payer': { isTheirs: true, change: (said) => ({ ...said, payer: null }) },
+    'a payer in lower case': { isTheirs: true, change: (said) => ({ ...said, payer: DOOR.address.toLowerCase() }) },
+    'an odd transaction': { isTheirs: true, transaction: 'sent, ask later', change: (said) => ({ ...said, transaction: 'sent, ask later' }) },
+    'an empty transaction': { isTheirs: true, transaction: '', change: (said) => ({ ...said, transaction: '' }) },
+    // The answer's header has room for 16 KiB at the door.
+    'a transaction that is far too long': { isTheirs: false, transaction: '', change: (said) => ({ ...said, transaction: 'x'.repeat(20_000) }) },
+    'numbers in part': { isTheirs: false, change: (said) => ({ ...said, extra: { channelState: { channelId: state(said).channelId, balance: state(said).balance } } }) },
+    'a number that is none': { isTheirs: false, change: (said) => ({ ...said, extra: { channelState: { ...state(said), balance: 'many' } } }) },
+    'numbers of another channel': { isTheirs: false, change: (said) => ({ ...said, extra: { channelState: { ...state(said), channelId: `0x${'2'.repeat(64)}` } } }) },
+  };
+  await Promise.all(Object.entries(cases).map(async ([name, { isTheirs, transaction, change: changed }]) => {
+    for (const it of isTheirs ? await both(t) : [await ourTill(t)]) {
+      it.facilitator.reply = async (path, _, usual) => ({ body: path === '/settle' ? changed(await usual()) : await usual() });
+      assert.equal(await tick(it, 0), null, name);
+      const receipt = JSON.parse(Buffer.from(String(it.said.at(-1)!.headers['payment-response']), 'base64').toString()) as Record<string, unknown>;
+      assert.deepEqual([receipt.success, receipt.transaction], [true, transaction ?? `0x${'7'.repeat(64)}`], name);
+      assert.deepEqual([it.record()!.chargedCumulativeAmount, it.record()!.balance], [PRICE.toString(), '100000'], name);
+      it.facilitator.reply = undefined;
+      it.facilitator.calls.length = 0;
+      assert.equal(await tick(it, 1), null, name);
+      // Numbers that can't be used are none, so the facilitator is asked about the next tick.
+      assert.deepEqual(paths(it), name.includes('number') ? ['/verify'] : [], name);
+      assert.equal(it.record()!.chargedCumulativeAmount, (2n * PRICE).toString(), name);
+      assert.deepEqual(it.leases.log(LEASE), ['credit 0', 'credit 1'], name);
+    }
+  }));
+});
+
+test('settlement_pending: the facilitator is asked once more with the same words, at once, as by the library', { skip }, async (t) => {
+  await Promise.all([200, 402].map(async (status) => {
+    for (const it of await both(t)) {
+      let settled: Record<string, unknown> | undefined;
+      it.facilitator.reply = async (path, _, usual) => {
+        if (path === '/verify') return { body: await usual() };
+        if (settled) return { body: settled };
+        settled = await usual();
+        return { status, body: PENDING };
+      };
+      assert.equal(await tick(it, 0), null, `with a ${status}`);
+      assert.deepEqual(paths(it), ['/verify', '/settle', '/settle']);
+      assert.deepEqual(it.facilitator.calls[2], it.facilitator.calls[1]);
+      assert.equal(it.record()!.chargedCumulativeAmount, PRICE.toString());
+      assert.deepEqual([it.leases.log(LEASE), it.deposits], [['credit 0'], [100_000n]]);
+    }
+  }));
+  // With no transaction there is nothing to wait for.
+  for (const it of await both(t)) {
+    it.facilitator.reply = async (path, _, usual) => ({ body: path === '/verify' ? await usual() : { ...PENDING, transaction: '' } });
+    assert.match((await tick(it, 0)) ?? 'paid', /^HostError/);
+    assert.deepEqual(paths(it), ['/verify', '/settle']);
+  }
+});
+
+test('a settlement that takes 45 seconds is charged within the 60 that the door gives it', { skip, timeout: 90_000 }, async (t) => {
+  const it = await ourTill(t);
+  it.facilitator.reply = async (path, _, usual) => {
+    if (path === '/settle') await sleep(45_000);
+    return { body: await usual() };
+  };
+  // With the door's own time limits.
+  const api = httpHostApi(offerOf(), { payer: it.payer, queue: new HostQueue(), tickPrice: PRICE });
+  await api.tick(LEASE, 0);
+  assert.equal(it.record()!.chargedCumulativeAmount, PRICE.toString());
+  assert.deepEqual(it.leases.log(LEASE), ['credit 0']);
+});
+
+test('/verify fails: nothing is reserved or credited, and the door\'s next try pays', { skip, timeout: 170_000 }, async (t) => {
   const yes = (usual: () => Promise<Record<string, unknown>>, more: Record<string, unknown>) => async (): Promise<Reply> => ({ body: { ...(await usual()), ...more } });
   const cases: Record<string, (usual: () => Promise<Record<string, unknown>>) => Promise<Reply>> = {
     'a 500': async () => ({ status: 500, body: {} }),
@@ -302,6 +371,7 @@ test('/verify fails: nothing is reserved or credited, and the door\'s next try p
     'leaves': async () => 'leave',
     'slow': async () => 'hang',
     'yes in a text': (usual) => yes(usual, { isValid: 'true' })(),
+    'no payer': (usual) => yes(usual, { payer: undefined })(),
     'another payer': (usual) => yes(usual, { payer: STRANGER.address })(),
     'no numbers': (usual) => yes(usual, { extra: undefined })(),
     'a number that is none': async (usual) => { const said = await usual(); return { body: { ...said, extra: { ...(said.extra as object), balance: '-1' } } }; },

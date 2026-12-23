@@ -21,6 +21,10 @@ const TICKS = 5_000;
 const CHANNELS = 4;
 const KILLS = 30;
 const COLLECT_MS = 50;
+/** On the first channel each deposit pays this many ticks. The others have enough from the start. */
+const TICKS_EACH_DEPOSIT = 10n;
+/** How long a deposit takes to settle. */
+const SETTLE_MS = 8;
 /** The times of the host's locks: it waits for one, trusts its own, and takes one for abandoned. A hundredth or so of the real ones. */
 const [WAIT, HELD, ABANDONED] = [100, 500, 700];
 /** The most that a channel may be stuck for, by the plan. With these times it has to be far less: a lock's age, the time to a sweep, and a start. */
@@ -37,6 +41,7 @@ test(`the host and the collector share the records: ${TICKS} ticks on ${CHANNELS
   const records = join(data, 'x402-channels', 'server');
   mkdirSync(records, { recursive: true });
   const facilitator = await startFacilitator(t);
+  facilitator.settleMs = SETTLE_MS;
   const leases = new Leases(join(data, 'stand-in'));
   const port = await freePort();
   const env = { ...PAID_ENV, CHARTER_DATA_DIR: data, CHARTER_HOST_PORT: String(port), CHARTER_EGRESS_FACILITATOR_PORT: String(facilitator.port) };
@@ -71,6 +76,7 @@ test(`the host and the collector share the records: ${TICKS} ticks on ${CHANNELS
   // ---- The door, on each channel one tick after another
   let accepts = 0;
   let unanswered = 0;
+  let deposits = 0;
   let longest = 0;
   const statuses: Record<string, number> = {};
   const pay = async (n: number): Promise<{ id: string; total: bigint; lease: string }> => {
@@ -80,16 +86,22 @@ test(`the host and the collector share the records: ${TICKS} ticks on ${CHANNELS
     const path = `/v1/leases/${lease}/ticks`;
     // A real lease is written to the disk meanwhile, so the channel is reserved for longer than the two writes of its record take.
     leases.set(lease, 200, 5);
-    facilitator.chain.set(id.toLowerCase(), { balance: 10n ** 12n, claimed: 0n });
+    const balance = (): bigint => facilitator.chain.get(id.toLowerCase())?.balance ?? 0n;
+    if (n > 0) facilitator.chain.set(id.toLowerCase(), { balance: 10n ** 12n, claimed: 0n });
     let total = 0n;
     for (let paid = 0; paid < TICKS / CHANNELS;) {
       const signed = total + PRICE;
-      const header = headerOf(await payment(accepted, signed, undefined, config));
+      const voucher = headerOf(await payment(accepted, signed, undefined, config));
+      const before = balance();
+      // As the door does it: with a deposit until that is on the chain, and then with the voucher alone.
+      const deposit = signed > before ? headerOf(await payment(accepted, signed, TICKS_EACH_DEPOSIT * PRICE, config)) : undefined;
+      if (deposit) deposits++;
       const since = Date.now();
       // Whether an earlier try for this total had no answer, or a 500: only then may it be charged already.
       let isOpen = false;
       for (;;) {
         const body = JSON.stringify({ index: Number(signed / PRICE) });
+        const header = deposit && balance() === before ? deposit : voucher;
         const auth = await signDoorRequest(DOOR, ORIGIN, 'POST', path, body, Date.now());
         const said = await fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'payment-signature': header }, body })
           .then(async (r) => ({ status: r.status, headers: r.headers, body: await r.text() }), () => undefined);
@@ -142,17 +154,34 @@ test(`the host and the collector share the records: ${TICKS} ticks on ${CHANNELS
     }
   };
 
-  // ---- The kills. Every other one waits until somebody holds a lock.
+  // ---- The kills. A third are aimed at a program that holds a lock, a third at a deposit that is being settled, and a third fall anywhere.
+  // By its time too: a file's number is used again as soon as the file is gone.
   const locks = (): string[] => readdirSync(records).filter((name) => name.endsWith('.lock')).flatMap((name) => {
     try {
-      return [`${name} ${statSync(join(records, name)).ino}`];
+      const { ino, mtimeNs } = statSync(join(records, name), { bigint: true });
+      return [`${name} ${ino} ${mtimeNs}`];
     } catch {
       return [];
     }
   });
   const kills = { host: 0, collector: 0 };
   const inside = { host: 0, collector: 0 };
+  const settling = { host: 0, collector: 0 };
   let reserved = 0;
+  // Those that dead programs left.
+  const dead = new Set<string>();
+  /** Stops a program that runs until it is stopped with a lock of its own: one that stays, where the other's goes in some milliseconds. */
+  const stopInside = async (child: ChildProcess): Promise<void> => {
+    for (let tries = 0; tries < 400 && child.exitCode === null; tries++) {
+      while (!isOver && child.exitCode === null && !locks().some((lock) => !dead.has(lock))) await new Promise((resolve) => setImmediate(resolve));
+      child.kill('SIGSTOP');
+      const held = locks().filter((lock) => !dead.has(lock));
+      await sleep(held.length > 0 ? 20 : 0);
+      if (held.length > 0 && locks().some((lock) => held.includes(lock))) return;
+      child.kill('SIGCONT');
+      await sleep(below(4));
+    }
+  };
   const kill = async (): Promise<void> => {
     for (let n = 0; n < KILLS && !isOver; n++) {
       const name = below(2) === 0 ? 'host' : 'collector';
@@ -162,22 +191,25 @@ test(`the host and the collector share the records: ${TICKS} ticks on ${CHANNELS
         await sleep(2);
       }
       await sleep(below(40));
-      if (n % 2 === 0) {
-        const until = Date.now() + 500;
-        while (locks().length === 0 && Date.now() < until) await new Promise((resolve) => setImmediate(resolve));
-      }
       const child = running[name];
       if (!child) { n--; continue; }
-      const before = locks();
-      child.kill('SIGKILL');
+      if (n % 3 === 0) await stopInside(child);
+      if (n % 3 === 1) {
+        const until = Date.now() + 1_000;
+        while (facilitator.settling === 0 && Date.now() < until) await sleep(1);
+      }
+      if (facilitator.settling > 0) settling[name]++;
+      const exited = once(child, 'exit');
+      if (child.exitCode !== null || !child.kill('SIGKILL')) { n--; continue; }
       kills[name]++;
-      await once(child, 'exit');
-      // Nobody holds a lock for this long, so one that is still there is the dead program's.
-      const left = locks();
-      if (name === 'host') reserved += [...seen.keys()].filter((file) => (JSON.parse(readFileSync(join(records, file), 'utf8')) as Channel).pendingRequest !== undefined).length > 0 ? 1 : 0;
+      await exited;
+      const left = locks().filter((lock) => !dead.has(lock));
+      if (name === 'host' && [...seen.keys()].some((file) => (JSON.parse(readFileSync(join(records, file), 'utf8')) as Channel).pendingRequest !== undefined)) reserved++;
+      // Nobody alive holds a lock for this long, so one that is still there is the dead program's.
       await sleep(60);
-      const still = locks();
-      if (left.some((lock) => still.includes(lock)) || before.some((lock) => still.includes(lock))) inside[name]++;
+      const still = locks().filter((lock) => left.includes(lock));
+      if (still.length > 0) inside[name]++;
+      for (const lock of still) dead.add(lock);
     }
   };
 
@@ -195,8 +227,8 @@ test(`the host and the collector share the records: ${TICKS} ticks on ${CHANNELS
     await watching;
   } finally {
     isOver = true;
-    t.diagnostic(`${at}: ${accepts} ticks in ${Date.now() - began} ms, ${unanswered} of them charged with no answer; answers ${JSON.stringify(statuses)}`);
-    t.diagnostic(`kills ${JSON.stringify(kills)}, with a lock left ${JSON.stringify(inside)}, host kills with a reservation left ${reserved}; ${failedStarts} starts failed; ${looks} looks; longest wait ${longest} ms`);
+    t.diagnostic(`${at}: ${accepts} ticks in ${Date.now() - began} ms, ${unanswered} of them charged with no answer, ${deposits} with a deposit; answers ${JSON.stringify(statuses)}`);
+    t.diagnostic(`kills ${JSON.stringify(kills)}, with a lock left ${JSON.stringify(inside)}, while a deposit was settled ${JSON.stringify(settling)}, host kills with a reservation left ${reserved}; ${failedStarts} starts failed; ${looks} looks; longest wait ${longest} ms`);
   }
   assert.equal(kills.host + kills.collector, KILLS, at);
   assert.equal(accepts, TICKS);
@@ -206,10 +238,12 @@ test(`the host and the collector share the records: ${TICKS} ticks on ${CHANNELS
     assert.equal(record.chargedCumulativeAmount, total.toString(), `${at}: each tick adds one price`);
     assert.equal(facilitator.chain.get(id.toLowerCase())!.claimed, total, `${at}: all is collected`);
     // What is charged was credited: no tick was paid for nothing.
-    const log = new Set(leases.log(lease));
-    for (let n = 1; n <= TICKS / CHANNELS; n++) assert.ok(log.has(`credit ${n}`), `${at}: tick ${n} was charged and never credited`);
+    const last = new Map(leases.log(lease).map((line) => line.split(' ').reverse() as [index: string, what: string]));
+    for (let n = 1; n <= TICKS / CHANNELS; n++) assert.equal(last.get(String(n)), 'credit', `${at}: tick ${n} was charged, and its time was not given or was taken back`);
   }
-  assert.ok(inside.host + inside.collector >= 5, `${at}: only ${inside.host + inside.collector} kills left a lock, so this tested little`);
+  // Else this tested little.
+  assert.ok(inside.host >= 1 && inside.collector >= 1, `${at}: kills that left a lock: ${JSON.stringify(inside)}`);
+  assert.ok(settling.host >= 1 && settling.collector >= 1, `${at}: kills while a deposit was settled: ${JSON.stringify(settling)}`);
   assert.ok(reserved >= 1, `${at}: no kill of the host left a reservation`);
   assert.ok(longest < STUCK_HERE_MS, `${at}: a channel was stuck for ${longest} ms`);
 });

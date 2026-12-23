@@ -24,9 +24,8 @@ use crate::stand_in::Leases;
 /// How often a payment is judged when the channel's record changes under it.
 const TRIES: u8 = 3;
 
-/// How often, and how many times, a reservation that could not be ended is tried again. After 5 minutes it has ended by itself.
+/// The pause before a reservation that could not be ended is tried again.
 const FREE_EVERY_MS: u64 = 1000;
-const FREE_TRIES: u32 = 300;
 
 /// The reasons of the library that the door's client knows (`Err..` of @x402/evm 2.28.0).
 const MISMATCH: &str = "invalid_batch_settlement_evm_cumulative_amount_mismatch";
@@ -72,8 +71,9 @@ pub fn answer(c: &Config, door: Option<Address>, place: &Place, leases: Option<&
 ///
 /// `credit` gives the interval, and is called once at most, when the payment is judged and holds its channel. If it answers 400 or
 /// more it must have given nothing, and nothing is charged. `take_back` undoes it, and is called only if the charge failed after it.
-/// Neither may hold a lock when it returns, since the facilitator may be asked for 30 seconds after `credit`. From `reserve` to `commit`
-/// there are 5 minutes, and a `credit` that takes longer than about 4 can lose its channel to another payment, and is then taken back.
+/// Neither may hold a lock when it returns, since the facilitator may be asked for up to 3 minutes after `credit`: twice 90 seconds. A
+/// reservation lasts 5 minutes, and the charge may wait 5 seconds for a lock, so `credit` has to be done within about 110 seconds. After a
+/// longer one the channel can go to another payment, and then nothing is charged and the credit is taken back.
 ///
 /// The order is that of "A paid tick" in docs/superpowers/specs/2026-12-23-rattle-stage-3-host-design.md. No contract says it. Once
 /// `credit` is called all of the rest is done, whether or not the door still waits: nothing here looks at the connection.
@@ -197,8 +197,8 @@ fn charge(c: &Config, place: &Place, reservation: &Reservation, terms: &Terms, p
 }
 
 /// Ends a reservation with nothing charged. If that fails, a thread goes on trying: a lock that a dead program left goes with the sweep,
-/// and until the reservation is ended the channel takes no other payment. There is no more than one such thread for a channel, since
-/// nothing is reserved there meanwhile.
+/// and until the reservation is ended the channel takes no other payment. The thread stops when the reservation has run out, 5 minutes
+/// after it was made. So there is at most one for a channel, but for the seconds of a last try, since nothing else is reserved there before.
 #[unconfined]
 fn free(place: &Place, reservation: Reservation) {
     let Err(why) = try_to_free(place, &reservation) else { return; };
@@ -206,12 +206,15 @@ fn free(place: &Place, reservation: Reservation) {
     after.push_str(why);
     crate::say("can't free channel ", &reservation.channel, after.as_str());
     let place = place.another();
-    // If no thread can be had, the reservation ends by itself, 5 minutes after it was made, or when the host starts again.
+    // If no thread can be had, or the clock can't be read, the reservation still runs out, or ends when the host starts again.
     let _ = Builder::new().spawn(move || {
-        let mut left = FREE_TRIES;
-        while left > 0 {
-            left -= 1;
+        loop {
             let _ = thread::try_sleep(Duration::from_millis(FREE_EVERY_MS));
+            let Some(now) = crate::now() else { return; };
+            if now >= reservation.expires_at {
+                crate::say("stopped trying to free channel ", &reservation.channel, ": the reservation has run out");
+                return;
+            }
             if try_to_free(&place, &reservation).is_ok() {
                 crate::say("freed channel ", &reservation.channel, "");
                 return;

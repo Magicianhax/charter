@@ -111,8 +111,8 @@ source file. There is no second program to ask, so `CHARTER_CORE_PAID` has nothi
 never sends one: its deposit comes back from the collector after a quiet week, or by the door's own withdrawal on chain.
 
 **A lock left by a crash.** The library holds a channel's lock for milliseconds, but waits for one without end. With two
-programs, a crash of either could block a channel. Rattle waits 5 seconds, then answers 500 and nothing is charged. Once
-a minute each program removes locks older than 60 seconds, and logs it.
+programs, a crash of either could block a channel. Rattle waits 5 seconds, then answers 500 and nothing is charged. Every
+10 seconds each program removes locks older than 60 seconds, and logs it, so such a lock lasts about 70 seconds at most.
 
 **A reservation left by a crash.** The door has one channel for each host, so a reservation that a dead host left would refuse every
 lease's ticks for up to 5 minutes. Today's host has this fault. The Rattle host clears all reservations at start, before it

@@ -13,7 +13,7 @@ import { claimSigner, parseClaimKey } from '../x402/seller.js';
 /** A lock on a channel record that is older than this was left by a program that died. The Rattle host has the same (`Times` of channels.rt). */
 export const ABANDONED_MS = 60_000;
 /** How often locks are looked at. */
-export const SWEEP_MS = 60_000;
+export const SWEEP_MS = 10_000;
 
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const LOCK = /^(0x[0-9a-f]{64})\.json\.lock$/;
@@ -76,7 +76,7 @@ export async function sweepLocks(channelDir: string, now: number, log: (m: strin
 }
 
 /**
- * Collects as the TypeScript host does (`run` of main.ts), and sweeps locks at once and then each minute, until the function that it
+ * Collects as the TypeScript host does (`run` of main.ts), and sweeps locks at once and then every 10 seconds, until the function that it
  * gives is called. `abandonedMs` and `sweepMs` are for tests alone.
  */
 export function startCollector(o: {

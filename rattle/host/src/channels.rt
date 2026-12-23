@@ -90,6 +90,8 @@ pub enum Trouble {
 pub struct Reservation {
     pub channel: [u8; 32],
     pub pending_id: String,
+    /// In milliseconds. From then on another payment may take the channel.
+    pub expires_at: u64,
 }
 
 #[derive(Drop)]
@@ -202,7 +204,8 @@ fn reserve_held(lock: &Lock, place: &Place, id: [u8; 32], terms: &Terms, payment
     let mut pending: Vec<(String, Json)> = Vec::new();
     add(&mut pending, "pendingId", Json::Str(pending_id.as_str().to_string()));
     add(&mut pending, "signedMaxClaimable", Json::Str(payment.signed.to_string()));
-    add(&mut pending, "expiresAt", number(now.saturating_add(payment::MAX_TIMEOUT * 1000)));
+    let expires_at = now.saturating_add(payment::MAX_TIMEOUT * 1000);
+    add(&mut pending, "expiresAt", number(expires_at));
 
     // In the order that the library writes them, for a record that is new.
     let mut members = members_of(record);
@@ -216,7 +219,7 @@ fn reserve_held(lock: &Lock, place: &Place, id: [u8; 32], terms: &Terms, payment
     members = with(members, "lastRequestTimestamp", number(now));
     members = with(members, "pendingRequest", Json::Obj(pending));
     lock.put(place, &id, &Json::Obj(members), now)?;
-    Ok(Reservation { channel: id, pending_id })
+    Ok(Reservation { channel: id, pending_id, expires_at })
 }
 
 /// Charges the payment that was reserved, and ends its reservation. `settled` is for a deposit: what the facilitator said of the channel
@@ -366,7 +369,7 @@ pub struct Swept {
     pub failed: Vec<[u8; 32]>,
 }
 
-/// Removes each lock that is older than 60 seconds (`Times`), and gives their channels, for the log. To be called once a minute.
+/// Removes each lock that is older than 60 seconds (`Times`), and gives their channels, for the log. To be called every 10 seconds.
 /// One that can't be removed does not end it. The error is that the folder can't be read.
 ///
 /// A lock's age is what the clock says now less the file's time, so one from the future stays. A lock whose owner is only slow goes too.

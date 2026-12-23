@@ -175,7 +175,7 @@ fn run(test_door: Option<Address>, stand_in: Option<StandIn>) -> String {
     if let Err(why) = check_claim_address(&place, &c.claim_address) {
         return why;
     }
-    if let Err(why) = look_after_channels(Place::with_times(c.data_dir.as_str(), times), times.abandoned) {
+    if let Err(why) = look_after_channels(Place::with_times(c.data_dir.as_str(), times), times.abandoned / 6) {
         return why;
     }
     let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, c.port)) else {
@@ -226,7 +226,7 @@ fn check_claim_address(place: &Place, claim: &Address) -> Result<(), String> {
 }
 
 /// Gets the channel records ready, before anybody is answered: a reservation there is of a host that has ended. From then on abandoned
-/// locks are removed once a minute, or as often as `every` says, in milliseconds.
+/// locks are looked at every 10 seconds, or as often as `every` says, in milliseconds.
 #[unconfined]
 fn look_after_channels(place: Place, every: u64) -> Result<(), String> {
     remove_locks(&place);

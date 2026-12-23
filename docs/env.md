@@ -15,7 +15,7 @@ Two commands are for the Rattle host (`rattle/README.md`, "charter-host"), which
 
 - `charter-host collect` runs beside it, reads the same variables, and claims and refunds what that host charged, as `charter-host run`
   does for its own. It opens no port, starts no container and registers nowhere. It needs `CHARTER_CLAIM_ADDRESS` too, and stops at
-  start if that is not the address of the key in `CHARTER_CLAIM_KEY_FILE`. Once a minute it removes locks on channel records that are older than
+  start if that is not the address of the key in `CHARTER_CLAIM_KEY_FILE`. Every 10 seconds it removes locks on channel records that are older than
   60 seconds. Never run it beside `charter-host run`, which collects by itself.
 - `charter-host claim-address` prints the address of the key in `CHARTER_CLAIM_KEY_FILE`, for `CHARTER_CLAIM_ADDRESS`. It reads no other variable.
 

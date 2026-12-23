@@ -61,7 +61,7 @@ fn in_folder(operation: u8, bytes: &[u8], place: &Place) -> Result<Json, String>
             let Json::Arr(items) = &v else { return Err(shape()); };
             let [asked, settled, now, header, Json::Str(pending_id)] = items.as_slice() else { return Err(shape()); };
             let it = payment_of(header)?;
-            let reservation = Reservation { channel: payment::channel_id(&it.channel), pending_id: pending_id.as_str().to_string() };
+            let reservation = Reservation { channel: payment::channel_id(&it.channel), pending_id: pending_id.as_str().to_string(), expires_at: 0 };
             match channels::commit(place, &reservation, &terms(asked)?, &it, settled_in(settled)?, time(now)?) {
                 Ok(it) => Ok(Json::Str(it.total.to_string())),
                 Err(trouble) => Err(troubled(trouble)),
@@ -70,7 +70,7 @@ fn in_folder(operation: u8, bytes: &[u8], place: &Place) -> Result<Json, String>
         b'F' => {
             let Json::Arr(items) = &v else { return Err(shape()); };
             let [channel, now, Json::Str(pending_id)] = items.as_slice() else { return Err(shape()); };
-            let reservation = Reservation { channel: id(channel)?, pending_id: pending_id.as_str().to_string() };
+            let reservation = Reservation { channel: id(channel)?, pending_id: pending_id.as_str().to_string(), expires_at: 0 };
             match channels::clear(place, &reservation, time(now)?) {
                 Ok(()) => Ok(Json::Null),
                 Err(trouble) => Err(troubled(trouble)),

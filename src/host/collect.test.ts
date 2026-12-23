@@ -127,6 +127,27 @@ test('the collector starts claims as the host does: idle for two intervals, refu
   assert.equal(stopped, 1);
 });
 
+test('the collector sweeps every 10 seconds', async (t) => {
+  const dir = folder(t);
+  mkdirSync(join(dir, 'server'));
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stop = startCollector({ claims: { start: () => undefined, stop: async () => undefined } as never, channelDir: dir, intervalSeconds: 3600, log: () => undefined });
+  const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 100));
+  await settle();
+  for (let n = 0; n < 2; n++) {
+    const lock = join(dir, 'server', `${id(1)}.json.lock`);
+    writeFileSync(lock, '');
+    utimesSync(lock, 1, 1);
+    t.mock.timers.tick(9_999);
+    await settle();
+    assert.ok(existsSync(lock));
+    t.mock.timers.tick(1);
+    await settle();
+    assert.ok(!existsSync(lock));
+  }
+  await stop();
+});
+
 test('the sweep removes only locks of channels that are older than 60 seconds, and goes on past one that it can\'t remove', async (t) => {
   const dir = folder(t);
   const now = Date.now();
@@ -138,7 +159,7 @@ test('the sweep removes only locks of channels that are older than 60 seconds, a
   };
   const log: string[] = [];
   await sweepLocks(dir, now, (m) => log.push(m));
-  assert.deepEqual(log, [], 'no folder is no error');
+  assert.equal(log.length, 0, 'no folder is no error');
   mkdirSync(join(dir, 'server'));
   const old = file(`${id(1)}.json.lock`, ABANDONED_MS + 1);
   const stays = [

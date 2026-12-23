@@ -412,7 +412,7 @@ test('a lock held for 5 seconds gives an error and changes nothing', { skip }, a
   }));
 });
 
-test('a lock older than 60 seconds goes in the next minute\'s sweep, a younger one stays', { skip }, async (t) => {
+test('a lock older than 60 seconds goes in the next sweep, a younger one stays', { skip }, async (t) => {
   const p = place(t);
   // Whole seconds, so that a file's time is exactly what it is set to.
   const now = Math.floor(Date.now() / 1000) * 1000;
@@ -432,7 +432,7 @@ test('a lock older than 60 seconds goes in the next minute\'s sweep, a younger o
   assert.deepEqual(await sweep(p.data, now + 59_001), [[young], []]);
 });
 
-test('the host sweeps once a minute while it runs', { skip }, async (t) => {
+test('the host sweeps every 10 seconds while it runs', { skip }, async (t) => {
   const p = place(t);
   const { child, ended } = startProgram(['run'], { ...ENV, CHARTER_HOST_PORT: String(await freePort()), CHARTER_DATA_DIR: p.data });
   try {
@@ -441,7 +441,7 @@ test('the host sweeps once a minute while it runs', { skip }, async (t) => {
     writeFileSync(old, '');
     utimesSync(old, 1, 1);
     const start = performance.now();
-    while (existsSync(old) && performance.now() - start < 75_000) {
+    while (existsSync(old) && performance.now() - start < 15_000) {
       writeFileSync(young, '');
       utimesSync(young, new Date(), new Date());
       await sleep(500);
