@@ -498,14 +498,14 @@ and is 404 for everybody. The offer has no `home.free`, since how many homes are
 
 | Command | What it does |
 |---|---|
-| `charter-host run` | Serves on 127.0.0.1 at `CHARTER_HOST_PORT`. It exits with 1 when a setting is wrong, and names it |
+| `charter-host run` | Serves on 127.0.0.1 at `CHARTER_HOST_PORT`. It exits with 1 when a setting is wrong, and names it, or when the channel records can't be made ready |
 | `charter-host run --test-door <address>` | The same, with the door's address given, for tests. Refused unless the name in `CHARTER_HOST_URL` ends with `.example`, which nobody can have, so no host that a door can reach runs like this |
-| `charter-host ask` | Answers questions, below |
+| `charter-host ask [data folder]` | Answers questions, below |
 
 Without `--test-door` the door is not known yet, and every route that needs it answers 401 to everybody.
 
-**What Rattle checked:** the code does not panic. And of `paid.rt`, which `build.sh` copies from `core/`, the contract that it has there.
-Nothing calls it yet. **No contract says who is let in**, or that a setting is read rightly.
+**What Rattle checked:** the code does not panic. Of `paid.rt`, which `build.sh` copies from `core/`, the contract that it has there.
+Nothing calls it yet. And of `payment::charge` what `host/specs/Charge.antt` says, under "Payments", below. **No contract says who is let in**, or that a setting is read rightly.
 
 **What is only tested** (`src/rattle-host/`):
 
@@ -513,6 +513,7 @@ Nothing calls it yet. **No contract says who is let in**, or that a setting is r
   the same, or the request is in a table below and Rattle refuses it. In none did Rattle let in what the TypeScript host refuses.
 - `config.test.ts`: 10,000 random sets of variables. Either both refuse, or both give the same offer and the same settings, or
   the difference is in a table below.
+- `payment.test.ts` and `channels.test.ts`: under "Payments" and "Channel records", below.
 
 The claim key's file is never opened: `CHARTER_CLAIM_KEY_FILE` has to be set, as for the other host, and is not looked at. The address comes from
 `CHARTER_CLAIM_ADDRESS`, and nothing here can tell that it is the key's.
@@ -555,9 +556,74 @@ The body is judged before the signature, as by the TypeScript host.
 
 `DIFFERENT` in each test has the same lists. No other difference is known, but for those of the server and of HTTP heads, above.
 
+### Payments
+
+The door pays with x402's `batch-settlement` of `@x402/evm` 2.28.0: one channel for each host, and vouchers that it signs for a running total.
+`payment::judge` says whether a payment is to be charged, and nothing that a client can send to it over HTTP reaches it yet.
+
+**What Rattle checked:** `payment::charge` gives a new total only if it is the old total and one price, is the number that was signed, is
+within the channel's balance and is over what the host has collected. Where the old total comes from is not part of that: with no record it
+comes from the voucher itself, and then the rule says nothing about earlier charges.
+
+**What is only tested:** everything around the rule. That is how a payment is read, the channel's id, who signed, that the settings are this host's, and
+which record is used. `payment.test.ts` gives 100,000 random payments, half of them wrong in one of 26 ways, to the library's own code for
+servers and for facilitators, with a map in place of the chain, and to Rattle. Whatever Rattle charged the library charged too, to the same total,
+and Rattle asked for the facilitator exactly when the library did. Four processes share them, which takes 2 minutes.
+
+The facilitator is to be asked, by the library's rule, about each deposit, about a channel with no record, and about one whose numbers are more than
+5 minutes old. Rattle then judges again with what the facilitator said.
+
+The library takes these, or the TypeScript host with it, and Rattle refuses them. The door's own client makes none of them:
+
+| Payment | Here |
+|---|---|
+| The door pays, and another key may sign (`payerAuthorizer`), or none is named | Refused |
+| An amount that is not a text of plain digits: in hex, with a sign, a space or a zero before it, or a JSON number | Not read |
+| An amount over 2^64 - 1 | Not read |
+| A channel id, a salt or a signature in capitals, or a signature with `s` in the upper half or `v` as 0 or 1 | Not read, or refused |
+| A number such as `3600.0` | Not read |
+| A member that is not known, or twice, but for those in `accepted.extra`, which both pass over. `authorization` beside a voucher is one | Not read |
+| `extensions` with anything in it | Not read |
+| `x402Version` 1 | Not read |
+| Base64 with no padding, or bytes that are not UTF-8 | Not read |
+| A refund, or a deposit by Permit2. The TypeScript host refuses them too, later | Not read |
+| A price of 0 | There are no such terms |
+
+### Channel records
+
+`channels.rt` keeps a record for each channel in `<data folder>/x402-channels/server/<id>.json`, as `FileChannelStorage` of the library does, since
+the collector reads and writes the same files with the library. `channels.test.ts` has the library on the other side: for the same
+payments the two write the same bytes, and members that are not known here stay. No contract says anything of these files.
+
+- **A record that is there and can't be read is an error**, and never "no record". No payment on its channel is taken until somebody has looked at it.
+- To change a record is to hold `<id>.json.lock`, write a new file and rename it. `reserve`, `commit` and `clear` wait at most 5 seconds for the lock.
+- At start, before the port opens, every reservation is cleared, and the numbers of its channel are marked as stale. If a lock stays for
+  5 seconds then, the host does not start. A program that dies with a lock leaves it, so a start in the next minute may fail, and a later one removes it.
+- Once a minute, and at start, locks older than 60 seconds are removed.
+
+What a removed lock can do. The owner may only have been slow, and two programs then change one record:
+
+- Rattle's owner looks again right before the rename, by the file's inode and by its own clock (45 seconds), and gives an error if the lock is not its own.
+  Between that look and the rename there are some microseconds in which it can still be stopped, and then the other's change is lost.
+- The library's owner does not look. It puts its record in place, and removes whatever lock is there, also another's.
+- Two sweeps can find the same old lock. If a third program makes a new one after the first has removed it, and before the second does, the second removes
+  the new one. Its age is read right before, so this too needs a stop of microseconds at the wrong place.
+
+None of these can happen while everybody holds locks for less than a minute, and they are held for milliseconds.
+
+| | The library | Here |
+|---|---|---|
+| A lock that stays | Waits without end | An error after 5 seconds |
+| `commit` | Adds the price to what is there | Judges again, so a voucher that no longer fits is refused |
+| After a payment that failed (`clear`) | The channel's numbers count as before | They are stale, so the facilitator is asked next |
+| A deposit that was settled, with no numbers from the facilitator | Keeps the old balance as if it were new | Adds the deposit, and the numbers are stale |
+| A file with another name than a channel's, or an id in capitals | `list` reads it, and fails if it is no record | Passed over |
+| A record that is JSON, with an amount or a time that is not in form | Used, or fails later | An error |
+| A new record | Renamed | Synced to the disk first |
+
 ### Questions
 
-`charter-host ask` opens no file and no socket, and reads no setting. A question and an answer have the form that they have for
+`charter-host ask` opens no socket and reads no setting, and opens no file but the channel records of the folder that it is given. A question and an answer have the form that they have for
 `base-check`, below.
 
 | Operation | What it does | Refusals |
@@ -565,9 +631,20 @@ The body is judged before the signature, as by the TypeScript host.
 | `o` | The offer, for `[[[name, value], ..], free, now]`: variables, how many homes are free or null, and the time | `shape`, or what is wrong with a setting |
 | `s` | The settings that the same variables say, with the names of `HostConfig` in `src/host/config.ts` | The same |
 | `a` | The body of a request that is let in. A line with `[origin, door, now]`, where `door` is an address or null, comes first, then the head of the request, then its body | `shape`, `head`, `bad_request`, `not_door` |
+| `p` | What a `payment-signature` header says | `None` |
+| `c` | A channel's id, for its settings | `shape` |
+| `v` | Who signed a voucher, for `[id, total, signature]` | `None`, `shape` |
+| `g` | The new total by the rule alone, for `[old, price, signed, balance, claimed]`, all as text | `amount`, `balance`, `claimed`, `shape` |
+| `A` | What the host asks to be paid, for the terms `[door, payTo, claim address, price]` | `None`, `shape` |
+| `J` | The new total, or `ask` when the facilitator has to be asked, for `[terms, record, seen, now, header]`. `seen` has the four numbers that the facilitator gives, as a record has them. It and the record may be null | `terms`, `channel`, `amount`, `receiver`, `claimer`, `token`, `delay`, `payer`, `signature`, `balance`, `claimed`, `unreadable`, `None`, `shape` |
+| `B`, `C` | The record of a channel, or null; all of them, each as `[id, record]`, with null for one that can't be read | `folder`, `unreadable`, `file`, `shape` |
+| `D` | Reserves, for `[terms, seen, now, header]`, and gives the reservation's id | Those of `J` and `B`, `ask`, `busy`, `locked` |
+| `E` | Charges, for `[terms, settled, now, header, reservation]`, and gives the new total | Those of `D`, `not_reserved` |
+| `F` | Clears one reservation, for `[id, now, reservation]` | `not_reserved`, `locked`, those of `B` |
+| `G`, `H` | What is done at start, and each minute, for the time. How many were cleared and which can't be read; whose lock was removed | `locked`, those of `B` |
 | any other | | `op` |
 
-To add one, add a line to `answer` in `host/src/ask.rt` and to this table. A test asks it with `askHost()`. To add a setting, add its name to
+To add one, add a line to `answer` in `host/src/ask.rt`, or in `host/src/ask/paid.rt` for payments, and to this table. A test asks it with `askHost()`. To add a setting, add its name to
 `KNOWN` and its line to `read` in `host/src/config.rt`, its values to `VALUES` in `config.test.ts`, and a row to `docs/env.md`. To add a
 route, see `host/src/routes.rt`.
 

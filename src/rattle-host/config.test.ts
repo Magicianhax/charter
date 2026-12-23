@@ -297,7 +297,7 @@ test('a door for tests is refused on an address that a door could reach', { skip
     [['run', '--test-door'], FULL, 2, /^usage: /],
     [['run', door], FULL, 2, /^usage: /],
     [[], FULL, 2, /^usage: /],
-    [['ask', 'x'], FULL, 2, /^usage: /],
+    [['ask', 'x', 'y'], FULL, 2, /^usage: /],
   ] as Array<[string[], Env, number, RegExp]>) {
     const { child, ended } = startProgram(args, env);
     const timer = setTimeout(() => child.kill('SIGKILL'), 5_000);

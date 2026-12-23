@@ -1,8 +1,11 @@
 //! `charter-host ask`: answers questions about the pure rules, one after another, so that a test can compare them with the
-//! TypeScript host on the same bytes (src/rattle-host/ask.ts). It opens no file and no socket, and reads no setting. What a
-//! question and an answer are is in base/src/framed.rt.
+//! TypeScript host on the same bytes (src/rattle-host/ask.ts). It opens no socket and reads no setting, and no file but the channel
+//! records of the data folder that it is given, if it is given one. What a question and an answer are is in base/src/framed.rt.
 //!
-//! A new operation goes in `answer`. The refusal of any other is `op`, and of a question of another shape `shape`.
+//! A new operation goes in `answer`. Those about payments are in ask/paid.rt. The refusal of any other is `op`, and of a question of another shape `shape`.
+
+/// Questions about payments and the channel records.
+mod paid;
 
 use crate::admit::{Refusal, admit};
 use crate::base::framed;
@@ -15,14 +18,14 @@ use crate::offer::{self, add, number, text, texts};
 
 /// Answers until the input ends. 2 if it ends in a question, or can't be read, or an answer can't be written.
 #[unconfined]
-pub fn serve() -> u8 {
+pub fn serve(data_dir: Option<String>) -> u8 {
     loop {
         let (operation, bytes) = match framed::question() {
             Ok(Some(it)) => it,
             Ok(None) => return 0,
             Err(_) => return 2,
         };
-        let is_sent = match answer(operation, bytes.as_slice()) {
+        let is_sent = match answer(operation, bytes.as_slice(), data_dir.as_deref()) {
             Ok(v) => {
                 let mut out: Vec<u8> = Vec::new();
                 json::write(&v, &mut out);
@@ -36,8 +39,10 @@ pub fn serve() -> u8 {
     }
 }
 
-fn answer(operation: u8, bytes: &[u8]) -> Result<Json, String> {
+#[unconfined]
+fn answer(operation: u8, bytes: &[u8], data_dir: Option<&str>) -> Result<Json, String> {
     match operation {
+        b'p' | b'c' | b'v' | b'g' | b'A'..=b'M' => paid::answer(operation, bytes, data_dir),
         b'o' => {
             let (c, free, now) = settings(bytes)?;
             Ok(offer::json(&c, free, now))

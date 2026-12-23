@@ -1,4 +1,6 @@
 pub mod Base
+pub mod Charge
 pub mod Paid
 
+pub from Charge use Charges, decide_charge
 pub from Paid use Credits, decide_paid

@@ -11,9 +11,9 @@
 //! The same, with the door's address given, for tests. It is refused unless the name in `CHARTER_HOST_URL` ends with `.example`,
 //! which no one can have (RFC 2606). The door signs for that name, so no host that a door can reach can run like this.
 //!
-//!     charter-host ask
+//!     charter-host ask [data folder]
 //!
-//! Answers questions about the rules, for tests (ask.rt).
+//! Answers questions about the rules, for tests (ask.rt). Those about channel records need the folder.
 //!
 //! It exits with 2 for any other arguments. No contract speaks of any of this.
 
@@ -23,7 +23,8 @@
 use std::env;
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::thread::{self, Builder};
+use std::time::{Duration, SystemTime};
 
 mod base;
 
@@ -33,6 +34,9 @@ mod admit;
 /// `charter-host ask`.
 mod ask;
 
+/// The channel records, on disk.
+mod channels;
+
 /// The settings.
 mod config;
 
@@ -41,6 +45,9 @@ mod offer;
 
 /// Kind 10 of charter-core: paid time. rattle/build.sh copies this file from core/src/rules, and specs/Paid.antt from core/specs.
 mod paid;
+
+/// What a payment says, and whether it may be charged.
+mod payment;
 
 /// What each path answers.
 mod routes;
@@ -62,13 +69,13 @@ pub enum Credited {
     UntilBig,
 }
 
-const USAGE: &str = "usage: charter-host run [--test-door <address>] | ask\n";
+const USAGE: &str = "usage: charter-host run [--test-door <address>] | ask [data folder]\n";
 
 /// What the arguments ask for.
-#[derive(Clone, Copy)]
+#[derive(Drop)]
 enum Command {
     Run(Option<Address>),
-    Ask,
+    Ask(Option<String>),
 }
 
 /// None if the arguments are not those above. The program's own name is the first.
@@ -77,8 +84,12 @@ fn read_arguments() -> Option<Command> {
     let _ = arguments.next_bytes()?;
     let name = arguments.next_bytes()?;
     let Some(option) = arguments.next_bytes() else {
-        return if name == b"run" { Some(Command::Run(None)) } else if name == b"ask" { Some(Command::Ask) } else { None };
+        return if name == b"run" { Some(Command::Run(None)) } else if name == b"ask" { Some(Command::Ask(None)) } else { None };
     };
+    if name == b"ask" {
+        let Ok(folder) = str::from_utf8(option) else { return None; };
+        return if arguments.next_bytes().is_some() { None } else { Some(Command::Ask(Some(folder.to_string()))) };
+    }
     let Ok(address) = str::from_utf8(arguments.next_bytes()?) else { return None; };
     let door = parse_address(address)?;
     if name != b"run" || option != b"--test-door" || arguments.next_bytes().is_some() {
@@ -113,6 +124,9 @@ fn run(test_door: Option<Address>) -> String {
     if test_door.is_some() && !is_for_tests(&c) {
         return "--test-door is for tests: the name in CHARTER_HOST_URL has to end with .example".to_string();
     }
+    if let Err(why) = look_after_channels(c.data_dir.as_str()) {
+        return why;
+    }
     let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, c.port)) else {
         let mut why = "can't listen on 127.0.0.1:".to_string();
         why.push_str(c.port.to_string().as_str());
@@ -136,6 +150,56 @@ fn run(test_door: Option<Address>) -> String {
     "can't serve".to_string()
 }
 
+/// Gets the channel records ready, before anybody is answered: a reservation there is of a host that has ended. From then on abandoned
+/// locks are removed once a minute.
+#[unconfined]
+fn look_after_channels(data_dir: &str) -> Result<(), String> {
+    let folder = channels::folder(data_dir);
+    remove_locks(folder.as_str());
+    let cleared = match now() {
+        Some(now) => channels::clear_all_at_start(folder.as_str(), now),
+        None => return Err("can't read the clock".to_string()),
+    };
+    match cleared {
+        Ok(it) => {
+            for id in it.unreadable {
+                say("can't read the record of channel ", &id, ", so no payment on it is taken");
+            }
+        }
+        // One that a program left less than a minute ago goes with the sweep of a later start.
+        Err(channels::Trouble::Locked) => return Err("a channel record in CHARTER_DATA_DIR stayed locked: a lock is removed once it is a minute old".to_string()),
+        Err(_) => return Err("can't clear the channel records in CHARTER_DATA_DIR".to_string()),
+    }
+    let sweeper = Builder::new().spawn(move || {
+        loop {
+            let _ = thread::try_sleep(Duration::from_secs(60));
+            remove_locks(folder.as_str());
+        }
+    });
+    if sweeper.is_err() { Err("can't start a thread".to_string()) } else { Ok(()) }
+}
+
+#[unconfined]
+fn remove_locks(folder: &str) {
+    let Some(now) = now() else { return; };
+    if let Ok(removed) = channels::sweep(folder, now) {
+        for id in removed {
+            say("removed an abandoned lock of channel ", &id, "");
+        }
+    }
+}
+
+/// A line of the log about a channel.
+#[unconfined]
+fn say(before: &str, id: &[u8; 32], after: &str) {
+    let mut line = "charter-host: ".to_string();
+    line.push_str(before);
+    line.push_str(payment::write_id(id).as_str());
+    line.push_str(after);
+    line.push('\n');
+    let _ = write_all(ERRORS, line.as_bytes());
+}
+
 fn is_for_tests(c: &Config) -> bool {
     let url = c.host_url.as_str();
     let name = match url.strip_prefix("https://") {
@@ -151,7 +215,7 @@ fn is_for_tests(c: &Config) -> bool {
 #[unconfined]
 fn main() -> u8 {
     match read_arguments() {
-        Some(Command::Ask) => ask::serve(),
+        Some(Command::Ask(folder)) => ask::serve(folder),
         Some(Command::Run(door)) => {
             let mut line = "charter-host: ".to_string();
             line.push_str(run(door).as_str());

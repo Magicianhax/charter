@@ -162,6 +162,10 @@ as_many refused past-the-words check "$(goals base-sha256-compress)" src/base/sh
 as_many refused past-the-block check "$(goals base-keccak-absorb)" src/base/keccak.rt 'while i < 17 {' 'while i < 18 {'
 # Paid time, which `host` has from core/. core/build.sh has more of these: this one shows that the contract came along.
 as_many refused credits-half-the-time host "$(goals paid-decide)" src/paid.rt 'Credited::Until(from + add)' 'Credited::Until(from + add / 2)'
+# What a voucher pays: more than one price, more than its channel holds, and a new total that nobody signed.
+as_many refused more-than-one-price host 'goal returns-then-signed-balance-clause-decides' src/payment.rt 'if signed != total {' 'if signed < total {'
+as_many refused no-look-at-the-balance host 'goal returns-then-signed-claimed-clause-decides' src/payment.rt 'if signed > balance {' 'if false {'
+as_many refused one-more-than-signed host 'goal returns-clause-decides' src/payment.rt 'Charge::To(signed)' 'Charge::To(signed.saturating_add(1))'
 finish
 
 rm -rf bin

@@ -29,6 +29,13 @@ pub fn parse_address(text: &str) -> Option<Address> {
     Some([a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t])
 }
 
+/// The address as `0x` and 40 hex digits, with the capitals that are its checksum, as viem's `getAddress` writes it.
+pub fn checksummed(address: &Address) -> String {
+    let mut out = "0x".to_string();
+    out.push_str(capitals(hex(address).as_str()).as_str());
+    out
+}
+
 /// The digits of an address with a capital wherever the digest of them has a digit over 7.
 fn capitals(lower: &str) -> String {
     let digest = hex(&keccak256(lower.as_bytes()));
