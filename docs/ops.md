@@ -1812,6 +1812,17 @@ docker volume rm charter-home-<home id>
 
 The hourly removal says `disk_missing` too, for a home past its hold. Do the same.
 
+**To make `leases.json` smaller**, take out only leases that are closed and were never paid. A paid one stays: the time that a home has paid is summed from its leases, and it says how long the disk is
+kept. With the host stopped, in the data folder, as the user that the host runs as:
+
+```sh
+cp leases.json leases.json.before
+jq -c 'map(select((.state == "closed" and .paidIntervals == 0) | not))' leases.json.before > leases.json.new && chmod 600 leases.json.new && mv leases.json.new leases.json
+stat -c '%U %a %s' leases.json      # has to say the host's user, 600, and fewer bytes than before
+```
+
+Then start the host, and remove `leases.json.before` once it is well: it has renters' keys and scripts in it.
+
 ## Switching a server to the Rattle host
 
 Two programs can be a server's host: `src/host/main.ts` (`charter-host.service`, the TypeScript host) and `rattle/host` (`charter-host-rattle.service`). They use the
@@ -1951,7 +1962,7 @@ It names leases, homes and channels by 8 characters, since the whole id is the o
 | `host-rattle-locks` | A lock of a channel record was removed, so a program died while it had it | Nothing, if it comes once after a crash or a kill. Otherwise the log of both |
 | `host-rattle-log` | The log can't be read, so the last three are not known | `journalctl --user -u charter-host-rattle` as `charter` |
 | `host-rattle-vouchers` | A voucher was not collected for 26 hours, where the collector takes one after a day; or a channel record can't be read | `charter-host x402 status` with the env, then `charter-host x402 claim` |
-| `host-rattle-records` | `leases.json` or `homes.json` is over 16 MiB. Over 64 MiB nothing can be opened or paid | With the host stopped, take old closed leases out of a copy, as in "Home disks of the host in Rattle" |
+| `host-rattle-records` | `leases.json` or `homes.json` is over 16 MiB. Over 64 MiB nothing can be opened or paid | With the host stopped, take out the closed leases that were never paid, and only those: "To make `leases.json` smaller" in "Home disks of the host in Rattle", above |
 | `host-rattle-images` | `charter-disk` or an allowed image is gone, or Docker does not answer | `bash deploy/host/install-host.sh images` |
 
 ## The Rattle host

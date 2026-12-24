@@ -862,6 +862,7 @@ or `charter-disk-<home>-<time>` for `mkfs.ext4`. Each has no network, a read-onl
 | A paid home whose disk is not there, as when `CHARTER_HOME_DIR` is not mounted yet or names another folder | An open makes an empty disk, and the folder of the homes too. A removal deletes the record | `disk_missing`, with the home and the folder in the log. Nothing is made, and the record stays. While any home is paid for, a missing folder of the homes is not made for a new home either (`docs/ops.md`) |
 | A removal, when the folder of the homes is not there | The record is deleted | `disk_missing`, also for a home that nobody paid for |
 | The paid time of a home whose folder is not there | The folder is made | `boot_failed` |
+| The time that a home has paid in all, `paidMs`, when the leases on record add up to less, as after an operator took old ones out | The smaller sum, so the disk may be kept for a day in place of a week | It never gets less |
 | The member `removing` of a home's record | Not known. It is kept, and changes nothing | Read as above, and taken out when the home is opened |
 | A disk attached twice | Takes the first device in the list | `boot_failed` with the reason, until all but one are detached (`docs/ops.md`) |
 | A device that is read-only, shows a part of the file, or goes when its last user does | Used | `boot_failed` with the reason |

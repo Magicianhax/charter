@@ -92,15 +92,19 @@ pub fn is_any_paid(homes: &[HomeRecord], leases: &[Lease]) -> bool {
 }
 
 /// Writes down that a paid home closed, before its lease is closed: a sweep then never sees a paid home that looks unpaid. The paid
-/// time is summed from its leases, which are never removed, so a close that is marked twice is counted once. False if there is no
-/// record of the home.
+/// time is summed from its leases, so a close that is marked twice is counted once. It never gets less than the record has: an operator
+/// may have taken old leases out of the file. False if there is no record of the home.
 pub fn mark_paid_closed(homes: &mut Vec<HomeRecord>, leases: &[Lease], home_id: &str, interval: u64, now: u64) -> bool {
     for home in homes.as_mut_slice() {
         if home.home_id.as_str() == home_id {
             if !home.paid_once || home.last_closed_at != Some(now) {
                 home.paid_once = true;
                 home.last_closed_at = Some(now);
-                home.paid_ms = Some(intervals_of(leases, home_id).saturating_mul(interval));
+                let sum = intervals_of(leases, home_id).saturating_mul(interval);
+                home.paid_ms = Some(match home.paid_ms {
+                    Some(before) if before > sum => before,
+                    _ => sum,
+                });
             }
             return true;
         }

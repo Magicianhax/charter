@@ -245,7 +245,10 @@ test('300,000 random leases through each rule match TypeScript: 80,000 on the ru
           const known = homes.find((it) => it.homeId === l.homeId);
           if (known && random(4) === 0) known.lastClosedAt = now;
           const intervalMs = pick(random, [HOUR, 1000]);
-          return { name, args: [homes, [...leases, l], l.homeId, intervalMs, now, l.id], want: await closed([...leases, l], homes, l, intervalMs, now) };
+          const want = await closed([...leases, l], homes, l, intervalMs, now);
+          // A listed difference: a paid time that is there is never made less.
+          for (const it of want) if (it.paidMs !== undefined) it.paidMs = Math.max(it.paidMs, homes.find((was) => was.homeId === it.homeId)?.paidMs ?? 0);
+          return { name, args: [homes, [...leases, l], l.homeId, intervalMs, now, l.id], want };
         }
         case 'allocatePort': {
           const count = random(3) ? random(9) : 98 + random(4);
@@ -300,6 +303,22 @@ test('300,000 random leases through each rule match TypeScript: 80,000 on the ru
   tally.least(200, 'refusal null home', 'refusal null job', 'refusal busy home', 'refusal busy job', 'refusal home_in_use home', 'homesFree 0', 'homesFree 1', 'homesFree 3',
     'close held true', 'close held false', 'close known true', 'close known false', 'allocatePort 22000', 'allocatePort 22005', 'allocatePort 22099', 'allocatePort null',
     'retentionMsOf 86400000', 'retentionMsOf 604800000', 'isSweepDue true', 'isSweepDue false', 'newLease null', 'newLease home', 'newLease job');
+});
+
+test('a listed difference: the paid time of a home never gets less, as when an operator took its old leases out of leases.json', { skip }, async () => {
+  const home: HomeRecord = { homeId: HOME_IDS[0]!, port: 22_000, createdAt: NOW, paidOnce: true, lastClosedAt: NOW, shortHold: true, paidMs: 30 * HOUR };
+  const l = { ...randomLease(seeded(7)), state: 'closed' as const, homeId: home.homeId, paidIntervals: 1, job: { image: 'charter-home', args: {} } };
+  const mark = async (homes: HomeRecord[], leases: Lease[]): Promise<HomeRecord> => {
+    const [a] = await askHost([{ op: 'S', bytes: Buffer.from(JSON.stringify(['markPaidClosed', homes, leases, home.homeId, HOUR, NOW + HOUR])) }]);
+    assert.ok(a!.ok, a!.bytes.toString());
+    return (JSON.parse(a!.bytes.toString()) as [boolean, HomeRecord[]])[1][0]!;
+  };
+  const after = await mark([home], [l]);
+  assert.deepEqual([after.paidMs, after.lastClosedAt, retentionMsOf(after)], [30 * HOUR, NOW + HOUR, 7 * 24 * HOUR]);
+  assert.equal((await mark([{ ...home, paidMs: 0 }], [l])).paidMs, HOUR);
+  // The other host counts the leases that are left, and keeps the disk for a day.
+  const [theirs] = await closed([l], [home], l, HOUR, NOW + HOUR);
+  assert.deepEqual([theirs!.paidMs, retentionMsOf(theirs!)], [HOUR, 24 * HOUR]);
 });
 
 test('2,000 random chains of 50 steps match', { skip }, async () => {
