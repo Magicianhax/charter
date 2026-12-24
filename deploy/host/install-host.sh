@@ -271,7 +271,15 @@ CADDY
 # Written by install-host.sh: TLS for https://$HOST_NAME, in front of charter-host.
 $HOST_NAME {
 	header -Server
-	reverse_proxy 127.0.0.1:$HOST_PORT
+	# A request goes to the host once all of its body is here, so a stranger who sends one slowly holds none of the host's places. 160KiB is the
+	# most that the host reads. The buffer is larger, or a body of just that length would go on before its end.
+	request_body {
+		max_size 160KiB
+		read_timeout 30s
+	}
+	reverse_proxy 127.0.0.1:$HOST_PORT {
+		request_buffers 164KiB
+	}
 }
 CADDY
   if [ -n "$HOME_WEB_DOMAIN" ]; then
