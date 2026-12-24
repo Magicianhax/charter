@@ -104,7 +104,10 @@ function compare(env: Env, free: number | null, our: Read): 'same' | 'both refus
   assert.ok(!('refusal' in their), why);
   assert.equal(our.offer, their.offer, why);
   const { claimAddress, egressDoorPort, egressFacilitatorPort, ...settings } = our.settings as Record<string, unknown>;
-  assert.deepEqual(settings, their.settings, why);
+  // Their folders without the slashes at the end, which ours loses before a name is added.
+  const { home, dataDir } = their.settings as { home?: { dir: string }; dataDir: string };
+  const bare = (dir: string): string => dir.replace(/(?<=.)\/+$/, '');
+  assert.deepEqual(settings, { ...their.settings, dataDir: bare(dataDir), ...(home && { home: { ...home, dir: bare(home.dir) } }) }, why);
   assert.equal(claimAddress, env.CHARTER_CLAIM_ADDRESS!.trim(), why);
   assert.equal(egressDoorPort, Number(env.CHARTER_EGRESS_DOOR_PORT?.trim() || 3781), why);
   assert.equal(egressFacilitatorPort, Number(env.CHARTER_EGRESS_FACILITATOR_PORT?.trim() || 3782), why);

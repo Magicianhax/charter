@@ -825,8 +825,9 @@ test('who reads the paid time while it is written sees a whole number, and nothi
 test('at start the host says by name that the image of the disk tools is missing, if it takes homes, and goes on', { skip }, async (t) => {
   for (const [hasHomes, isMissing] of [[true, true], [true, false], [false, true]] as const) {
     const { m, env } = await machine(t);
-    m.before = ({ path }) => (isMissing && path.includes('/images/') ? { status: 404, json: { message: 'No such image: charter-disk:latest' } } : undefined);
-    const { child, ended } = startProgram(['run', '--test-docker', m.socket], { ...env, ...(hasHomes ? {} : NO_HOMES), CHARTER_HOST_PORT: String(await freePort()) });
+    m.before = ({ path }) => (isMissing && path.includes('/images/') ? { status: 404, json: { message: 'No such image: charter-disk:latest' } }
+      : path === '/v1.45/info' ? { status: 200, json: {} } : path === '/v1.45/containers/json?all=1' ? { status: 200, json: [] } : undefined);
+    const { child, ended } = startProgram(['run', '--test-docker', m.socket, '--test-door', `0x${'11'.repeat(20)}`], { ...env, ...(hasHomes ? {} : NO_HOMES), CHARTER_HOST_PORT: String(await freePort()) });
     await Promise.race([once(child.stdout!, 'data'), ended.then(({ error }) => { throw new Error(error); })]);
     child.kill('SIGKILL');
     const { error } = await ended;
