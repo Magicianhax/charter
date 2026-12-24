@@ -23,11 +23,11 @@ function check(args: string[], env: Record<string, string> = {}): { status: numb
   return { status: it.status, out: it.stdout, err: it.stderr };
 }
 
-/** Every file below a folder, with what it holds and when it was last changed. */
+/** Every file below a folder, with when it was last changed, and what it holds unless it is a home's disk. */
 function whole(folder: string): Record<string, string> {
   return Object.fromEntries((readdirSync(folder, { recursive: true }) as string[]).sort().map((name) => {
     const it = statSync(join(folder, name));
-    return [name, `${it.mtimeMs} ${it.mode} ${it.isFile() ? readFileSync(join(folder, name), 'utf8') : ''}`];
+    return [name, `${it.mtimeMs} ${it.mode} ${it.size} ${it.isFile() && it.size < 1e6 ? readFileSync(join(folder, name), 'utf8') : ''}`];
   }));
 }
 

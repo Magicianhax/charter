@@ -97,7 +97,8 @@ fn count(out: &mut String, r: &Contents) {
     }
     let mut paid: usize = 0;
     for home in r.homes.as_slice() {
-        if home.paid_once {
+        // The record of a home says so only once a lease that was paid has ended. Until then its lease does.
+        if home.paid_once || has_paid_lease(r, home.home_id.as_str()) {
             paid = paid.saturating_add(1);
         }
     }
@@ -111,6 +112,19 @@ fn count(out: &mut String, r: &Contents) {
     say(out, " asleep\nhomes: ", r.homes.len());
     say(out, ", of them ", paid);
     out.push_str(" paid\n");
+}
+
+fn has_paid_lease(r: &Contents, home_id: &str) -> bool {
+    for l in r.leases.as_slice() {
+        if l.paid_intervals > 0 {
+            if let Some(id) = &l.home_id {
+                if id.as_str() == home_id {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn say(out: &mut String, before: &str, n: usize) {
