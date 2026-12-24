@@ -29,7 +29,7 @@ export const step = async (socket: string, env: Env, ...it: unknown[]): Promise<
 
 export interface Loop { name: string; dev: string; ino: number; ro: boolean; offset: number; clears: boolean; held: boolean }
 export interface Volume { device: string; held: boolean }
-type Body = { Image: string; User: string; Cmd: string[]; Entrypoint?: string[]; HostConfig: Record<string, unknown> & { Mounts: { Type: string; Source: string; Target: string }[] } };
+export type Body = { Image: string; User: string; Cmd: string[]; Entrypoint?: string[]; HostConfig: Record<string, unknown> & { Mounts: { Type: string; Source: string; Target: string }[] } };
 
 const MAGIC = 1080;
 /** `major:minor` and the inode, as `losetup` names a file. */
@@ -110,7 +110,7 @@ export class Machine {
   /** Nothing is attached after it, and the volumes stay as they were. */
   reboot(): void { this.loops = []; this.containers.clear(); }
 
-  private run(body: Body): { code: number; out: string; err: string } {
+  protected run(body: Body): { code: number; out: string; err: string } {
     this.ran.push(body);
     const [tool, ...args] = body.Cmd as [string, ...string[]];
     const real = (path: string): string => {
@@ -182,7 +182,7 @@ export class Machine {
   }
 
   /** The commands of the host in TypeScript, on this machine. */
-  private get docker(): Exec {
+  protected get docker(): Exec {
     return async (args) => {
       const [name, done] = [args.at(-1)!, { code: 0, stdout: '', stderr: '' }];
       const it = this.volumes.get(name);
@@ -192,7 +192,7 @@ export class Machine {
       throw new Error(`docker ${args.join(' ')}`);
     };
   }
-  private get tools(): { truncate: Exec; mkfs: Exec; losetup: Exec } {
+  protected get tools(): { truncate: Exec; mkfs: Exec; losetup: Exec } {
     const said = (code: number, stdout = ''): { code: number; stdout: string; stderr: string } => ({ code, stdout, stderr: '' });
     return {
       truncate: async ([, size, file]) => { closeSync(openSync(file!, 'a')); truncateSync(file!, Number.parseInt(size!, 10) * GIB); return said(0); },

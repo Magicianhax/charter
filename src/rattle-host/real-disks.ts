@@ -10,7 +10,7 @@ import { homeEnv, identity, isFormatted, theirHomes } from './disks.js';
 import type { Env } from './boxes.js';
 import { fakeDocker, nothingLeft, type Asked, type Reply } from './fake-docker.js';
 
-const [DOCKER, IMAGE, OURS] = ['/var/run/docker.sock', 'charter-stage3-t9-disk', 'charter-stage3-t9-'];
+export const [DOCKER, IMAGE, OURS] = ['/var/run/docker.sock', 'charter-stage3-t9-disk', 'charter-stage3-t9-'];
 /** One GiB of a setting is this much of a real disk here. */
 export const MIB = 64;
 const LIST = ['losetup', '-n', '--raw', '-O', 'NAME,BACK-MAJ:MIN,BACK-INO,RO,OFFSET,AUTOCLEAR'];
@@ -32,10 +32,10 @@ export interface Device { name: string; dev: string; ino: number; ro: boolean; c
  */
 export class RealMachine {
   /** Tests of this guard give a stand-in for the `docker` command and for Docker's socket. */
-  constructor(readonly dir: string, readonly run: string, readonly env: Env, private readonly cli: Exec = execFileExec('docker'), private readonly docker = DOCKER) {}
+  constructor(readonly dir: string, readonly run: string, readonly env: Env, protected readonly cli: Exec = execFileExec('docker'), protected readonly docker = DOCKER) {}
   /** The last of those that let a device go, or look at one to do so. They go one after another: between the look and the end nobody else frees a device of this test, so its number can't be another disk's by then. */
   private turn: Promise<unknown> = Promise.resolve();
-  private alone<T>(f: () => Promise<T>): Promise<T> {
+  protected alone<T>(f: () => Promise<T>): Promise<T> {
     const mine = this.turn.then(f);
     this.turn = mine.catch(() => undefined);
     return mine;
@@ -50,10 +50,13 @@ export class RealMachine {
   before: (asked: Asked, n: number) => Reply | undefined | Promise<Reply | undefined> = () => undefined;
 
   static async start(t: TestContext, more: Env = {}): Promise<RealMachine> {
+    return this.begin(t, more, (dir, run, env) => new RealMachine(dir, run, env));
+  }
+  protected static async begin<T extends RealMachine>(t: TestContext, more: Env, make: (dir: string, run: string, env: Env) => T): Promise<T> {
     const base = process.env.TMPDIR ?? '';
     if (!/^\/root\/charter-stage3\/[a-z0-9/-]+$/.test(base)) throw new Error('TMPDIR has to be a folder under /root/charter-stage3');
     const dir = mkdtempSync(join(base, 'disks-'));
-    const m = new RealMachine(dir, randomBytes(4).toString('hex'), homeEnv(dir, more));
+    const m = make(dir, randomBytes(4).toString('hex'), homeEnv(dir, more));
     const others = (await m.devices()).filter((d) => !m.isMine(d)).map((d) => JSON.stringify(d));
     t.after(() => m.end(others));
     const { socket, asked } = await fakeDocker(t, async (it) => (await m.before(it, m.asked.length)) ?? m.pass(it));
@@ -74,7 +77,7 @@ export class RealMachine {
     }
     return out;
   }
-  private isInside(path: string): boolean { return path.startsWith(`${this.dir}/`) && !path.split('/').includes('..'); }
+  protected isInside(path: string): boolean { return path.startsWith(`${this.dir}/`) && !path.split('/').includes('..'); }
   isMine(d: Device): boolean { return this.files().has(`${d.dev} ${d.ino}`); }
 
   /** A program in the image of the disk tools, that goes when it ends. */
@@ -134,7 +137,7 @@ export class RealMachine {
   private real(text: string): string {
     return text.replace(/charter-((?:home|disk)-[0-9a-f]{16}(?:-[0-9a-f]{16})?)/g, `${OURS}$1-${this.run}`);
   }
-  private told(text: string): string {
+  protected told(text: string): string {
     return text.replaceAll(new RegExp(`${OURS}((?:home|disk)-[0-9a-f]{16}(?:-[0-9a-f]{16})?)-${this.run}`, 'g'), 'charter-$1').replaceAll(IMAGE, 'charter-disk');
   }
   volume(id: string): string { return this.real(`charter-home-${id}`); }
@@ -181,11 +184,11 @@ export class RealMachine {
       return said;
     });
   }
-  private refuse(wrong: string, asked: Asked): Reply {
+  protected refuse(wrong: string, asked: Asked): Reply {
     this.refused.push(`${wrong}: ${JSON.stringify(asked)}`);
     return { status: 500, json: { message: `the test refuses ${wrong}` } };
   }
-  private send(asked: Asked): Promise<Reply> {
+  protected send(asked: Asked): Promise<Reply> {
     const bytes = asked.body === undefined ? undefined : Buffer.from(this.real(JSON.stringify(asked.body)).replace('"Image":"charter-disk"', `"Image":"${IMAGE}"`));
     return new Promise((resolve, reject) => {
       const path = this.real(asked.path).replace('/images/charter-disk/', `/images/${IMAGE}/`);
