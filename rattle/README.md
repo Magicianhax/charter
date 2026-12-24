@@ -534,11 +534,12 @@ No contract says that the leases are counted rightly, when a lease is due, when 
 - `homes.test.ts`: homes and their disks against `src/host/homes.ts` and `src/host/runner.ts`, on a stand-in for loop devices, volumes and Docker that both
   hosts share. A failure of every call, a host that is stopped dead at every call, and several requests at once.
 - `whole.test.ts`: one life of a host, 73 requests, to `src/host/main.ts run` and to this one, each as its own process with a machine of its own. The answers, both files and the calls about
-  boxes match. Then two at once for the last place and for one tick, a full disk, a charge that fails, and a first try that outlives its hold on the channel.
+  boxes match. Then many opens at once for the last places, two at once for one tick, a full disk, a charge that fails, and a first try that outlives its hold on the channel.
 - `rounds.test.ts` and `rounds-slow.test.ts`: starts on what a stop of the host, of Docker or of the machine left, a Docker that is silent, a disk out of sight, sleeps and wakes, the hourly removal, and the door.
 - `killed.test.ts`, `killed-sleep.test.ts` and `killed-anytime.test.ts`: under "When a host is killed", below. `tries.test.ts`: under "Who takes an interval back".
 - `real-host.test.ts`: a guard that lets a whole host see only its own boxes on a real Docker, on a stand-in, and with `CHARTER_REAL_DOCKER=1` one life of a home on a real Docker through it.
-- `soak.ts` is no test: it runs a host for an hour, and says what went wrong and how its memory grew.
+- `soak.ts` is no test: it runs a host for an hour, and says what went wrong and how its memory grew. With `KINDS=ticks,looks,hostile` it fails if that is over 10% after
+  the first 5 minutes. With jobs, each of which leaves a lease on record, the growth is only told.
 - `inspect.test.ts` and `docker.test.ts`, only with `CHARTER_REAL_DOCKER=1`: boxes on a real Docker, below. And `disks.test.ts`: homes on real loop devices.
 
 The claim key's file is never opened: `CHARTER_CLAIM_KEY_FILE` has to be set, as for the other host, and is not looked at. The address comes from
@@ -675,7 +676,7 @@ No lock is held while the facilitator is asked. If the door hangs up after 3, th
 
 **The facilitator** is asked over loopback, at `CHARTER_EGRESS_FACILITATOR_PORT`, with 90 seconds for each answer, as the library gives it, and 64 KiB. A yes of
 `/verify` counts only with a status of 2xx, `isValid: true`, the door as the payer, and this channel's id beside the four numbers. A settlement is a yes
-with a status of 2xx and `success: true`, unless it names another payer or network. Numbers beside a no are never used.
+with a status of 2xx and `success: true`, unless it names no network, or another payer or network. Numbers beside a no are never used.
 
 **After a deposit that failed** the money may be in the channel. The host then asks the facilitator about the next payment, which sees it. The door's
 own client gets through this by itself: if the deposit is there it pays with a voucher alone, and if it is not it waits until the signature of the deposit
