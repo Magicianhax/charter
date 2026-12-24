@@ -80,12 +80,12 @@ pub fn settle(port: u16, terms: &Terms, payment: &Payment) -> Result<Deposited, 
         _ => return Err(PayBad::Failed("it said neither yes nor no")),
     }
     // The money has moved, so what is missing or odd in the rest is no reason to give nothing for it. Only one that says that it is about
-    // another payment is refused.
+    // another payment is refused, and one that names no network, which the library takes for no answer.
     if names_another_payer(&said, terms) {
         return Err(PayBad::Failed("its yes is for another payer"));
     }
     match get(&said, "network") {
-        None | Some(Json::Null) => {}
+        None | Some(Json::Null) => return Err(PayBad::Failed("its yes names no network")),
         Some(Json::Str(it)) if it.as_str() == NETWORK => {}
         Some(_) => return Err(PayBad::Failed("its yes is for another network")),
     }

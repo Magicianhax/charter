@@ -29,7 +29,7 @@ export const DONE = 'd'.repeat(32);
 export const PRICE = 11_000n;
 
 /** The settings of both hosts here, but for the ports and folders. */
-export const PAID_ENV: Readonly<Record<string, string>> = { ...ENV, CHARTER_HOST_PAY_TO: PAY_TO, CHARTER_CLAIM_ADDRESS: CLAIM, CHARTER_TICK_PRICE: PRICE.toString() };
+export const PAID_ENV: Readonly<Record<string, string>> = { ...ENV, CHARTER_HOST_PAY_TO: PAY_TO, CHARTER_CLAIM_ADDRESS: CLAIM, CHARTER_TICK_PRICE: PRICE.toString(), CHARTER_MAX_LEASES: '3' };
 /** What the door knows of this host. */
 export const offerOf = (): Offer => loadConfig({ ...PAID_ENV, CHARTER_DATA_DIR: '/none' }).offer;
 /** The settings and the id of the channel that the door pays this host on, and a second one's. */

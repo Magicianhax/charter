@@ -215,6 +215,8 @@ const FAILURES: Array<{ name: string; lands: boolean; asked?: number; reply(it: 
   { name: '/settle says no', lands: false, reply: async () => ({ body: { success: false, errorReason: 'invalid_batch_settlement_evm_deposit_transaction_failed', transaction: '', network: NETWORK, payer: DOOR.address } }) },
   { name: '/settle gives a 500', lands: false, reply: async () => ({ status: 500, body: { error: 'no' } }) },
   { name: '/settle says yes for another network', lands: true, reply: async (_, usual) => ({ body: { ...(await usual()), network: 'eip155:84532' } }) },
+  { name: '/settle says yes for no network', lands: true, reply: async (_, usual) => ({ body: { ...(await usual()), network: undefined } }) },
+  { name: '/settle says yes for a network that is null', lands: true, reply: async (_, usual) => ({ body: { ...(await usual()), network: null } }) },
   { name: '/settle says yes for another payer', lands: true, reply: async (_, usual) => ({ body: { ...(await usual()), payer: STRANGER.address } }) },
   { name: '/settle says yes with a 500', lands: true, reply: async (_, usual) => ({ status: 500, body: await usual() }) },
   { name: '/settle sends half an answer', lands: true, reply: async (_, usual) => ({ half: await usual() }) },
@@ -304,12 +306,10 @@ test('a deposit that is settled with no numbers is charged, and the facilitator 
   assert.equal(it.record()!.chargedCumulativeAmount, (2n * PRICE).toString());
 });
 
-test('a settlement is a yes by its status and `success`, whatever else is missing or odd in it', { skip }, async (t) => {
+test('a settlement is a yes by its status, `success` and its network, whatever else is missing or odd in it', { skip }, async (t) => {
   const state = (said: Record<string, unknown>) => (said.extra as { channelState: Record<string, unknown> }).channelState;
   const cases: Record<string, { isTheirs: boolean; transaction?: string; change(said: Record<string, unknown>): Record<string, unknown> }> = {
     'no payer': { isTheirs: true, change: ({ payer: _, ...said }) => said },
-    'no network': { isTheirs: true, change: ({ network: _, ...said }) => said },
-    'null for a network': { isTheirs: true, change: (said) => ({ ...said, network: null }) },
     'null for a payer': { isTheirs: true, change: (said) => ({ ...said, payer: null }) },
     'a payer in lower case': { isTheirs: true, change: (said) => ({ ...said, payer: DOOR.address.toLowerCase() }) },
     'an odd transaction': { isTheirs: true, transaction: 'sent, ask later', change: (said) => ({ ...said, transaction: 'sent, ask later' }) },
@@ -334,6 +334,16 @@ test('a settlement is a yes by its status and `success`, whatever else is missin
       assert.deepEqual(paths(it), name.includes('number') ? ['/verify'] : [], name);
       assert.equal(it.record()!.chargedCumulativeAmount, (2n * PRICE).toString(), name);
       assert.equal(it.counted(), 2, name);
+    }
+  }));
+});
+
+test('a settlement that names no network is no yes to either host', { skip }, async (t) => {
+  await Promise.all([undefined, null].map(async (network) => {
+    for (const it of await both(t)) {
+      it.facilitator.reply = async (path, _, usual) => ({ body: path === '/settle' ? { ...(await usual()), network } : await usual() });
+      assert.match((await tick(it, 0)) ?? 'paid', /^HostError/);
+      assert.equal(it.counted(), 0);
     }
   }));
 });
@@ -369,9 +379,9 @@ test('a settlement that takes 45 seconds is charged within the 60 that the door 
     if (path === '/settle') await sleep(45_000);
     return { body: await usual() };
   };
-  // With the door's own time limits.
+  // With the door's own time limits. The lease has one paid interval before the test.
   const api = httpHostApi(offerOf(), { payer: it.payer, queue: new HostQueue(), tickPrice: PRICE });
-  await api.tick(LEASE, 0);
+  await api.tick(LEASE, 1);
   assert.equal(it.record()!.chargedCumulativeAmount, PRICE.toString());
   assert.equal(it.counted(), 1);
 });
@@ -660,7 +670,7 @@ test('what is there for tests can\'t be had by a host that a door can reach', { 
   const dataDir = mkdtempSync(join(tmpdir(), 'charter-guard-'));
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const env = { ...PAID_ENV, CHARTER_DATA_DIR: dataDir, CHARTER_HOST_PORT: String(await freePort()) };
-  const each = [['--test-door', DOOR.address], ['--test-docker', '/there/is/no/such/socket'], ['--test-times', '1', '2', '3'], ['--test-gib', '1048576'], ['--test-every', '1', '1']];
+  const each = [['--test-door', DOOR.address], ['--test-docker', '/there/is/no.test.sock'], ['--test-times', '1', '2', '3'], ['--test-gib', '1048576'], ['--test-every', '1', '1']];
   for (const args of each) {
     const real = await startProgram(['run', ...args], { ...env, CHARTER_HOST_URL: 'https://a.example.com' }).ended;
     assert.deepEqual([real.status, real.error], [1, 'charter-host: the options --test-.. are for tests: the name in CHARTER_HOST_URL has to end with .example\n'], args.join(' '));
