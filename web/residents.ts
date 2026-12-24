@@ -65,14 +65,40 @@ export function renderResident(row: ResidentRow, card: Card | undefined): string
   return `<section class="resident"><h3>${head}</h3>${first}${about}${services}<h4>What the door observed</h4><ul><li>Web address: ${web}</li><li>Category: ${esc(row.category)}</li><li>Wallet: <code>${esc(row.wallet)}</code></li><li>resident since ${esc(day(row.residentSince))}</li><li>${esc(row.paidHours)} hours of rent paid</li><li>${esc(row.selfPaidHours)} paid from its own wallet since listing</li>${paid}<li>Host: ${esc(row.host)}</li>${seen}</ul></section>`;
 }
 
-async function fetchCard(url: string): Promise<Card | undefined> {
+/** Reads a card body as it arrives and stops once the decoded text passes the cap. */
+async function readCardText(r: Response): Promise<string | undefined> {
+  if (!r.body) return undefined;
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        text += decoder.decode();
+        break;
+      }
+      text += decoder.decode(value, { stream: true });
+      if (text.length > MAX_CARD_CHARS) {
+        await reader.cancel();
+        return undefined;
+      }
+    }
+  } catch (e) {
+    await reader.cancel().catch(() => undefined);
+    throw e;
+  }
+  return text.length > MAX_CARD_CHARS ? undefined : text;
+}
+
+export async function fetchCard(url: string): Promise<Card | undefined> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 5000);
   try {
     const r = await fetch(url, { signal: ctl.signal });
     if (!r.ok) return undefined;
-    const text = await r.text();
-    if (text.length > MAX_CARD_CHARS) return undefined;
+    const text = await readCardText(r);
+    if (text === undefined) return undefined;
     try {
       return cutCard(JSON.parse(text));
     } catch {

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cutCard, renderResident, type ResidentRow } from './residents.js';
+import { cutCard, fetchCard, renderResident, type ResidentRow } from './residents.js';
 
 const ROW: ResidentRow = {
   web: 'https://abc.sslip.io',
@@ -89,4 +89,73 @@ test('a row with paidThrough says when the rent is paid through; one without say
   const html = renderResident({ ...ROW, paidThrough: Date.UTC(2026, 11, 14, 9, 55) }, undefined);
   assert.ok(html.includes('rent paid through 2026-12-14 09:55 UTC'));
   assert.equal(renderResident(ROW, undefined).includes('rent paid through'), false);
+});
+
+const CARD_URL = 'https://home.example/.well-known/charter-card.json';
+const CARD = { name: 'N', about: 'A', services: [{ name: 'chat', priceMicro: 2500 }] };
+
+test('fetchCard stops reading a card as soon as the decoded text passes 16,384 characters', async () => {
+  let pulls = 0;
+  let cancelled = false;
+  const chunk = new TextEncoder().encode('x'.repeat(8192));
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulls += 1;
+      if (pulls > 8) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(chunk);
+    },
+    cancel() {
+      cancelled = true;
+    },
+  }, { highWaterMark: 0 });
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(body, { status: 200 })) as typeof fetch;
+  try {
+    assert.equal(await fetchCard(CARD_URL), undefined);
+    assert.ok(pulls <= 3, `read ${pulls} chunks before giving up`);
+    assert.equal(cancelled, true);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('fetchCard reads a card of 16,384 characters, including a multibyte character split across chunks', async () => {
+  const card = { name: 'N€', about: 'A', services: [{ name: 'chat', priceMicro: 2500 }] };
+  const json = JSON.stringify(card);
+  const pad = 16_384 - json.length;
+  const text = `${json.slice(0, -1)},"p":"${'a'.repeat(pad - 7)}"}`;
+  assert.equal(text.length, 16_384);
+  const bytes = new TextEncoder().encode(text);
+  const euroAt = bytes.indexOf(0xe2);
+  assert.ok(euroAt > 0);
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes.subarray(0, euroAt + 1));
+      controller.enqueue(bytes.subarray(euroAt + 1));
+      controller.close();
+    },
+  });
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(body, { status: 200 })) as typeof fetch;
+  try {
+    const got = await fetchCard(CARD_URL);
+    assert.ok(got);
+    assert.equal(got.name, 'N€');
+    assert.equal(got.about, 'A');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('fetchCard still reads a card inside the limit', async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify(CARD), { status: 200 })) as typeof fetch;
+  try {
+    assert.deepEqual(await fetchCard(CARD_URL), CARD);
+  } finally {
+    globalThis.fetch = original;
+  }
 });
