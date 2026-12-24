@@ -68,17 +68,28 @@ export function renderResident(row: ResidentRow, card: Card | undefined): string
 /** Reads a card body as it arrives and stops once the decoded text passes the cap. */
 async function readCardText(r: Response): Promise<string | undefined> {
   if (!r.body) return undefined;
-  const reader = r.body.getReader();
+  // A BYOB reader fills a view we size, so one oversized chunk is never handed over whole.
+  // A default reader ignores that view and would return the queued chunk as it is.
+  let reader: ReadableStreamBYOBReader;
+  try {
+    reader = r.body.getReader({ mode: 'byob' });
+  } catch {
+    await r.body.cancel().catch(() => undefined);
+    return undefined;
+  }
   const decoder = new TextDecoder();
   let text = '';
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      // ASCII is one byte a character, so remaining+1 bytes is enough to see the cap crossed.
+      // A multibyte character takes more bytes than characters, so a short read just loops.
+      const view = new Uint8Array(MAX_CARD_CHARS - text.length + 1);
+      const { done, value } = await reader.read(view);
+      if (value && value.byteLength) text += decoder.decode(value, { stream: true });
       if (done) {
         text += decoder.decode();
         break;
       }
-      text += decoder.decode(value, { stream: true });
       if (text.length > MAX_CARD_CHARS) {
         await reader.cancel();
         return undefined;
@@ -87,6 +98,12 @@ async function readCardText(r: Response): Promise<string | undefined> {
   } catch (e) {
     await reader.cancel().catch(() => undefined);
     throw e;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Already released by cancel.
+    }
   }
   return text.length > MAX_CARD_CHARS ? undefined : text;
 }

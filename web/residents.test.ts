@@ -99,13 +99,22 @@ test('fetchCard stops reading a card as soon as the decoded text passes 16,384 c
   let cancelled = false;
   const chunk = new TextEncoder().encode('x'.repeat(8192));
   const body = new ReadableStream<Uint8Array>({
+    type: 'bytes',
     pull(controller) {
       pulls += 1;
       if (pulls > 8) {
         controller.close();
+        controller.byobRequest?.respond(0);
         return;
       }
-      controller.enqueue(chunk);
+      const view = controller.byobRequest?.view;
+      if (view) {
+        const n = Math.min(view.byteLength, chunk.byteLength);
+        new Uint8Array(view.buffer, view.byteOffset, n).set(chunk.subarray(0, n));
+        controller.byobRequest!.respond(n);
+      } else {
+        controller.enqueue(chunk);
+      }
     },
     cancel() {
       cancelled = true;
@@ -132,9 +141,10 @@ test('fetchCard reads a card of 16,384 characters, including a multibyte charact
   const euroAt = bytes.indexOf(0xe2);
   assert.ok(euroAt > 0);
   const body = new ReadableStream<Uint8Array>({
+    type: 'bytes',
     start(controller) {
-      controller.enqueue(bytes.subarray(0, euroAt + 1));
-      controller.enqueue(bytes.subarray(euroAt + 1));
+      controller.enqueue(bytes.slice(0, euroAt + 1));
+      controller.enqueue(bytes.slice(euroAt + 1));
       controller.close();
     },
   });
@@ -145,6 +155,43 @@ test('fetchCard reads a card of 16,384 characters, including a multibyte charact
     assert.ok(got);
     assert.equal(got.name, 'N€');
     assert.equal(got.about, 'A');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('fetchCard bounds a card served as one oversized chunk and cancels the reader', async () => {
+  const huge = new TextEncoder().encode('x'.repeat(1_000_000));
+  let filled = 0;
+  let maxView = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    type: 'bytes',
+    pull(controller) {
+      const view = controller.byobRequest?.view;
+      if (view) {
+        maxView = Math.max(maxView, view.byteLength);
+        const n = Math.min(view.byteLength, huge.byteLength - filled);
+        new Uint8Array(view.buffer, view.byteOffset, n).set(huge.subarray(filled, filled + n));
+        filled += n;
+        controller.byobRequest!.respond(n);
+        return;
+      }
+      controller.enqueue(huge);
+      filled = huge.byteLength;
+      controller.close();
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(body, { status: 200 })) as typeof fetch;
+  try {
+    assert.equal(await fetchCard(CARD_URL), undefined);
+    assert.equal(cancelled, true);
+    assert.ok(maxView <= 16_385, `BYOB view was ${maxView} bytes`);
+    assert.ok(filled <= 16_385, `filled ${filled} bytes of a ${huge.byteLength}-byte chunk`);
   } finally {
     globalThis.fetch = original;
   }
