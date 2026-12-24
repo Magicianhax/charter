@@ -1,5 +1,5 @@
 # The way out for services that speak plain HTTP only (rattle/base/src/http/client.rt): each site takes HTTP on a port of
-# 127.0.0.1 and passes it on to one address over HTTPS, with the certificate checked. Nothing runs this yet.
+# 127.0.0.1 and passes it on to one address over HTTPS, with the certificate checked. charter-egress.service runs it, beside the Rattle host.
 #
 #   CHARTER_EGRESS_DOOR                 the door, https://charterhome.dev unless it is set
 #   CHARTER_EGRESS_FACILITATOR          the facilitator, https://facilitator.payai.network unless it is set

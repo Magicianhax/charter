@@ -19,6 +19,7 @@ change (the toon2 host, the door's Solana channel, the payer service) and stay a
 | the grant fund (`charter-fund`, container) | the Hetzner box, beside `charter-door` | loop, one cycle every 60 s | `charter-fund-check.sh`, in the 5 minute check |
 | outside usage (`charter-usage-check.sh`) | the Hetzner box, in `charter-ops.timer` | every 5 min | Telegram DM to Drew, one per event |
 | Charter's X account (`charter-social`, container) | the Hetzner box, beside `charter-door` | loops every 5 and 10 min, Telegram bot always on | its own Telegram bot to Drew: every post, reply, drop and loop error |
+| the Rattle host and its collector (`charter-host-watch.sh`, "The watch on the Rattle host") | each server that was switched to it, `charter-host-watch.service` of the user `charter` | every 15 s | Telegram DM to Drew, once down, once back, for each key on its own |
 | home watch (`charter-home-watch.sh`) | the `toon2` VM, user timer `charter-home-watch.timer` | every 5 min | Telegram DM to Drew: a late tick, a lapse, a recovery |
 
 Box side: `/usr/local/bin/charter-*.sh`, config `/etc/charter-ops/env` (template `deploy/ops/env.example`),
@@ -1755,11 +1756,11 @@ docker rm -f soak-serve soak
 
 ### Home disks of the host in Rattle
 
-**Nothing runs it yet**, as above. The host in Rattle does not use `sudo losetup` or the machine's `mkfs.ext4`. It runs both in containers of the image
-`charter-disk`, which is on no live host yet. The name is fixed and is no setting. From the repo root:
+**No server runs it yet**: "Switching a server to the Rattle host", below. The host in Rattle does not use `sudo losetup` or the machine's `mkfs.ext4`. It runs both in containers of the image
+`charter-disk`. The name is fixed and is no setting. `install-host.sh images` builds it if it is missing, or from the repo root:
 
 ```sh
-docker build -t charter-disk jobs/disk
+docker build --network host -t charter-disk jobs/disk
 ```
 
 Without the image the host starts, writes `there is no image charter-disk` to its log, and can make, open and remove no home. It never pulls it. **`docker image prune -a`
@@ -1801,9 +1802,94 @@ docker volume rm charter-home-<home id>
 
 The hourly removal says `disk_missing` too, for a home past its hold. Do the same.
 
+## Switching a server to the Rattle host
+
+Two programs can be a server's host: `src/host/main.ts` (`charter-host.service`, the TypeScript host) and `rattle/host` (`charter-host-rattle.service`). They use the
+same env file and the same data folder, so a switch is a change of service, and so is the way back. **Only one may run on a data folder.** Both units run under
+`flock` on `<data folder>/host.lock`, before the program does anything, and they have `Conflicts=` with each other. So never run either program with `run` by hand: that has no lock. And never enable both
+units: under a real systemd, with both enabled, a boot started neither of them 2 times in 6. `switch-host.sh` keeps exactly one enabled.
+
+| unit, of the user `charter` | what it is |
+|---|---|
+| `charter-host-rattle.service` | the host. It wants the next three, so starting it starts them |
+| `charter-collector.service` | `charter-host collect`: it alone has the claim key. Never beside the TypeScript host, which collects by itself. It has no `[Install]`, so it can't be enabled |
+| `charter-egress.service` | Caddy on 127.0.0.1, ports 3781 (the door) and 3782 (the facilitator), since the host speaks plain HTTP only |
+| `charter-host-watch.service` | the alerts, below. It takes the place of `charter-host-core-watch`, which the switch turns off and the way back turns on again |
+
+**Once per server, with nothing stopped.** The release's `charter-host` is installed as at any release. Then, as `charter`, from the checkout:
+
+```sh
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+diff ~/.config/systemd/user/charter-host.service deploy/host/charter-host.service     # what this server has of its own goes into the new one first
+install -m 755 rattle/bin/charter-host ~/.local/bin/charter-host-rattle
+install -m 755 deploy/host/switch-host.sh deploy/host/charter-host-watch.sh deploy/ops/charter-alert.sh ~/.local/bin/
+install -m 644 deploy/egress/Caddyfile ~/.config/charter/egress.Caddyfile
+install -m 644 deploy/host/charter-{host,host-rattle,collector,egress,host-watch}.service ~/.config/systemd/user/
+systemctl --user daemon-reload          # the host that runs goes on as it is
+bash deploy/host/install-host.sh images # builds charter-disk, and whatever image of CHARTER_ALLOW_IMAGES is missing
+(set -a; . ~/.config/charter/env; charter-host claim-address)     # goes into ~/.config/charter/env as CHARTER_CLAIM_ADDRESS
+switch-host.sh check
+```
+
+`check` copies the records, reads the copy with the new host, and says what stands in the way. It stops nothing and leaves no copy. The Rattle host refuses a setting that it does not know, by
+its name. So the settings of the way out go in `~/.config/charter/egress.env` (mode 600) and not in the host's env, and it needs none for the usual door and facilitator.
+A server with `CHARTER_HOME_WEB_DOMAIN` can't switch before the Rattle host has web names.
+
+To read a copy of another server's records, or an old one, by hand. It writes nothing, and asks neither Docker nor the network:
+
+```sh
+charter-host-rattle check <folder with leases.json, homes.json and x402-channels>
+```
+
+It prints how many there are of what, and nothing of whose they are. If `run` would stop at start it says why and exits with 1. With `CHARTER_CLAIM_ADDRESS` set it also compares that with the channel records.
+`charter-host-rattle check` alone reads the settings of its environment.
+
+**The switch, and the way back:**
+
+```sh
+switch-host.sh rattle
+switch-host.sh ts          # at any time. --now: do not wait for a quiet moment, and stay there whatever the checks say
+```
+
+It refuses while a lease waits for its first tick, a tick is due within 5 minutes, or a payment is under way, and says so: try again in some minutes. Then it starts the other unit, and systemd stops the one that ran
+first. It waits up to 3 minutes for an answer, and compares the offer (without `expiresAt` and the free homes), and that each running home is still in the same box. If anything differs **it goes back by itself**.
+It exits with 0 when it is done, 1 when it refused and stopped nothing, 3 when it went back, and 4 when a person has to look now. If it was killed or the connection dropped, run it again, to either side.
+What it said is in `~/.local/state/charter-switch/log`.
+
+**The copies of the records** are in `~/.local/state/charter-switch/backup-*`, mode 700. They are of renters' leases: remove them once the server is well. Nothing puts them back, and going back does not need them.
+The live files are newer, and both hosts read them. An old `x402-channels` in the place of the live one would lose vouchers.
+
+**The collectors of two servers must not start within a minute of each other.** The facilitator limits how often claims come, and each collector has its rounds counted from its own start. So
+switch, or restart, one server, and wait a minute or more before the next. After a reboot of both, `systemctl --user restart charter-collector` on one of them.
+
+**What is different while the Rattle host runs:**
+
+- **It pulls no images.** An image that is missing is a home or a job that can't be opened. **`docker image prune -a` deletes `charter-disk`**, since no container uses it for longer than a moment, and then no home can be opened, moved to another box
+  or removed. Never use it on a host. If it happened: `bash deploy/host/install-host.sh images`. The watch alerts on it.
+- **A home that was paid for and whose disk is missing is refused.** The TypeScript host made a new, empty disk there, so its renter lost the files for good, even if the disk was only out of sight. Now the log says `disk_missing`
+  and somebody has to look: "Home disks of the host in Rattle", above, has the steps in their order. The renter's paid time runs on meanwhile, so do it at once, and tell the renter.
+- `charter-host x402 claim` still collects by hand, and `systemctl --user stop charter-host-rattle` stops the host alone: the collector goes on.
+- A lock on a channel record that a killed program left holds a start up for about a minute. systemd tries again every 5 seconds and does not give up.
+
+### The watch on the Rattle host
+
+`charter-host-watch.sh` looks every 15 seconds and alerts through `charter-alert.sh`, as `~/.config/charter/ops.env` says. Each line has its own key, so each is said once and recovers on its own.
+
+| key | what it means | what to do |
+|---|---|---|
+| `host-rattle-up` | The host does not run, or does not answer | `journalctl --user -u charter-host-rattle -n 50`. If it is not understood in some minutes: `switch-host.sh ts --now` |
+| `host-rattle-collector` | The collector does not run. Ticks go on, and nothing is collected | `journalctl --user -u charter-collector -n 50`. There is a week before the door may take its deposit back |
+| `host-rattle-egress` | The way out does not run, so no tick with a deposit is taken | `journalctl --user -u charter-egress -n 50` |
+| `host-rattle-ticks` | A tick was refused for a reason of our own, in the last 10 minutes. The message has the line of the log | A home that is not up: the lines about its lease. Records that can't be written: is the disk full, and are the files `charter`'s? |
+| `host-rattle-locks` | A lock of a channel record was removed, so a program died while it had it | Nothing, if it comes once after a crash or a kill. Otherwise the log of both |
+| `host-rattle-log` | The log can't be read, so the last two are not known | `journalctl --user -u charter-host-rattle` as `charter` |
+| `host-rattle-vouchers` | A voucher was not collected for 26 hours, where the collector takes one after a day; or a channel record can't be read | `charter-host x402 status` with the env, then `charter-host x402 claim` |
+| `host-rattle-records` | `leases.json` or `homes.json` is over 16 MiB. Over 64 MiB nothing can be opened or paid | With the host stopped, take old closed leases out of a copy, as in "Home disks of the host in Rattle" |
+| `host-rattle-images` | `charter-disk` or an allowed image is gone, or Docker does not answer | `bash deploy/host/install-host.sh images` |
+
 ## The Rattle host
 
-`charter-rattle-hel1`, 2.30.148.119: 12 shared CPUs, 24 GB of memory, 40 GB of swap, 451 GB of disk, Ubuntu 24.04. Log in
+(The server with Rattle's compiler, which is another matter than the host program above.) `charter-rattle-hel1`, 2.30.148.119: 12 shared CPUs, 24 GB of memory, 40 GB of swap, 451 GB of disk, Ubuntu 24.04. Log in
 as root with `~/.ssh/charter_host`. **Listed since 2026-12-20 18:37Z at 0.30 USDC an hour** (0.301 to the renter with the door's fee). Host id
 `fe0ace0d617c679f204fe40292b385112f55deb12fc8cd48966ef3be8c3ea03a`, URL `https://2-30-148-119.sslip.io`, offer
 `rattle-1`, claim authorizer `0xDAB4C6302940FCfe31b0c6F0Ee19179a4c41B1F9`, paid to the same address as hel1. Its unit

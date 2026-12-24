@@ -11,7 +11,7 @@ requests signed by its door, and is paid per tick by the door's x402 `batch-sett
 it claims through the facilitator. Opens and status reads are free. Template: `deploy/host/env.example`; the
 steps: README.md, "Run a host".
 
-Two commands are for the Rattle host (`rattle/README.md`, "charter-host"), which never has the claim key, and which nothing runs yet:
+Two commands are for the Rattle host (`rattle/README.md`, "charter-host"), which never has the claim key. `docs/ops.md`, "Switching a server to the Rattle host", has their units:
 
 - `charter-host collect` runs beside it, reads the same variables, and claims and refunds what that host charged, as `charter-host run`
   does for its own. It opens no port, starts no container and registers nowhere. It needs `CHARTER_CLAIM_ADDRESS` too, and stops at
@@ -26,9 +26,10 @@ Two commands are for the Rattle host (`rattle/README.md`, "charter-host"), which
 | `CHARTER_HOST_URL` | yes | | This host's public `https://` address (a name with a dot, or a public IP; no path or query). Its normalized form is the host's identity: its `hostId` is the sha256 of it, and the door's signatures name its origin. |
 | `CHARTER_HOST_PAY_TO` | yes | | The Base address ticks are paid to. |
 | `CHARTER_CLAIM_KEY_FILE` | yes | | File holding the host's x402 claim key: one `0x` + 64 hex secp256k1 private key (`deploy/door/new-claim-key.mjs`). It authorizes claims and refunds on the door's channel and holds no funds. Channel records live in `<CHARTER_DATA_DIR>/x402-channels/`; the door's channel is refunded after 7 idle days. |
-| `CHARTER_CLAIM_ADDRESS` | Rattle host only: yes | | **For the Rattle host** (`rattle/README.md`, "charter-host") **and `charter-host collect` only**, which nothing runs yet; `charter-host run` does not read it. `charter-host claim-address` prints it. The address of the key in `CHARTER_CLAIM_KEY_FILE`, `0x` and 40 hex digits in lower case or with its checksum. That host never opens the key's file. |
+| `CHARTER_CLAIM_ADDRESS` | Rattle host only: yes | | **For the Rattle host** (`rattle/README.md`, "charter-host") **and `charter-host collect` only**; `charter-host run` does not read it. `charter-host claim-address` prints it. The address of the key in `CHARTER_CLAIM_KEY_FILE`, `0x` and 40 hex digits in lower case or with its checksum. That host never opens the key's file. |
 | `CHARTER_EGRESS_DOOR_PORT` | no | `3781` | **For the Rattle host only.** The port of 127.0.0.1 where `deploy/egress/Caddyfile` takes its calls to the door. |
 | `CHARTER_EGRESS_FACILITATOR_PORT` | no | `3782` | **For the Rattle host only.** The same for its calls to the facilitator. |
+| `CHARTER_EGRESS_DOOR`, `CHARTER_EGRESS_FACILITATOR` | no | the usual two | **Not in this file**: the Rattle host refuses a name that it does not know. They are for Caddy (`charter-egress.service`) and go in `~/.config/charter/egress.env`, mode 600. A port that is set for Caddy there has to be set here too. |
 | `CHARTER_HOST_PORT` | no | `7401` | Loopback port the host app listens on, behind the TLS proxy. |
 | `CHARTER_DOOR_URL` | no | `https://charterhome.dev` | The door this host registers with (`POST /v1/hosts`, at boot, every minute until accepted, and when its free home slots change) and answers: the host reads the door's payer address from `GET /v1/door` at boot and every 10 minutes. Each home is handed it as `CHARTER_DOOR_URL`, to renew through. |
 | `X402_FACILITATOR_URL` | no | `https://facilitator.payai.network` | x402 facilitator that verifies and settles the door's vouchers. |
