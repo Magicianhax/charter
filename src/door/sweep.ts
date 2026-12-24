@@ -2,6 +2,7 @@
 import { createPublicClient, createWalletClient, http, parseAbi } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { base } from 'viem/chains';
+import { BUILDER_CODE_SUFFIX } from '../x402/builder-code.js';
 import { BASE_USDC } from '../x402/seller.js';
 import type { SweepCore } from './core-shadow.js';
 import { errorReason } from './redact.js';
@@ -120,7 +121,7 @@ export function baseUsdcWallet(rpcUrl: string, key: `0x${string}`): Pick<SweepDe
   const transport = http(rpcUrl);
   const pub = createPublicClient({ chain: base, transport });
   const account = privateKeyToAccount(key);
-  const wallet = createWalletClient({ chain: base, transport, account });
+  const wallet = createWalletClient({ chain: base, transport, account, dataSuffix: BUILDER_CODE_SUFFIX });
   return {
     balance: () => pub.readContract({ address: BASE_USDC, abi: ERC20, functionName: 'balanceOf', args: [account.address] }),
     async transfer(to, amount) {

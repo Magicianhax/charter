@@ -8,6 +8,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { base } from 'viem/chains';
 import type { SignedPermission } from '../door/allowances.js';
 import { BASE_USDC } from '../fund/door-client.js';
+import { withBuilderCode } from '../x402/builder-code.js';
 
 /**
  * `unknown`: the contract refused for a reason the biller does not know (a revert with no data, or an error it
@@ -158,7 +159,7 @@ export function baseChain(o: { key: `0x${string}`; rpcUrl: string }): Chain {
   const send = async (c: Call): Promise<string> => {
     let raw: Hex;
     try {
-      const req = await wallet.prepareTransactionRequest({ account: me, chain: base, to: c.to, data: c.data, value: c.value ?? 0n });
+      const req = await wallet.prepareTransactionRequest({ account: me, chain: base, to: c.to, data: withBuilderCode(c.data), value: c.value ?? 0n });
       raw = await wallet.signTransaction(req);
     } catch (e) {
       throw new NotSent(`not sent: ${clean(e)}`);

@@ -172,6 +172,15 @@ whose earlier answer was lost, when the corrected voucher needs a top-up and the
 The door cannot tell those hosts from one keeping the voucher. A refusal before any voucher has left in the call is unchanged: 503 `capacity`,
 nothing booked, no blame.
 
+## Base Builder Code
+
+Charter's code is `bc_v9i1kzti` (the "Charter" project on https://dashboard.base.org; public, not a secret), in
+`src/x402/builder-code.ts`. It is on the transactions the door and the biller sign (the sweep, referral payouts, channel
+withdrawals, allowance pulls and refunds), and on a renter's payment when its x402 client echoes the 402's extensions:
+the facilitator then writes it on the settlement. It is not on the claims and refunds of a renter's channel, which
+`@x402/evm` builds without extensions, and not on what a host is paid. To check a transaction, its input data on
+Basescan holds `bc_v9i1kzti` near the end and ends in `80218021802180218021802180218021`.
+
 ## Daily sweep
 
 The door's payer wallet is the renters' payTo and funds host channels. Once a day (and at boot) the door sends
