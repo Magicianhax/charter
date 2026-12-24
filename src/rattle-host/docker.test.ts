@@ -21,7 +21,7 @@ test('the life of a container', { skip, timeout: 90_000 }, async (t) => {
     ['ready'], ['running', a], ['start', a], ['wait', a, 5_000], ['remove', a], ['copyOut', a, '/x', 1_000, 5_000],
     ['create', a, small('sleep 3; exit 7')], ['create', a, small('')], ['running', a], ['wait', a, 5_000],
     ['start', a], ['start', a], ['running', a], ['wait', a, 500], ['wait', a, 2_592_000_000], ['running', a], ['remove', a], ['running', a],
-    ['create', none, { ...small(''), Image: 'charter-stage3-t7-no-such-image' }], ['running', none],
+    ['create', none, { ...small(''), Image: 'charter-stage3-t9-no-such-image' }], ['running', none],
   ]);
   const short = said.map((it) => ('ok' in it ? it.ok : it.bad));
   assert.deepEqual(short, [
@@ -93,7 +93,7 @@ test('volumes', { skip, timeout: 60_000 }, async (t) => {
   const { socket, name, volume, cli } = realDocker(t);
   const [a, plain, holder] = [volume('vol'), volume('plain'), name('holder')];
   // No such device is there, and none is looked for before a container starts with the volume.
-  const device = '/dev/charter-stage3-t7-none';
+  const device = '/dev/charter-stage3-t9-none';
   assert.equal((await cli(['volume', 'create', plain], {})).code, 0);
   const said = await callDocker(socket, [
     ['volumeDevice', a], ['volumeRemove', a], ['volumeMake', a, device], ['volumeDevice', a], ['volumeDevice', plain],

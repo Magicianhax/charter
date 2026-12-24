@@ -10,7 +10,7 @@ import { homeEnv, identity, isFormatted, theirHomes } from './disks.js';
 import type { Env } from './boxes.js';
 import { fakeDocker, nothingLeft, type Asked, type Reply } from './fake-docker.js';
 
-const [DOCKER, IMAGE, OURS] = ['/var/run/docker.sock', 'charter-stage3-t8-disk', 'charter-stage3-t8-'];
+const [DOCKER, IMAGE, OURS] = ['/var/run/docker.sock', 'charter-stage3-t9-disk', 'charter-stage3-t9-'];
 /** One GiB of a setting is this much of a real disk here. */
 export const MIB = 64;
 const LIST = ['losetup', '-n', '--raw', '-O', 'NAME,BACK-MAJ:MIN,BACK-INO,RO,OFFSET,AUTOCLEAR'];

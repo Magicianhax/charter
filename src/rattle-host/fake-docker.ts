@@ -80,14 +80,14 @@ export async function fakeDocker(t: TestContext, reply: (asked: Asked) => Reply 
  * ends, each by its own name, also when it fails. Nothing else on the machine is touched.
  */
 export function realDocker(t: TestContext): { socket: string; dir: string; cli: Exec; name: (what: string) => string; volume: (what: string) => string } {
-  const dir = mkdtempSync(join(tmpdir(), 'charter-stage3-t7-'));
+  const dir = mkdtempSync(join(tmpdir(), 'charter-stage3-t9-'));
   const socket = join(dir, 'real.test.sock');
   symlinkSync('/var/run/docker.sock', socket);
   const cli = execFileExec('docker');
   const run = randomBytes(4).toString('hex');
   const [containers, volumes]: [string[], string[]] = [[], []];
   const named = (list: string[]) => (what: string): string => {
-    const name = `charter-stage3-t7-${what}-${run}`;
+    const name = `charter-stage3-t9-${what}-${run}`;
     list.push(name);
     return name;
   };

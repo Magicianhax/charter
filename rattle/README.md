@@ -907,7 +907,7 @@ docker run --rm --init --user 1000:1000 --group-add "$(stat -c %g /var/run/docke
 
 `inspect.test.ts` and `docker.test.ts` need `CHARTER_REAL_DOCKER=1`, Docker's socket as a user that may use it, the `docker` command, the images `charter-home`, `charter-job-python` and
 `charter-job-rattle`, a network `charter-home`, and in `TMPDIR` a folder that Docker sees at the same path. They pull nothing, publish no port, and touch no container and no volume but their
-own, which are named `charter-stage3-t7-*` and go by their names when a test ends. So they may run beside a live host, which looks only for the names of its own
+own, which are named `charter-stage3-t9-*` and go by their names when a test ends. So they may run beside a live host, which looks only for the names of its own
 leases:
 
 ```sh
@@ -916,7 +916,7 @@ docker run --rm --init --user 0:0 -v /var/run/docker.sock:/var/run/docker.sock -
 ```
 
 `disks.test.ts` makes real loop devices, and so is for the Rattle server only. It runs with the same line, but for two things. It needs the image of `jobs/disk` under the name
-`charter-stage3-t8-disk` and no other, and `TMPDIR` has to be a folder under `/root/charter-stage3`. Its disks have 64 MiB. `real-disks.ts` stands between
+`charter-stage3-t9-disk` and no other, and `TMPDIR` has to be a folder under `/root/charter-stage3`. Its disks have 64 MiB. `real-disks.ts` stands between
 the hosts and Docker: it gives containers and volumes names of the run, and lets a device be mounted or detached only if the file behind it has the inode of a file in
 the test's own folder at that moment. Of `losetup` it passes the few commands that a home needs, word for word, and never `-D`. `real-disks.test.ts` tests that on a stand-in, with no Docker: run it
 first after a change to `real-disks.ts`, since that server may have renters' disks. The TypeScript host's `sudo losetup` and `mkfs.ext4` go through it too. If something can't be cleaned up, the test fails and says what is left.
