@@ -778,6 +778,9 @@ test('after a failure only the disk that this open made is taken away', { skip }
   let planted = 0;
   m.before = ({ path }) => {
     if (!path.endsWith('/volumes/create')) return undefined;
+    // As a loop device does, this keeps the inode number of the old one from going to the new one.
+    const held = openSync(diskOf(env, A), 'r');
+    t.after(() => closeSync(held));
     rmSync(diskOf(env, A));
     planted = plant(m, env, A);
     return { status: 500, json: { message: 'no' } };
