@@ -22,6 +22,7 @@ use super::body::{BodyBad, Chunks, Length, length_of};
 use super::head::{LONGEST, Request, Response, cut, is_called, read_response, says_length, trim, write_request, write_response};
 use super::server::says;
 use super::socket::{after, connect_tcp, head_end, read_some, take, write_by};
+use super::wide::{Values, narrow, widen};
 
 /// The most bytes that are read at once.
 const PIECE: usize = 65536;
@@ -50,6 +51,8 @@ pub struct Waits {
     pub request_ms: u64,
     /// For a client to take any of what waits for it.
     pub taken_ms: u64,
+    /// How many bytes a second a client has to take of what `give` sends, on average since it began, beyond `taken_ms`.
+    pub least_rate: u64,
     /// Between two questions of whether this may go on.
     pub still_ms: u64,
 }
@@ -80,13 +83,13 @@ fn names_no_frame(headers: &[(String, String)]) -> bool {
     !says(headers, b"connection", b"host") && !says(headers, b"connection", b"content-length") && !says(headers, b"connection", b"transfer-encoding")
 }
 
-/// Passes `request` to `port` of 127.0.0.1, and the answer to `client`. `buffer` has what came from the client after the head, and gets what comes after the
+/// Passes `request` to `port` of 127.0.0.1, and the answer to `client`. `values` are those of its headers that head.rt does not take, as in the answer too. `buffer` has what came from the client after the head, and gets what comes after the
 /// request. If it `closes`, the client is told that this is the last answer.
 ///
 /// `still` is asked once the connection is there and before a byte goes over it, and then every `still_ms`. **So a port that has become another's since it
 /// was looked up is sent nothing.**
 #[unconfined]
-pub fn pass<F>(client: &TcpStream, buffer: &mut Vec<u8>, request: &Request, port: u16, closes: bool, waits: Waits, still: &F) -> Relayed
+pub fn pass<F>(client: &TcpStream, buffer: &mut Vec<u8>, request: &Request, values: &Values, port: u16, closes: bool, waits: Waits, still: &F) -> Relayed
 where
     F: Fn() -> bool + Unconditional,
     requires never_panics { (call self it : _) → F-Fn.call-allows call self it panic → ⊥ }
@@ -95,7 +98,7 @@ where
     let late = Relayed::NoAnswer { is_late: true };
     let absent = Relayed::NoAnswer { is_late: false };
     let Ok(length) = length_of(request.headers.as_slice(), LARGEST) else { return absent; };
-    let Some(head) = request_head(request, length) else { return absent; };
+    let Some(head) = request_head(request, values, length) else { return absent; };
     let Ok(until) = after(waits.answer_ms) else { return late; };
     let mut address = "127.0.0.1:".to_string();
     address.push_str(port.to_string().as_str());
@@ -131,8 +134,10 @@ where
     if client.set_nonblocking(false).is_err() { Relayed::Cut } else { done }
 }
 
-/// Sends a head and a body that is in memory, in pieces, and asks `still` in between, also when nothing is taken. False if the client left, took nothing for `taken_ms`, or
-/// `still` said no: then the connection has to be closed.
+/// Sends a head and a body that is in memory, in pieces, and asks `still` in between, also when nothing is taken. False if the client left, took nothing for `taken_ms`, was
+/// slower than `least_rate`, or `still` said no: then the connection has to be closed.
+///
+/// So a body is in memory for no longer than `taken_ms` and the time that it takes at that rate, however its client behaves, and one who is never slower than that gets all of it.
 #[unconfined]
 pub fn give<F>(client: &TcpStream, head: &[u8], body: &[u8], waits: Waits, still: &F) -> bool
 where
@@ -141,7 +146,7 @@ where
     panics_only_if { ⊥ }
 {
     let Ok(begun) = Instant::try_now() else { return false; };
-    let (mut asked_at, mut taken_at): (u64, u64) = (0, 0);
+    let (mut asked_at, mut taken_at, mut taken): (u64, u64, u64) = (0, 0, 0);
     let mut first = head;
     let mut rest = body;
     let mut client = client;
@@ -163,6 +168,7 @@ where
                 let Some((_, after)) = first.split_at_checked(count) else { return false; };
                 first = after;
                 taken_at = now;
+                taken = taken.saturating_add(count as u64);
             }
             Err(error) if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
                 if now.saturating_sub(taken_at) >= waits.taken_ms {
@@ -170,6 +176,10 @@ where
                 }
             }
             Err(_) => return false,
+        }
+        let earned = taken.saturating_mul(1000).checked_div(waits.least_rate).unwrap_or(u64::MAX);
+        if first.len() > 0 && now > waits.taken_ms.saturating_add(earned) {
+            return false;
         }
         if now.saturating_sub(asked_at) >= waits.still_ms {
             asked_at = now;
@@ -224,14 +234,15 @@ fn slice(waits: Waits) -> u64 {
 // ---- Heads
 
 /// The head of the request as the other side gets it.
-fn request_head(request: &Request, length: Length) -> Option<Vec<u8>> {
-    let mut headers = passed(request.headers.as_slice());
+fn request_head(request: &Request, values: &Values, length: Length) -> Option<Vec<u8>> {
+    let (mut headers, raw) = passed(request.headers.as_slice(), values);
     headers.push(("connection", "close"));
     let said = match length {
         Length::Fixed(count) => count,
         _ => 0,
     };
     let head = write_request(request.method.as_str(), request.target.as_str(), headers.as_slice(), said)?;
+    let head = widen(head, raw.as_slice())?;
     match length {
         Length::Fixed(_) => Some(head),
         Length::Chunked => framed(head, b"Transfer-Encoding: chunked\r\n"),
@@ -239,16 +250,22 @@ fn request_head(request: &Request, length: Length) -> Option<Vec<u8>> {
     }
 }
 
-/// The headers that go on. `Expect` is for this side to answer.
-fn passed(headers: &[(String, String)]) -> Vec<(&str, &str)> {
+/// The headers that go on, in the order that they came, and one that came twice goes on twice. With them, for each, what `values` has of it.
+///
+/// `Expect` goes on too, as RFC 9110 asks. This side has answered a `100-continue` itself by then, and the home's 100 is passed over.
+fn passed<'a>(headers: &'a [(String, String)], values: &'a Values) -> (Vec<(&'a str, &'a str)>, Vec<&'a [u8]>) {
     let mut out: Vec<(&str, &str)> = Vec::new();
+    let mut raw: Vec<&[u8]> = Vec::new();
+    let mut place: usize = 0;
     for (name, value) in headers {
         let bytes = name.as_bytes();
-        if !is_hop(bytes) && !says_length(bytes) && !is_called(bytes, b"expect") && !says(headers, b"connection", bytes) {
+        if !is_hop(bytes) && !says_length(bytes) && !says(headers, b"connection", bytes) {
             out.push((name.as_str(), value.as_str()));
+            raw.push(values.at(place));
         }
+        place = place.saturating_add(1);
     }
-    out
+    (out, raw)
 }
 
 fn is_hop(name: &[u8]) -> bool {
@@ -550,12 +567,13 @@ impl<'a> Relay<'a> {
             }
             self.room = self.room.saturating_sub(end);
             let head = take(&mut self.from_home, end);
+            let (head, values) = narrow(head.as_slice());
             let Ok(response) = read_response(head.as_slice()) else { return false; };
             if response.status == 101 {
                 return false;
             }
             // One before the answer is passed over.
-            if response.status >= 200 && !self.begin(&response) {
+            if response.status >= 200 && !self.begin(&response, &values) {
                 return false;
             }
         }
@@ -564,7 +582,7 @@ impl<'a> Relay<'a> {
     }
 
     /// Writes the head of the answer for the client. False if it is refused.
-    fn begin(&mut self, response: &Response) -> bool {
+    fn begin(&mut self, response: &Response, values: &Values) -> bool {
         let Ok(length) = length_of(response.headers.as_slice(), LARGEST) else { return false; };
         if !names_no_frame(response.headers.as_slice()) {
             return false;
@@ -576,7 +594,7 @@ impl<'a> Relay<'a> {
         let has_none = response.status == 204 || response.status == 304;
         // No chunks for a client of HTTP/1.0: there the end is that of the connection, and `closes` holds.
         let to_chunks = !has_none && !self.is_old && (matches!(length, Length::Chunked) || (matches!(length, Length::None) && !self.is_head));
-        let mut headers = passed(response.headers.as_slice());
+        let (mut headers, raw) = passed(response.headers.as_slice(), values);
         if self.closes {
             headers.push(("Connection", "close"));
         }
@@ -585,6 +603,7 @@ impl<'a> Relay<'a> {
             _ => None,
         };
         let Some(head) = write_response(response.status, headers.as_slice(), said.unwrap_or(0)) else { return false; };
+        let Some(head) = widen(head, raw.as_slice()) else { return false; };
         let head = if said.is_some() {
             Some(head)
         } else {

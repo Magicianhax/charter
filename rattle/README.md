@@ -499,7 +499,7 @@ web names of homes. It does not collect what it charged: that is `charter-host c
 | Command | What it does |
 |---|---|
 | `charter-host run` | Serves on 127.0.0.1 at `CHARTER_HOST_PORT`. It exits with 1 when a setting is wrong, and names it, or when the channel records can't be made ready |
-| `charter-host run` with `--test-door <address>`, `--test-docker <socket>`, `--test-times <wait> <held> <abandoned>`, `--test-gib <bytes>`, `--test-every <door> <sweep>`, `--test-web <answer> <request> <taken>` | For tests: the door's address is given, so the host neither asks for it nor registers; Docker is at another socket, whose name has to end with `.test.sock`; other times for the locks on channel records; a GiB of a disk has fewer bytes; how often the door's address is read and old homes are removed; and how long the web names wait, all in milliseconds. **Each is refused unless the name in `CHARTER_HOST_URL` ends with `.example`**, which nobody can have, so no host that a door can reach runs like this |
+| `charter-host run` with `--test-door <address>`, `--test-docker <socket>`, `--test-times <wait> <held> <abandoned>`, `--test-gib <bytes>`, `--test-every <door> <sweep>`, `--test-web <answer> <request> <taken> <rate> <fresh> <idle>` | For tests: the door's address is given, so the host neither asks for it nor registers; Docker is at another socket, whose name has to end with `.test.sock`; other times for the locks on channel records; a GiB of a disk has fewer bytes; how often the door's address is read and old homes are removed; how long the web names wait, how fast a file has to be taken, and how long copies of files are fresh and kept. Times are in milliseconds. **Each is refused unless the name in `CHARTER_HOST_URL` ends with `.example`**, which nobody can have, so no host that a door can reach runs like this |
 | `charter-host ask --test-docker <socket>` | The same Docker for `ask` |
 | `charter-host ask [data folder [wait held abandoned]]` | Answers questions, below. Without `--test-docker` it opens no socket. The three are times of a lock in milliseconds, in place of 5000, 45000 and 60000 |
 
@@ -538,7 +538,7 @@ No contract says that the leases are counted rightly, when a lease is due, when 
 - `rounds.test.ts` and `rounds-slow.test.ts`: starts on what a stop of the host, of Docker or of the machine left, a Docker that is silent, a disk out of sight, sleeps and wakes, the hourly removal, and the door.
 - `killed.test.ts`, `killed-sleep.test.ts` and `killed-anytime.test.ts`: under "When a host is killed", below. `tries.test.ts`: under "Who takes an interval back".
 - `real-host.test.ts`: a guard that lets a whole host see only its own boxes on a real Docker, on a stand-in, and with `CHARTER_REAL_DOCKER=1` one life of a home on a real Docker through it.
-- `web.test.ts` and `site.test.ts`: under "Web names", below.
+- `web.test.ts`, `copies.test.ts`, `site.test.ts` and `real-web.test.ts`: under "Web names", below.
 - `soak.ts` is no test: it runs a host for an hour under a load that stays the same, and fails if an answer or a count is wrong. It fails too if the highest memory of the last third is over 10% above
   the highest of the middle third, or if it is ever above 32 MiB.
 - `inspect.test.ts` and `docker.test.ts`, only with `CHARTER_REAL_DOCKER=1`: boxes on a real Docker, below. And `disks.test.ts`: homes on real loop devices.
@@ -874,39 +874,46 @@ the copies of that. **No contract speaks of any of it.** Rattle checked that the
 - **What is passed is written anew.** Heads are read by the rules under "HTTP heads and bodies" and written by their functions. Of a body only the bytes go on, in chunks of our own or with one length: no extension, no trailer, nothing after its end. Each request to a home has a connection
   of its own, so nothing can be left on it for the next.
 - **Little memory.** One thread waits for both sides, and a side is read only when the other has taken what came before. 1 GiB each way, with a length and in chunks, took under 1 MiB more. The host with a flood of 256 connections took under 70 MiB.
-- **Published files** come from Docker's archive of `/home/tenant/charter-public`. It is read in memory and nothing in it is opened: only regular files, only below that folder, and no hidden name but `.well-known`. One read serves all who ask for 10 seconds. A folder that did not change keeps its copy.
+- **Published files** come from Docker's archive of `/home/tenant/charter-public`. It is read in memory and nothing in it is opened: only regular files, only below that folder, and no hidden name but `.well-known`. One read serves all who wait for it, whether it fails or not, and those who ask in the 10 seconds after its end. A folder that did not change keeps its copy.
+- **A renter can't keep other homes' files from being served**, and nor can two or three together. The copies of one home take 72 MiB at most, also while nobody asks and for as long as a client still takes a file, so those of three leave room for the longest
+  read beside them. A home has one read at a time and 64 requests, of 3 reads and 256 connections (208 with few open files). When all copies together are at their limit, those that nobody takes a file from go first, and then the oldest of the home that holds the most. **Four homes can have all
+  connections**, and then the other names get 503 until one is free. Caddy's question has places of its own.
+- **Values of headers with bytes from 0x80 up** go on both ways byte for byte (`wide.rt`): UTF-8 or Latin-1, as with the TypeScript host. Control characters but the tab are refused, and so is such a byte in a name, a method or a target. This is for the web names alone: the main listener and `base-serve` refuse it.
 
 | Limit | |
 |---|---|
-| Connections | 256. Fewer if Linux lets the program open few files: a third of what is left after 400. **At the usual 1024 that is 208, so give the unit `LimitNOFILE=4096`.** One more gets 503 |
+| Connections | 256, and 8 more for `/ask` alone when these are taken, each for one answer and with 2 seconds for its head. Fewer than 256 if Linux lets the program open few files: a third of what is left after 400. **At the usual 1024 that is 208, so give the unit `LimitNOFILE=4096`.** One more gets 503 |
 | Requests at once to one home | 64. One more gets 503 |
 | The head of a request; between two requests; requests on a connection | 10 seconds; 125 seconds; 1000 |
 | Until a home's answer begins | 60 seconds, as in TypeScript. After that an answer may take any time, and may say nothing for as long as it likes |
 | A whole request; a client that takes nothing of what waits for it | 5 minutes each |
+| A client that takes a published file | 5 minutes, and a second more for each 8 KiB that it took (64 kbit a second on average). So at that rate a client gets all of 20 MiB, in 43 minutes, and none holds a copy for longer than 48 |
 | An archive; the files in it; how many | 24 MiB; 20 MiB; 1000, as in TypeScript |
-| Reads of folders at once; copies of one home; copies of all | 3; 72 MiB; 256 MiB. At a limit older copies are given up, and who still takes a file from one is cut off |
+| Reads of folders at once; copies of one home; copies of all | 3; 72 MiB; 256 MiB. At a limit copies are given up, as above, and who still takes a file from one is cut off |
 
 They share the records and the processors with the rest of the host, and nothing else. With 500 slow clients and a flood beside them, a paid tick, a sleep and a wake each took under 0.2 seconds.
 
-`web.test.ts` sends one script of 83 requests to both hosts, with a home's own server behind them, and compares the answers and what the home saw. Then come the limits, the times, bytes that could be read in two ways, a takedown in each of three ways, a port that changes hands, a real Caddy with the
-site that `install-host.sh` writes, and the large bodies. `site.test.ts` compares 20,000 archives, three in four of them damaged, and 10,000 requests with `src/host/site.ts`.
+`web.test.ts` sends one script of 85 steps to both hosts, with a home's own server behind them, and compares the answers and what the home saw. Then come what the two do in two ways, the limits, the times, bytes that could be read in two ways, a takedown in each of three ways, a port that changes hands, a real Caddy with the
+site that `install-host.sh` writes, and the large bodies. `copies.test.ts` has the limits on copies, with renters who press against them. `real-web.test.ts` has a whole host with a real home under gVisor on a real Docker, through a filter that lets it publish one port on 127.0.0.1. `site.test.ts` compares 20,000 archives, three in four of them damaged, and 10,000 requests with `src/host/site.ts`.
 
 The TypeScript host takes these, and this one does not:
 
 | What | TypeScript | Here |
 |---|---|---|
-| A request, or a home's answer, that the rules of "HTTP heads and bodies" refuse: among them a header with a byte that is not printable ASCII, two lengths that are the same, a target that does not start with `/`, `CONNECT` | Passed on, some of it | 400, or 502 for an answer. **A home that sends a file's name in raw UTF-8 in `Content-Disposition` gets 502** |
+| A request, or a home's answer, that the rules of "HTTP heads and bodies" refuse: among them a control character in a header, a byte over 0x7e in a target or in the words after a status, two lengths that are the same, a target that does not start with `/`, `CONNECT` | Passed on, some of it | 400, or 502 for an answer |
 | `Connection` that names `Host`, `Content-Length` or `Transfer-Encoding` | That header is dropped, and the rest goes on | 400, or 502 for an answer |
 | An answer with 101 that nobody asked for | The request hangs or fails | 502 |
 | Trailers, and extensions of chunks | Trailers are dropped | Both are dropped |
 | `/ask` written in another way, such as `/./ask`, or with an escape in the name | Read as `URL` does | 404 |
 | A path with `//` or `/\` at its start, for no home | Read as `URL` does, where what follows is a host | 400 |
 | A request while another lease has begun in the same home | Goes on | Cut |
-| A client that ends its side and still waits for the answer | Answered | Cut. Caddy does not do that |
+| A header that comes twice, on either side | Node joins the two with a comma (`Cookie` with `;`), and of some, such as `User-Agent` and `Server`, it drops the second. `Set-Cookie` stays as it is | Both go on, in their order, as they came: what they mean is for the home and the client to say |
+| `Expect` with anything but `100-continue` | 417, and the home is not asked | The home gets it, and answers. `Expect: 100-continue` goes to the home from both hosts, which have answered it by then |
+| How long a copy of the files is fresh | 10 seconds from the start of the read | From its end. A read may take 20 seconds |
 | A home that is down while it waits for its disk or for Docker | Asked, and 502 | 503 |
 | A size in an archive with space around it that is not ASCII, a length of a pax record in another form than digits, or a name over 4096 bytes | Read | The files can't be read: 503 |
 | Any number of connections, requests to a home, and copies of folders | | The limits above |
-| A read of the folder that failed | Tried again by the next request | The same, but not for a second |
+| A read of the folder that failed | Tried again by the next request | The same, but not in the second after its end |
 
 ### Questions
 
@@ -1019,7 +1026,8 @@ docker run --rm --init --user 0:0 -v /var/run/docker.sock:/var/run/docker.sock -
 `charter-stage3-t9-disk` and no other, and `TMPDIR` has to be a folder under `/root/charter-stage3`. Its disks have 64 MiB. `real-disks.ts` stands between
 the hosts and Docker: it gives containers and volumes names of the run, and lets a device be mounted or detached only if the file behind it has the inode of a file in
 the test's own folder at that moment. Of `losetup` it passes the few commands that a home needs, word for word, and never `-D`. `real-disks.test.ts` tests that on a stand-in, with no Docker: run it
-first after a change to `real-disks.ts`, since that server may have renters' disks. The TypeScript host's `sudo losetup` and `mkfs.ext4` go through it too. If something can't be cleaned up, the test fails and says what is left.
+first after a change to `real-disks.ts`, since that server may have renters' disks. The second test of `real-web.test.ts` runs with the same line too, with `-e CHARTER_REAL_WEB=1` and `--network host`, since Docker publishes
+the web server's port on 127.0.0.1:23000 of the machine. Its first test, on a stand-in, shows that no other port gets through. The TypeScript host's `sudo losetup` and `mkfs.ext4` go through it too. If something can't be cleaned up, the test fails and says what is left.
 
 `src/rattle-base/built.test.ts` fails when anything here but this file, or either of the two files from `core/`, changed and `bin/` did not.
 

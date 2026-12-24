@@ -17,7 +17,7 @@ pub fn answer(operation: u8, bytes: &[u8]) -> Result<Json, String> {
         let mut out: Vec<Json> = Vec::new();
         for (name, data) in site.all(bytes) {
             let mut one: Vec<Json> = Vec::new();
-            one.push(Json::Str(name.to_string()));
+            one.push(Json::Str(name));
             one.push(Json::Str(encode(data)));
             out.push(Json::Arr(one));
         }

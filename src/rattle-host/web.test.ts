@@ -17,7 +17,7 @@ import { coreRunsHere } from '../door/test-core.js';
 import { homeJob } from '../jobs.js';
 import { SITE_MAX_BYTES } from '../publish.js';
 import { caddy, freePort } from '../rattle-base/serve.js';
-import { DOMAIN, archive, call, keyOf, memory, raw, rawHome, serveAt, up, webHost, type Told, type Up, type WebHost } from './webs.js';
+import { DOMAIN, archive, call, keyOf, memory, raw, rawHome, serveAt, times, up, webHost, type Told, type Up, type WebHost } from './webs.js';
 import { KINDS, type Kind } from './world.js';
 
 const skip = coreRunsHere();
@@ -25,6 +25,9 @@ const NOBODY = `h${'f'.repeat(16)}.${DOMAIN}`;
 const FILES = { 'index.html': '<h1>home</h1>', 'docs/index.html': 'docs', 'app.js': '1', 'a b.txt': 'space', '.well-known/card.json': '{}', 'x.CONSTRUCTOR': 'odd', '\u00e9t\u00e9.html': 'e' };
 /** Headers that belong to a connection, and the time. */
 const OWN = ['connection', 'keep-alive', 'transfer-encoding', 'content-length', 'date'];
+
+/** The bytes of a text in UTF-8, each as one character. */
+const utf8 = (text: string): string => Buffer.from(text).toString('latin1');
 
 /** One script to a host with web names: what each request got, and what the home's own server saw. */
 async function script(t: TestContext, kind: Kind) {
@@ -70,6 +73,7 @@ async function script(t: TestContext, kind: Kind) {
     });
   });
   await note('a request with a body', call(port, a.name, { method: 'POST', path: '/pay?x=1&y=%20', body: 'hello', headers: { 'content-type': 'text/plain' } }));
+  await note('a body that waits to be asked for', call(port, a.name, { method: 'POST', path: '/pay', body: 'hello', headers: { expect: '100-continue', 'content-length': '5' } }));
   await note('a body in chunks', call(port, a.name, { method: 'PUT', path: '/pay', body: 'hello', headers: { 'transfer-encoding': 'chunked' } }));
   await note('a GET with a body', call(port, a.name, { path: '/get', body: 'hello', headers: { 'content-length': '5' } }));
   await note('HEAD', call(port, a.name, { method: 'HEAD' }));
@@ -118,6 +122,15 @@ async function script(t: TestContext, kind: Kind) {
   await again(a, archive(FILES));
   await get('the home\'s own server is first', '/');
   await home.stop();
+  // Values with any byte from 0x80 to 0xff, UTF-8 or not, and a tab. The bytes that arrive on both sides, in lines whose names are in lower case.
+  const every = String.fromCharCode(...Array.from({ length: 128 }, (_, i) => 128 + i));
+  const lines = (text: string): string[] => text.split('\r\n\r\n')[0]!.split('\r\n').slice(1).map((line) => line.replace(/^[^:]*/, (name) => name.toLowerCase())).filter((line) => /^(cookie|x-|content-disposition|set-cookie)/.test(line)).sort();
+  const wide = await rawHome(t, a.port, (socket) => socket.end(Buffer.from(`HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename="${utf8('r\u00e9sum\u00e9 \u4e2d.pdf')}"\r\nX-Every: ${every}\r\nX-Plain: a\tb\r\nSet-Cookie: a=${utf8('\u00e9')}\r\nSet-Cookie: b=\xff\r\nContent-Length: 2\r\n\r\nok`, 'latin1')));
+  const answered = await raw(port, Buffer.from(`GET /wide HTTP/1.1\r\nHost: ${a.name}\r\nCookie: name=${utf8('Zo\u00eb \ud83d\ude00')}; x=\xe9\r\nX-Every: ${every}\r\nX-Ends: \xa0 a \x85\r\nConnection: close\r\n\r\n`, 'latin1'));
+  steps.push(['bytes over 0x7f', { home: lines(wide.got[0]!), client: lines(answered.text), body: answered.text.slice(-2) }]);
+  assert.equal(lines(wide.got[0]!).length, 3, wide.got[0]);
+  assert.equal(lines(answered.text).length, 5, answered.text);
+  await wide.stop();
   await get('with none, the files', '/');
   await note('with none, HEAD', call(port, a.name, { method: 'HEAD', path: '/app.js' }));
   await note('with none, POST', call(port, a.name, { method: 'POST', body: 'x' }));
@@ -260,7 +273,7 @@ test('a home taken down mid-download is cut within 5 seconds', { skip, timeout: 
 });
 
 test('how long a home may take: to start its answer, and not between two parts of it', { skip, timeout: 60_000 }, async (t) => {
-  const { w, port } = await webHost(t, 'ours', ['--test-web', '500', '4000', '1500']);
+  const { w, port } = await webHost(t, 'ours', times({ answer: 500, request: 4_000, taken: 1_500 }));
   const a = await up(w, 0);
   w.town.published.set(`charter-${a.id}`, archive(FILES));
   await serveAt(t, a.port, (req, res) => {
@@ -301,7 +314,7 @@ test('how long a home may take: to start its answer, and not between two parts o
 });
 
 test('a client that takes nothing is let go, and one that leaves lets the home go', { skip, timeout: 60_000 }, async (t) => {
-  const { w, port } = await webHost(t, 'ours', ['--test-web', '500', '4000', '1500']);
+  const { w, port } = await webHost(t, 'ours', times({ answer: 500, request: 4_000, taken: 1_500 }));
   const a = await up(w, 0);
   let left = 0;
   await serveAt(t, a.port, (req, res) => {
@@ -343,7 +356,14 @@ test('a request that could be read in two ways reaches no home', { skip, timeout
     'a line feed alone in one line': `GET / HTTP/1.1\r\nHost: ${a.name}\r\nX: a\nContent-Length: 5\r\n\r\nhello`,
     'a carriage return alone': head(['X: a\rContent-Length: 5'], undefined, 'hello'),
     'a zero byte': head(['X: a\0b']),
-    'a byte over 0x7e': head(['X: \u00e9']),
+    'a control character': head(['X: a\x01b']),
+    'the one after 0x7e': head(['X: a\x7fb']),
+    'a control character beside UTF-8': head([`X: \xc3\xa9\x1f`]),
+    'a byte over 0x7f in a name': head(['X\u00e9: a']),
+    'a byte over 0x7f in a method': head([], 'G\u00c9T / HTTP/1.1'),
+    'a byte over 0x7f in a target': head([], 'GET /\u00e9 HTTP/1.1'),
+    'a byte over 0x7f in a length': head(['Content-Length: 5\u00a0'], undefined, 'hello'),
+    'a byte over 0x7f in a coding': head(['Transfer-Encoding: chunked\u0085'], undefined, '0\r\n\r\n'),
     'two hosts': head([`Host: ${NOBODY}`]),
     'one host twice': head([`Host: ${a.name}`]),
     'no host': 'GET / HTTP/1.1\r\n\r\n',
@@ -361,12 +381,67 @@ test('a request that could be read in two ways reaches no home', { skip, timeout
     'too many headers': head(Array.from({ length: 1_100 }, () => 'x:y')),
   };
   for (const [about, bytes] of Object.entries(bad)) {
-    const { text, isClosed } = await raw(port, bytes);
+    const { text, isClosed } = await raw(port, Buffer.from(bytes, 'latin1'));
     assert.match(text, /^HTTP\/1\.1 400 /, about);
     assert.equal(text.match(/HTTP\/1\.1/g)!.length, 1, `${about}: one answer`);
     assert.ok(isClosed, about);
   }
   assert.deepEqual(home.got, []);
+});
+
+test('the main listener takes no byte over 0x7e in a header', { skip, timeout: 60_000 }, async (t) => {
+  const { w, port } = await webHost(t, 'ours');
+  const health = (value: string): Buffer => Buffer.from(`GET /v1/health HTTP/1.1\r\nHost: ${NOBODY}\r\nX: ${value}\r\nConnection: close\r\n\r\n`, 'latin1');
+  assert.match((await raw(w.port, health('a'))).text, /^HTTP\/1\.1 200 /);
+  for (const value of ['\xc3\xa9', '\xe9', '\x80']) {
+    assert.match((await raw(w.port, health(value))).text, /^HTTP\/1\.1 400 /);
+    assert.match((await raw(port, health(value))).text, /^HTTP\/1\.1 404 /, 'that of the web names does');
+  }
+});
+
+test('what the two hosts do in two ways: a header that comes twice, another Expect, a client that ends its side', { skip, timeout: 60_000 }, async (t) => {
+  const got: Record<string, unknown> = {};
+  for (const kind of KINDS) {
+    const { w, port } = await webHost(t, kind);
+    const a = await up(w, 0);
+    const home = await rawHome(t, a.port, (socket) => setTimeout(() => socket.end('HTTP/1.1 200 OK\r\nX-A: 1\r\nX-A: 2\r\nServer: a\r\nServer: b\r\nSet-Cookie: a\r\nSet-Cookie: b\r\nContent-Length: 2\r\n\r\nok'), 300));
+    const lines = (text: string): string[] => text.split('\r\n\r\n')[0]!.split('\r\n').slice(1).map((line) => line.toLowerCase()).filter((line) => /^(x-|user-agent|cookie|set-cookie|server|expect)/.test(line));
+    const send = (more: string): Promise<{ text: string }> => raw(port, `GET / HTTP/1.1\r\nHost: ${a.name}\r\n${more}Connection: close\r\n\r\n`);
+    const twice = await send('X-A: 1\r\nCookie: a=1\r\nX-A: 2\r\nCookie: b=2\r\nUser-Agent: a\r\nUser-Agent: b\r\n');
+    const seen = lines(home.got[0]!);
+    const expects = await send('Expect: a-pony\r\n');
+    const reached = home.got.length - 1;
+    const socket = connect({ port, host: '127.0.0.1', allowHalfOpen: true }).on('error', () => undefined);
+    let text = '';
+    socket.on('data', (part: Buffer) => { text += String(part); });
+    socket.end(`GET / HTTP/1.1\r\nHost: ${a.name}\r\n\r\n`);
+    await once(socket, 'close');
+    got[kind] = { home: seen, client: lines(twice.text), expects: [expects.text.slice(9, 12), reached], half: text.slice(9, 12) };
+    await w.kill();
+    await home.stop();
+  }
+  assert.deepEqual(got.theirs, { home: ['x-a: 1, 2', 'cookie: a=1; b=2', 'user-agent: a'], client: ['x-a: 1, 2', 'server: a', 'set-cookie: a', 'set-cookie: b'], expects: ['417', 0], half: '' });
+  assert.deepEqual(got.ours, { home: ['x-a: 1', 'cookie: a=1', 'x-a: 2', 'cookie: b=2', 'user-agent: a', 'user-agent: b'], client: ['x-a: 1', 'x-a: 2', 'server: a', 'server: b', 'set-cookie: a', 'set-cookie: b'], expects: ['200', 1], half: '' });
+});
+
+test('a request is cut when another lease begins in the same home', { skip, timeout: 60_000 }, async (t) => {
+  const { w, port } = await webHost(t, 'ours', [], { CHARTER_INTERVAL_SECONDS: '4' });
+  const a = await up(w, 0);
+  await serveAt(t, a.port, (_req, res) => { res.writeHead(200); const drip = setInterval(() => res.write('x'), 50); res.on('close', () => clearInterval(drip)); });
+  // Each is there for 2 seconds at least before it is asked about again, and one of these begins just before the end of the lease.
+  const all: Array<ReturnType<typeof follow>> = [];
+  const more = setInterval(() => all.push(follow(port, a.name)), 200);
+  t.after(() => clearInterval(more));
+  await w.until('the first lease is over', () => w.lease(a.id).state === 'closed', 40_000);
+  clearInterval(more);
+  const next = await up(w, 0);
+  const at = Date.now();
+  assert.deepEqual([next.homeId, next.port], [a.homeId, a.port]);
+  const open = all.filter((it) => it.parts.length > 0 && !it.isClosed());
+  assert.ok(open.length > 0, 'some are open still, though another lease runs');
+  await w.until('they are cut', () => all.every((it) => it.isClosed()), 5_000);
+  t.diagnostic(`${open.length} were cut within ${Date.now() - at} ms`);
+  assert.ok((await new Promise<boolean>((resolve) => { const it = follow(port, a.name); setTimeout(() => { resolve(it.parts.length > 0 && !it.isClosed()); it.leave(); }, 300); })), 'the new one is served');
 });
 
 test('a body in chunks is written anew for the home, and one that is wrong is cut off', { skip, timeout: 60_000 }, async (t) => {
@@ -439,7 +514,10 @@ test('an answer that could be read in two ways, or that is none, is not passed o
     'another coding': 'HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n',
     'a connection that names the length': 'HTTP/1.1 200 OK\r\nConnection: content-length\r\nContent-Length: 2\r\n\r\nab',
     'line feeds alone': 'HTTP/1.1 200 OK\nContent-Length: 2\n\nab\r\n\r\n',
-    'a byte over 0x7e in a header': 'HTTP/1.1 200 OK\r\nX: \u00e9\r\nContent-Length: 2\r\n\r\nab',
+    'the byte after 0x7e in a header': 'HTTP/1.1 200 OK\r\nX: \x7f\r\nContent-Length: 2\r\n\r\nab',
+    'a control character beside UTF-8': 'HTTP/1.1 200 OK\r\nX: \xc3\xa9\x00\r\nContent-Length: 2\r\n\r\nab',
+    'a line feed alone beside UTF-8': 'HTTP/1.1 200 OK\r\nX: \xc3\xa9\nY: z\r\nContent-Length: 2\r\n\r\nab',
+    'a byte over 0x7f in the name of a header': 'HTTP/1.1 200 OK\r\nX\u00e9: a\r\nContent-Length: 2\r\n\r\nab',
     'a header in two lines': 'HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 2\r\n\r\nab',
     '101': 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab',
     'a status of 99': 'HTTP/1.1 099 x\r\n\r\n',
@@ -582,6 +660,33 @@ test('twelve homes with small files are all served at once', { skip, timeout: 60
   // Twice, within the 10 seconds that a copy is fresh.
   for (let i = 0; i < 2; i++) assert.deepEqual((await Promise.all(homes.map((it) => call(port, it.name)))).map((it) => it.body), homes.map((it) => it.id));
   assert.equal(w.town.copies.length, 12);
+});
+
+test('Caddy is answered when four homes have all connections, and nobody else gets those places', { skip, timeout: 60_000 }, async (t) => {
+  const { w, port } = await webHost(t, 'ours', [], { CHARTER_MAX_LEASES: '5', CHARTER_MAX_HOMES: '5' });
+  let open = 0;
+  const homes = [await up(w, 0), await up(w, 1), await up(w, 2), await up(w, 3)];
+  const last = await up(w, 4);
+  for (const it of homes) await serveAt(t, it.port, (_req, res) => { open++; res.writeHead(200).write('x'); });
+  await serveAt(t, last.port, (_req, res) => res.end('last'));
+  const many = homes.flatMap((it) => Array.from({ length: 64 }, () => follow(port, it.name)));
+  await w.until('all are open', () => open === 256);
+  const ask = async (name: string): Promise<[number, number]> => { const at = Date.now(); const it = await call(port, '127.0.0.1', { path: `/ask?domain=${name}` }).catch(() => ({ status: 0 })); return [it.status, Date.now() - at]; };
+  assert.equal((await ask(last.name))[0], 200);
+  assert.equal((await ask(NOBODY))[0], 404);
+  const other = await call(port, last.name);
+  assert.deepEqual([other.status, other.body], [503, 'Too many connections are open.\n']);
+  assert.equal((await call(port, last.name, { path: `/ask?domain=${last.name}` })).status, 503, 'a path of a home is no question');
+  // One answer, and then the place is free again.
+  assert.ok((await raw(port, `GET /ask?domain=${last.name} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`, 1_000)).isClosed);
+  // Clients that send no whole head have them for 2 seconds at most.
+  const slow = Array.from({ length: 20 }, () => connect(port, '127.0.0.1').on('error', () => undefined).on('connect', function (this: Socket) { this.write('GET / HTTP/1.1\r\nHost: '); }));
+  const drip = setInterval(() => { for (const it of slow) it.write('a'); }, 200);
+  await w.until('Caddy is answered again', async () => (await ask(last.name))[0] === 200, 4_000);
+  clearInterval(drip);
+  for (const it of slow) it.destroy();
+  for (const it of many) it.leave();
+  await w.until('the fifth home is served', async () => (await call(port, last.name)).body === 'last', 5_000);
 });
 
 test('names that only this host refuses', { skip, timeout: 60_000 }, async (t) => {

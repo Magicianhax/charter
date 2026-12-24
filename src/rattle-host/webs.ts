@@ -30,6 +30,9 @@ export async function webHost(t: TestContext, kind: Kind, args: string[] = [], m
   return { w, port };
 }
 
+/** Other times than a real host has, in milliseconds, and another rate, in bytes a second. */
+export const times = ({ answer = 60_000, request: whole = 300_000, taken = 300_000, rate = 8_192, fresh = 10_000, idle = 600_000 } = {}): string[] => ['--test-web', ...[answer, whole, taken, rate, fresh, idle].map(String)];
+
 /** A key for SSH, another for each number under 256. */
 export const keyOf = (n: number): string[] =>
   normalizeSshKeys([`ssh-ed25519 ${Buffer.from([0, 0, 0, 11, ...Buffer.from('ssh-ed25519'), 0, 0, 0, 32, ...Array<number>(32).fill(n + 1)]).toString('base64')}`])!;

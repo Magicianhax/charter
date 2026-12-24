@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use super::body::{BodyBad, Length, length_of};
 use super::head::{LONGEST, Request, cut, is_called, read_request, trim, write_response};
 use super::socket::{Stop, after, read_some, take, take_chunks, take_head, write_by};
+use super::wide::{Values, narrow};
 use crate::base::json::{self, Json};
 
 /// The stack of a connection's thread. The handler runs on it.
@@ -217,17 +218,21 @@ where
 
 // ---- Reading
 
-/// The same for a server of another kind, with the time that the head may take.
+/// The same for a server of another kind, with the time that the head may take. Its values may have bytes from 0x80 up, which `Values` has.
 #[unconfined]
-pub fn next_request(stream: &TcpStream, buffer: &mut Vec<u8>, ms: u64) -> Result<Request, Bad> {
-    read_head(stream, buffer, after(ms)?)
+pub fn next_request(stream: &TcpStream, buffer: &mut Vec<u8>, ms: u64) -> Result<(Request, Values), Bad> {
+    let (head, values) = narrow(take_head(stream, buffer, LONGEST, after(ms)?)?.as_slice());
+    Ok((judged(head.as_slice())?, values))
 }
 
 /// Takes the head of the next request from `buffer`, and from the connection until it is whole.
 #[unconfined]
 fn read_head(stream: &TcpStream, buffer: &mut Vec<u8>, until: Instant) -> Result<Request, Bad> {
-    let head = take_head(stream, buffer, LONGEST, until)?;
-    let Ok(request) = read_request(head.as_slice()) else { return Err(Bad::Request); };
+    judged(take_head(stream, buffer, LONGEST, until)?.as_slice())
+}
+
+fn judged(head: &[u8]) -> Result<Request, Bad> {
+    let Ok(request) = read_request(head) else { return Err(Bad::Request); };
     if !has_host(&request) {
         return Err(Bad::Request);
     }

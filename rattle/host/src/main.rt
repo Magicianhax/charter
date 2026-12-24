@@ -36,9 +36,10 @@
 //!
 //! is how often the door's address is read again, and how often homes that are done with are removed, in milliseconds.
 //!
-//!     --test-web <answer> <request> <taken>
+//!     --test-web <answer> <request> <taken> <rate> <fresh> <idle>
 //!
-//! is how long the web names wait for the head of a home's answer, for a whole request, and for a client to take what waits for it, in milliseconds.
+//! is how long the web names wait for the head of a home's answer, for a whole request, and for a client to take what waits for it, how many bytes a second a client has to take
+//! of a published file, and how long a copy of these is fresh, and kept that nobody asks for. The times are in milliseconds.
 //!
 //! It exits with 2 for any other arguments. No contract speaks of any of this.
 
@@ -139,7 +140,7 @@ pub enum Credited {
     UntilBig,
 }
 
-const USAGE: &str = "usage: charter-host run [--test-docker <socket>] [--test-door <address>] [--test-times <wait> <held> <abandoned>] [--test-gib <bytes>] [--test-every <door> <sweep>] [--test-web <answer> <request> <taken>] | ask [--test-docker <socket>] [data folder [wait held abandoned]]\n";
+const USAGE: &str = "usage: charter-host run [--test-docker <socket>] [--test-door <address>] [--test-times <wait> <held> <abandoned>] [--test-gib <bytes>] [--test-every <door> <sweep>] [--test-web <answer> <request> <taken> <rate> <fresh> <idle>] | ask [--test-docker <socket>] [data folder [wait held abandoned]]\n";
 
 /// How long the host waits at start for Docker to say its version.
 const VERSION_MS: u64 = 5000;
@@ -166,7 +167,7 @@ struct Tests {
     times: Option<Times>,
     gib: Option<u64>,
     every: Option<(u64, u64)>,
-    web: Option<Waits>,
+    web: Option<(Waits, copies::Times)>,
 }
 
 /// None if the arguments are not those above. The program's own name is the first.
@@ -202,7 +203,14 @@ fn read_arguments() -> Option<Command> {
             continue;
         }
         if option == b"--test-web" && is_run && tests.web.is_none() {
-            tests.web = Some(Waits { answer_ms: milliseconds(value)?, request_ms: milliseconds(arguments.next_bytes()?)?, taken_ms: milliseconds(arguments.next_bytes()?)?, ..web::WAITS });
+            let waits = Waits {
+                answer_ms: milliseconds(value)?,
+                request_ms: milliseconds(arguments.next_bytes()?)?,
+                taken_ms: milliseconds(arguments.next_bytes()?)?,
+                least_rate: milliseconds(arguments.next_bytes()?)?,
+                ..web::WAITS
+            };
+            tests.web = Some((waits, copies::Times { fresh_ms: milliseconds(arguments.next_bytes()?)?, idle_ms: milliseconds(arguments.next_bytes()?)? }));
             continue;
         }
         let Ok(value) = str::from_utf8(value) else { return None; };
@@ -248,12 +256,12 @@ fn now() -> Option<u64> {
 /// Serves until it is stopped. It returns only when it can't, with why.
 #[unconfined]
 fn run(tests: Tests) -> String {
-    let Tests { door: test_door, docker: test_docker, times, gib, every, web: web_waits } = tests;
+    let Tests { door: test_door, docker: test_docker, times, gib, every, web: web_times } = tests;
     let c = match config::read(variables().as_slice()) {
         Ok(c) => c,
         Err(why) => return why,
     };
-    let is_any_given = test_door.is_some() || test_docker.is_some() || times.is_some() || gib.is_some() || every.is_some() || web_waits.is_some();
+    let is_any_given = test_door.is_some() || test_docker.is_some() || times.is_some() || gib.is_some() || every.is_some() || web_times.is_some();
     if is_any_given && !is_for_tests(&c) {
         return "the options --test-.. are for tests: the name in CHARTER_HOST_URL has to end with .example".to_string();
     }
@@ -305,7 +313,7 @@ fn run(tests: Tests) -> String {
         why.push_str(host.c.port.to_string().as_str());
         return why;
     };
-    if let Err(why) = start_web(&host, web_waits.unwrap_or(web::WAITS)) {
+    if let Err(why) = start_web(&host, web_times.unwrap_or((web::WAITS, copies::TIMES))) {
         return why;
     }
     if start_rounds(&host, rounds, sweep_every, test_door.is_none()).is_err() {
@@ -329,7 +337,7 @@ fn run(tests: Tests) -> String {
 
 /// Answers the web names of homes, on threads of its own, if there are any.
 #[unconfined]
-fn start_web(host: &Arc<Host>, waits: Waits) -> Result<(), String> {
+fn start_web(host: &Arc<Host>, (waits, times): (Waits, copies::Times)) -> Result<(), String> {
     let Some(home) = &host.c.home else { return Ok(()); };
     let Some(names) = &home.web else { return Ok(()); };
     let mut at = "127.0.0.1:".to_string();
@@ -339,7 +347,7 @@ fn start_web(host: &Arc<Host>, waits: Waits) -> Result<(), String> {
         why.push_str(at.as_str());
         return Err(why);
     };
-    if web::start(Arc::new(Web::new(host.clone(), names.domain.as_str(), waits)), listener).is_err() {
+    if web::start(Arc::new(Web::new(host.clone(), names.domain.as_str(), waits, times)), listener).is_err() {
         return Err("can't start a thread".to_string());
     }
     let mut line = "charter-host web router on ".to_string();
