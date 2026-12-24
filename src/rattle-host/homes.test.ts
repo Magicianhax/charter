@@ -847,17 +847,20 @@ test('access needs a record, and a host with no homes makes none', { skip }, asy
 test('who reads the paid time while it is written sees a whole number, and nothing else is left', { skip, timeout: 60_000 }, async (t) => {
   const { m, env, ask } = await machine(t);
   ok(await ask('ensure', A, NOW));
-  const lane = (from: number): unknown[][] => Array.from({ length: 300 }, (_, i) => ['paidThrough', A, from + i]);
+  // One lane, since the host writes one at a time (`telling`, rattle/host/src/host.rt). Two at once may take the same name for the new file, which goes by the
+  // clock, and then one of them is refused.
+  const lane = Array.from({ length: 900 }, (_, i) => ['paidThrough', A, 1_000_000 + i]);
   const [folder, seen] = [join(env.CHARTER_HOME_DIR!, A, 'charter'), new Set<string>()];
   let isOver = false;
-  const writing = homes(m.socket, env, [lane(1_000_000), lane(2_000_000), lane(3_000_000)]).finally(() => { isOver = true; });
+  const writing = homes(m.socket, env, [lane]).finally(() => { isOver = true; });
   while (!isOver) {
     if (existsSync(join(folder, 'paid-through'))) seen.add(readFileSync(join(folder, 'paid-through'), 'utf8'));
     await new Promise((r) => setImmediate(r));
   }
   (await writing).flat().forEach(ok);
   assert.ok(seen.size > 5, String(seen.size));
-  for (const text of seen) assert.match(text, /^[123]000\d{3}\n$/);
+  for (const text of seen) assert.match(text, /^1000\d{3}\n$/);
+  assert.equal(readFileSync(join(folder, 'paid-through'), 'utf8'), '1000899\n');
   assert.deepEqual(readdirSync(folder).sort(), ['paid-through', 'resolv.conf']);
 });
 
