@@ -299,42 +299,57 @@ copy_records() {
 
 # ---- Everything that can stand in the way of the Rattle host
 
+is_installed() { ctl show -p LoadState "$1" 2>/dev/null | grep -q '^LoadState=loaded$'; }
 unit_wrong() { # <unit> <what its ExecStart has to have> [the unit that it has to conflict with]
   local about
-  about="$(ctl show -p LoadState -p Conflicts -p ExecStart "$1" 2>/dev/null)"
-  grep -q '^LoadState=loaded$' <<<"$about" || { echo "$1 is not installed"; return; }
+  is_installed "$1" || { echo "$1 is not installed"; return; }
+  about="$(ctl show -p Conflicts -p ExecStart "$1" 2>/dev/null)"
   grep '^ExecStart=' <<<"$about" | grep -q -- "$2" || { echo "$1 does not run under the lock $2: install the one of this release"; return; }
   [ -z "${3:-}" ] || grep '^Conflicts=' <<<"$about" | grep -qw -- "$3" || echo "$1 has no Conflicts=$3: install the one of this release"
 }
-# Sets `why`, and `never` too if the Rattle host can't run like this at all, or else `lacks`.
+# What the Rattle host's own program says of its settings, or of a folder with records. False with `why` if it refuses them, as it then would at its start. If it says
+# nothing of its own (systemd could not start it, say) that is no refusal, and only noted.
+is_taken() { # <what it refuses, for the words> [folder]
+  local what="$1"; shift
+  said="$(with_env "$BIN/charter-host-rattle" check "$@" 2>&1)" && return
+  said="$(tail -1 <<<"$said" | short | cut -c1-300)"
+  case "$said" in "charter-host: "*) why="the Rattle host can't $what: $said"; return 1 ;; esac
+  unsure="charter-host-rattle check did not run: $said"; said=""
+}
+# Sets `why`, and `never` too if the Rattle host's program can't start or ends by itself on it, or else `lacks`: then it may run, and is no more than the last resort.
 stands_in_the_way() { checked=1; never_runs; never="$why"; [ -n "$why" ] || { lacks_something; lacks="$why"; }; }
 never_runs() {
-  local it line
+  local said line
   why=""
-  why="$(unit_wrong "$RATTLE" host.lock "$TS")"; [ -z "$why" ] || return
+  is_installed "$RATTLE" || { why="$RATTLE is not installed"; return; }
   [ -x "$BIN/charter-host-rattle" ] || { why="there is no program $BIN/charter-host-rattle"; return; }
   # It names a setting that it does not take, such as CHARTER_HOME_WEB_DOMAIN, and never its value.
-  it="$(with_env "$BIN/charter-host-rattle" check 2>&1)" || { why="the Rattle host can't take the settings: $(tail -1 <<<"$it" | short | cut -c1-300)"; return; }
-  it="$(with_env "$BIN/charter-host" claim-address 2>/dev/null)"
-  [ -n "$it" ] || { why="charter-host claim-address gives no address: is this release's charter-host installed?"; return; }
-  [ "${it,,}" = "${E[CHARTER_CLAIM_ADDRESS],,}" ] || { why="CHARTER_CLAIM_ADDRESS is not the address of the key that CHARTER_CLAIM_KEY_FILE names (charter-host claim-address prints it)"; return; }
-  [ -n "$BACKUP" ] || copy_records || { copy_failed=1; return; }
-  it="$(with_env "$BIN/charter-host-rattle" check "$BACKUP" 2>&1)" || { why="the Rattle host can't read the copy of the records: $(tail -1 <<<"$it" | short | cut -c1-300)"; return; }
-  while read -r line; do say "$line"; done <<<"$it"
+  is_taken "take the settings" || return
+  [ -n "$BACKUP" ] || copy_records || { unsure="the records can't be copied to $STATE"; return; }
+  if ! is_taken "read the copy of the records" "$BACKUP"; then
+    # `check` reads homes.json always, and `run` only if it takes homes.
+    if [ "${E[CHARTER_MAX_HOMES]:-0}" = 0 ] && [[ "$why" == *homes.json* ]]; then unsure="$why"; why=""; fi
+    return
+  fi
+  while read -r line; do [ -z "$line" ] || say "$line"; done <<<"$said"
 }
 lacks_something() {
   local it image images
+  [ -z "$unsure" ] || { why="$unsure"; return; }
   for it in "$RATTLE" "$TS" "$COLLECTOR" "$EGRESS" "$WATCH"; do
     ! ctl show -p NeedDaemonReload "$it" 2>/dev/null | grep -q '^NeedDaemonReload=yes$' || { why="$it was changed since systemd read it: systemctl --user daemon-reload"; return; }
   done
-  for it in "$(unit_wrong "$TS" host.lock)" "$(unit_wrong "$COLLECTOR" . "$TS")" "$(unit_wrong "$EGRESS" .)" "$(unit_wrong "$WATCH" .)"; do [ -z "$it" ] || { why="$it"; return; }; done
+  for it in "$(unit_wrong "$RATTLE" host.lock "$TS")" "$(unit_wrong "$TS" host.lock)" "$(unit_wrong "$COLLECTOR" . "$TS")" "$(unit_wrong "$EGRESS" .)" "$(unit_wrong "$WATCH" .)"; do [ -z "$it" ] || { why="$it"; return; }; done
+  # The TypeScript host's program and its key. The Rattle host only looks whether the setting is there, but its collector needs both.
+  it="$(with_env "$BIN/charter-host" claim-address 2>/dev/null)"
+  [ -n "$it" ] || { why="charter-host claim-address gives no address: is this release's charter-host installed, and can the key be read?"; return; }
+  [ "${it,,}" = "${E[CHARTER_CLAIM_ADDRESS],,}" ] || { why="CHARTER_CLAIM_ADDRESS is not the address of the key that CHARTER_CLAIM_KEY_FILE names (charter-host claim-address prints it)"; return; }
   [ -n "$(journalctl --user -q -b -o cat -n 1 2>/dev/null 9>&-)" ] || { why="the log can't be read (journalctl --user), and the checks after the switch need it"; return; }
   images="${E[CHARTER_ALLOW_IMAGES]:-}"; images="${images//,/ }"
   if [ "$(( 10#${E[CHARTER_MAX_HOMES]:-0} + 0 ))" != 0 ]; then images="charter-disk $images"; fi
   for image in $images; do
     docker image inspect "$image" >/dev/null 2>&1 9>&- || { why="there is no image $image, and the Rattle host pulls none (docs/ops.md)"; return; }
   done
-  [ -z "$copy_failed" ] || why="the records can't be copied to $STATE"
 }
 # The same when no switch comes of it: once in a run, and its copy was only to be read.
 can_rattle() {
@@ -362,7 +377,7 @@ trap 'told=1' TERM INT
 if [ "$want" = ts ]; then mine="$TS"; else mine="$RATTLE"; fi # the host that is asked for
 up=""                            # whether the host that was looked at last answers
 gone=""                          # why a host is not on, for the last words
-checked=""; never=""; lacks=""; copy_failed="" # what is known of the Rattle host (stands_in_the_way)
+checked=""; never=""; lacks=""; unsure="" # what is known of the Rattle host (stands_in_the_way)
 later=""                         # the host that is asked for has had its time already, or ended several times
 leave=""                         # the host to leave on if none answers. If this is empty, the first that is tried
 declare -A hung=()               # the hosts that were on and gave no answer
@@ -384,6 +399,8 @@ bring() { # <unit>: a boot starts it too, from before it is started. A start sto
   local verb=start
   only "$1" "$(other_of "$1")" || say "WARNING: $1 can't be enabled, so a boot does not start it"
   if [ -n "${hung[$1]:-}" ] && is_kept_on "$1"; then verb=restart; fi
+  # That is by its Conflicts=. Without it, as in a unit of another release, two hosts could run.
+  ctl show -p Conflicts "$1" 2>/dev/null | grep -qw -- "$(other_of "$1")" || ctl stop "$(other_of "$1")" >/dev/null 2>&1
   ctl "$verb" "$1" >/dev/null 2>&1
 }
 settle() { if [ "$1" = "$RATTLE" ]; then rest_core_watch; else settle_ts; fi; forget; }
@@ -515,13 +532,19 @@ to_ts() {
     look || refuse "the Rattle host gives no offer. --now goes on without"
     say "the records are copied to $BACKUP"
   fi
+  # Asked now, while a host answers: whether there is a way back.
+  can_rattle
+  if [ -n "$never" ]; then
+    [ -n "$now_flag" ] || { forget; refuse "it could not be started again if the TypeScript host does not come up: $never. --now goes on all the same"; }
+    say "WARNING: there is no way back to the Rattle host if the TypeScript host does not come up: $never"
+  fi
   # What it saw must not stay: the next `rattle` would take a finished switch for one that was cut off.
   [ -z "$told" ] || { forget; refuse "the script was told to stop"; }
   say "starting the TypeScript host, which stops the Rattle host"
   if bring "$TS"; then wrong "$TS"; else up=""; why="$TS did not start"; fi
   if [ -z "$why" ]; then settle "$TS"; say "done: the TypeScript host runs"; exit 0; fi
   if [ -n "$up" ] && [ -n "$now_flag" ]; then settle "$TS"; say "the TypeScript host runs, but $why. Look at it: journalctl --user -u $TS"; exit 4; fi
-  gone="$why. "
+  gone="$why. $gone"
   if [ -n "$up" ]; then land "$RATTLE" 3 "$TS" 4; else land "$RATTLE" 3; fi
 }
 

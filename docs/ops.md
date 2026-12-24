@@ -1868,13 +1868,15 @@ host writes one each time that this changes and each hour, and says it nowhere e
 A home that was closed meanwhile is not opened again by that: then it exits with 4.
 
 **A host that answers is never given up for one that has just failed to**, whichever way it goes. If the way back leads to a host that does not come up, the one that answered is started again and stays, also with a home down, and
-the script ends with 4 and says why.
+the script ends with 4 and says why. **There is one exception.** A Rattle host that runs may have been given settings since that it refuses, or records that it can't read, and then it can't be started again. So `ts` looks at that first, and refuses with the reason.
+`ts --now` goes on all the same, with a warning: if the TypeScript host does not come up then, no host answers.
 
 **If no host answers**, run either command, at any time: `switch-host.sh ts` or `switch-host.sh rattle`. Neither refuses then, waits for a quiet moment or compares anything, and `--now` changes nothing. `check` only says it.
 
 1. It looks whether a host answers after all: for 20 seconds, which is longer than the pause after which systemd starts one again. The host that you ask for gets up to 3 minutes from its start, if it was started less than that ago. A host that ends 3 times meanwhile is given up at once.
 2. It starts the host that you ask for, again if it hangs, and if that does not answer, the other one. **The other one is first** if yours has just ended 3 times or had its 3 minutes, and for `rattle` if the Rattle host
-   can't take the settings or lacks something, such as an image, unless the TypeScript host is on and gives no answer. That is looked at before the Rattle host is started, with `ts` too, and is named. A Rattle host that can't run like that at all is not started. One that only lacks something may be, and then the script ends with 4.
+   can't take the settings or lacks something, such as an image, unless the TypeScript host is on and gives no answer. That is looked at before the Rattle host is started, with `ts` too, and is named. The Rattle host is not started if its own program would end on what was found: a setting or a record that it refuses, or no program or unit. If something else is
+   wrong it is the last resort, and then the script ends with 4: an image that is missing, a unit of another release, or `charter-host claim-address` that gives no address, which breaks the TypeScript host and the collector and not this one.
 3. If neither answers it leaves the one that you asked for, or the TypeScript host if the Rattle host can't run, and says `NO HOST ANSWERS` with the reasons, and whether systemd goes on starting that host.
 
 It exits with 0 if the host that you asked for runs, and with 4 if it is the other one, or none, or if something is wrong with it.
