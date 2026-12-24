@@ -132,6 +132,102 @@ test('a first tick that is not charged, and can\'t be taken back: the box stays 
   assert.deepEqual([w.lease(a).paidIntervals, w.charged()], [0, 0]);
 });
 
+test('a home that went to sleep before its uncharged first tick could be taken back: the lease is closed all the same, asleep or awake again', { skip, timeout: 90_000 }, async (t) => {
+  for (const isWoken of [false, true]) {
+    const w = await World.make(t, LONG);
+    await w.start('ours');
+    const a = await awaiting(w, 0);
+    const { off, on } = locked(w);
+    w.facilitator.reply = async (path, _, usual) => { if (path !== '/settle') return { body: await usual() }; off(); return { status: 500, body: {} }; };
+    try { assert.notEqual((await tried(w.tick(a, 0))).status, 200); } finally { on(); }
+    w.facilitator.reply = undefined;
+    // The close is tried again after 5 seconds. Until then the record says that it runs, with an interval that nobody paid.
+    assert.equal((await w.ask('POST', `/v1/leases/${a}/sleep`, {})).status, 200, w.errors);
+    assert.equal((await w.ask('POST', `/v1/leases/${a}/ticks`, { index: 0 })).status, 503, 'whoever paid now would lose it with the close');
+    assert.match(w.errors, new RegExp(`lease ${a}: a tick is refused: it is not up`), 'the operator\'s watch looks for this line');
+    if (isWoken) {
+      await w.until('it sleeps', () => w.lease(a).sleep?.phase === 'asleep' || w.lease(a).state === 'closed', 5_000);
+      assert.equal(w.lease(a).state, 'running', 'the wake is asked for before the close is tried again');
+      assert.equal((await w.ask('POST', `/v1/leases/${a}/wake`, {})).status, 200);
+      await w.until('it is awake', () => w.town.calls.filter((it) => it === `start ${box(a)}`).length === 2);
+    }
+    await w.until(`it is closed, ${isWoken ? 'awake' : 'asleep'}`, () => w.lease(a).state === 'closed', 15_000);
+    assert.deepEqual([w.lease(a).paidIntervals, w.lease(a).paidThrough, w.charged()], [0, undefined, 0]);
+    await w.until('its box and its home are gone', () => w.town.names().length === 0 && w.homes().length === 0);
+    await w.kill();
+  }
+});
+
+test('while Docker is asked about a home, it turns out that its first tick was not charged: that is not forgotten', { skip, timeout: 90_000 }, async (t) => {
+  const w = await World.make(t, LONG);
+  await w.start('ours');
+  // One deposit pays nine ticks, so each try of the next one is a deposit, which waits for the facilitator after it was counted.
+  const other = await paidHome(w, 1);
+  for (let n = 1; n < 9; n++) assert.equal((await w.tick(other, n)).status, 200);
+  const a = await awaiting(w, 0);
+  const wait = (): { on: Promise<void>; go: () => void } => { let go!: () => void; const on = new Promise<void>((resolve) => { go = resolve; }); return { on, go }; };
+  const [started, settled, looked] = [wait(), wait(), wait()];
+  w.town.hook = (call) => (call === 'start' ? started.on.then(() => undefined) : undefined);
+  let isSettling = false;
+  w.facilitator.reply = async (path, _, usual) => { if (path !== '/settle') return { body: await usual() }; isSettling = true; await settled.on; return { status: 500, body: {} }; };
+  const first = tried(w.tick(a, 0));
+  await w.until('the first try starts the box', () => w.town.calls.includes(`start ${box(a)}`));
+  // Its hold on the channel runs out, and a second try finds the interval counted.
+  const file = recordFile(w.dataDir, ID);
+  const record = JSON.parse(readFileSync(file, 'utf8')) as { pendingRequest?: { expiresAt: number } };
+  assert.ok(record.pendingRequest);
+  writeFileSync(file, JSON.stringify({ ...record, pendingRequest: { ...record.pendingRequest, expiresAt: Date.now() - 1 } }));
+  // The door makes no second deposit before the first one can't land any more.
+  w.ahead = 301_000;
+  const second = tried(w.tick(a, 0));
+  await w.until('the second try is at the facilitator', () => isSettling);
+  const { off, on } = locked(w);
+  let looks = 0;
+  w.town.before = async (it) => { if (it.method === 'GET' && it.path.endsWith(`${box(a)}/json`) && ++looks === 1) await looked.on; return undefined; };
+  off();
+  try {
+    // The box runs, that can't be saved, and the second try may still be charged: so the host looks at the box again.
+    started.go();
+    assert.equal((await first).status, 500);
+    await w.until('Docker is asked about the box', () => looks === 1, 10_000);
+    settled.go();
+    assert.ok((await second).status !== 200);
+    await w.until('it is known that nobody paid', () => /can't be taken back/.test(w.errors), 5_000);
+    looked.go();
+    await sleep(500);
+  } finally { on(); }
+  await w.until('it is closed', () => w.lease(a).state === 'closed', 15_000);
+  assert.deepEqual([w.lease(a).paidIntervals, w.lease(a).paidThrough, w.charged()], [0, undefined, 9]);
+  await w.until('its box is gone', () => w.town.names().join() === box(other));
+});
+
+for (const what of ['nobody had paid for it', 'Docker refuses to make its box'] as const) {
+  test(`at a start a lease has to be closed as host_restart, since ${what}, and that can't be saved: it is not paid, and it is closed once that can be saved`, { skip, timeout: 60_000 }, async (t) => {
+    const isPaid = what !== 'nobody had paid for it';
+    const w = await World.make(t, LONG);
+    await w.start('ours');
+    const a = isPaid ? await paidHome(w, 0) : await awaiting(w, 0);
+    await w.kill();
+    w.town.reboot();
+    // A box that nobody paid for is only made, and here it is gone.
+    if (!isPaid) w.town.boxes.clear();
+    w.town.hook = (call) => (call === 'create' ? 'no' : undefined);
+    const { off, on } = locked(w);
+    off();
+    try {
+      await w.start('ours');
+      await w.until('it was tried', () => /can't save that it is closed/.test(w.errors), 10_000);
+      assert.deepEqual([(await tried(w.tick(a, isPaid ? 1 : 0))).status, w.charged()], [503, isPaid ? 1 : 0]);
+      assert.equal(w.lease(a).state, isPaid ? 'running' : 'awaiting_first_tick');
+      const before = w.errors.split("can't save that it is closed").length;
+      await w.until('it is tried again', () => w.errors.split("can't save that it is closed").length > before, 10_000);
+    } finally { on(); }
+    await w.until('it is closed', () => w.lease(a).state === 'closed', 10_000);
+    assert.deepEqual([w.lease(a).closedReason, w.lease(a).paidIntervals], ['host_restart', isPaid ? 1 : 0]);
+    await w.until('the disk of a paid home is kept, and the other goes', () => w.homes().length === (isPaid ? 1 : 0));
+  });
+}
+
 test('a tick is let in and judged while its home goes down: it is refused, and not charged', { skip, timeout: 60_000 }, async (t) => {
   const w = await World.make(t, LONG);
   await w.start('ours');

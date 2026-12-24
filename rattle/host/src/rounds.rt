@@ -311,17 +311,18 @@ fn one_less(count: &Mutex<usize>) {
     *n = n.saturating_sub(1);
 }
 
-/// Sees to one lease that is not up, and that the caller has taken. It stays on the list until it is up, or is closed on record.
+/// Sees to one lease that is not up, and that the caller has taken. It stays on the list until it is up, or is closed on record. Docker may take long over it, so what
+/// was put on the list of it meanwhile stays there, and is seen to next.
 #[unconfined]
 fn look_again(host: &Host, id: &str) {
     // Whoever had it before may have seen to it.
     let Some(it) = host.pending(id) else { return; };
     match seen_to(host, id, it.needs) {
-        None => host.not_pending(id),
+        None => host.after_pending(&it, None),
         Some(needs) => {
             let wait = if matches!(needs, Needs::Box) { AGAIN_MS } else { STOP_AGAIN_MS };
             let at = crate::now().unwrap_or(it.at).saturating_add(wait);
-            host.put_pending(Pending { lease_id: it.lease_id, home_id: it.home_id, needs, at });
+            host.after_pending(&it, Some(Pending { lease_id: it.lease_id.clone(), home_id: it.home_id.clone(), needs, at }));
         }
     }
 }
@@ -330,6 +331,10 @@ fn look_again(host: &Host, id: &str) {
 #[unconfined]
 fn seen_to(host: &Host, id: &str, needs: Needs) -> Option<Needs> {
     let Some(now) = crate::now() else { return Some(needs); };
+    // Nobody paid, so it is closed whether it sleeps or not. A lease that is over is left as it is.
+    if let Needs::Close { reason, is_unpaid: true } = needs {
+        return close_again(host, id, reason, true);
+    }
     // It may have closed, or been put to sleep, and then the rounds have its box.
     let is_due = host.records.with(|r| match r.lease(id) {
         Some(l) if is_live(l) && !asleep(l) => Some(due(l, now).is_some()),
@@ -370,7 +375,7 @@ fn seen_to(host: &Host, id: &str, needs: Needs) -> Option<Needs> {
 #[unconfined]
 fn close_again(host: &Host, id: &str, reason: CloseReason, is_unpaid: bool) -> Option<Needs> {
     let is_settled = host.close_and_stop(id, reason, |l: &mut Lease| {
-        if !is_live(l) || asleep(l) {
+        if !is_live(l) || (asleep(l) && !is_unpaid) {
             return false;
         }
         if is_unpaid {
@@ -859,7 +864,7 @@ fn try_to_wake(host: &Host, id: &str) -> Result<(), BoxBad> {
     match saved {
         Ok(()) => {
             // It may have been put to sleep while it was not up.
-            host.not_pending(id);
+            host.is_up(id);
             host.tell_paid(id);
             Ok(())
         }

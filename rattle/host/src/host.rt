@@ -20,6 +20,7 @@ use crate::homes::{self, Homes};
 use crate::kept::mark_paid_closed;
 use crate::lease::{CloseReason, Lease, State, is_home, is_live};
 use crate::records::{Contents, Records, Unsaved};
+use crate::shapes::reason_name;
 use crate::sleep::asleep;
 use crate::slots::{homes_free, is_home_held};
 use crate::tries::Tries;
@@ -88,6 +89,19 @@ pub enum Needs {
     Box,
     /// To be closed on record, for this reason. If it `is_unpaid`, its one interval was not charged and goes. Only then does its box go.
     Close { reason: CloseReason, is_unpaid: bool },
+}
+
+fn is_unpaid(needs: Needs) -> bool {
+    matches!(needs, Needs::Close { is_unpaid: true, .. })
+}
+
+fn is_same(a: &Pending, b: &Pending) -> bool {
+    let is_need = match (a.needs, b.needs) {
+        (Needs::Look, Needs::Look) | (Needs::Box, Needs::Box) => true,
+        (Needs::Close { reason: one, is_unpaid: a }, Needs::Close { reason: other, is_unpaid: b }) => a == b && reason_name(one) == reason_name(other),
+        _ => false,
+    };
+    is_need && a.at == b.at && a.lease_id.as_str() == b.lease_id.as_str()
 }
 
 /// Why a lease was not closed.
@@ -206,10 +220,17 @@ impl Host {
     // ---- What is not up
 
     /// Whether the lease is not up, as far as this host knows: it is on the list, or what an earlier host left has not been looked at. A home that sleeps
-    /// waits for nothing, and nor does a lease that is over.
+    /// waits for nothing, but to be closed if its interval was not charged: a tick that was paid now would go with it. A lease that is over waits for nothing.
     pub fn is_down(&self, l: &Lease) -> bool {
+        if !is_live(l) {
+            return false;
+        }
         // In this order: what is not up is on the list before the host is ready.
-        is_live(l) && !asleep(l) && (!self.is_ready() || self.pending(l.id.as_str()).is_some())
+        let is_ready = self.is_ready();
+        match self.pending(l.id.as_str()) {
+            Some(it) => !asleep(l) || is_unpaid(it.needs),
+            None => !asleep(l) && !is_ready,
+        }
     }
 
     pub fn pending(&self, lease_id: &str) -> Option<Pending> {
@@ -232,23 +253,51 @@ impl Host {
         out
     }
 
-    /// Puts a lease on the list, in the place of what was there of it.
+    /// Puts a lease on the list, in the place of what was there of it. **That an interval was not charged stays on the list**, whatever else comes: nothing but the
+    /// close that takes the interval back settles it.
     pub fn put_pending(&self, new: Pending) {
         let mut pending = self.pending.lock();
         for it in pending.as_mut_slice() {
             if it.lease_id.as_str() == new.lease_id.as_str() {
-                *it = new;
+                if !is_unpaid(it.needs) || is_unpaid(new.needs) {
+                    *it = new;
+                }
                 return;
             }
         }
         pending.push(new);
     }
 
+    /// Takes a lease that is up off the list, unless it is there because its interval was not charged.
+    pub fn is_up(&self, lease_id: &str) {
+        self.drop_pending(|it: &Pending| it.lease_id.as_str() == lease_id && !is_unpaid(it.needs));
+    }
+
     pub fn not_pending(&self, lease_id: &str) {
+        self.drop_pending(|it: &Pending| it.lease_id.as_str() == lease_id);
+    }
+
+    /// Puts `new` in the place of what the list had of a lease when it was `seen`, or takes that off the list. If it has something else by now, that stays: it was put
+    /// there since, by somebody who knew more.
+    pub fn after_pending(&self, seen: &Pending, new: Option<Pending>) {
+        match new {
+            Some(new) => {
+                for it in self.pending.lock().as_mut_slice() {
+                    if is_same(it, seen) {
+                        *it = new;
+                        return;
+                    }
+                }
+            }
+            None => self.drop_pending(|it: &Pending| is_same(it, seen)),
+        }
+    }
+
+    fn drop_pending<F: Fn(&Pending) -> bool + Drop + Unconditional>(&self, goes: F) {
         let mut pending = self.pending.lock();
         let mut rest: Vec<Pending> = Vec::new();
         for it in std::mem::replace(&mut *pending, Vec::new()) {
-            if it.lease_id.as_str() != lease_id {
+            if !goes(&it) {
                 rest.push(it);
             }
         }
@@ -541,7 +590,7 @@ impl Host {
     pub fn close_and_stop<F: FnOnce(&mut Lease) -> bool + Unconditional + Drop>(&self, lease_id: &str, reason: CloseReason, judge: F) -> bool {
         match self.close(lease_id, reason, judge) {
             Ok(closed) => {
-                about(lease_id, "closed: ", crate::shapes::reason_name(reason));
+                about(lease_id, "closed: ", reason_name(reason));
                 self.clear_closed(&closed);
                 true
             }

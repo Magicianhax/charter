@@ -185,13 +185,17 @@ pub fn index_of(said: &Json) -> Option<u64> {
 }
 
 /// The answer to a tick of a lease that is not up. The door books no loss, since nobody was charged, and the renter may pay the same tick later.
-fn not_up() -> Answer {
+/// The log has a line of it, which the operator's watch looks for (deploy/host/charter-host-watch.sh).
+#[unconfined]
+fn not_up(id: &str) -> Answer {
+    about(id, "a tick is refused: it is not up", "");
     Answer::error(503, "not_up")
 }
 
 /// Refuses a tick of a lease that is not up (`Host::is_down`), before anything is said of money.
+#[unconfined]
 pub fn refuse_tick(host: &Host, id: &str) -> Option<Answer> {
-    if host.records.with(|r| r.lease(id).map(|l| host.is_down(l)).unwrap_or(false)) { Some(not_up()) } else { None }
+    if host.records.with(|r| r.lease(id).map(|l| host.is_down(l)).unwrap_or(false)) { Some(not_up(id)) } else { None }
 }
 
 /// Counts a tick before it is charged, and with the first starts the box. **With 400 or more it gave nothing.** With less a try of this tick has begun
@@ -213,7 +217,7 @@ pub fn credit(host: &Host, id: &str, index: Option<u64>) -> Answer {
             // `refuse_tick` looked before the payment was judged, and that may have taken long. Nobody puts a lease on that list between a tick that was counted
             // here and its charge, but a first tick that could not start its box: tries.rt has what becomes of the others then.
             if host.is_down(l) {
-                return Err(not_up());
+                return Err(not_up(id));
             }
             let is_first = matches!(l.state, State::AwaitingFirstTick);
             match on_tick(l, index, now, interval) {
