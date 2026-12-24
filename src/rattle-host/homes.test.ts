@@ -830,7 +830,8 @@ test('at start the host says by name that the image of the disk tools is missing
     const { child, ended } = startProgram(['run', '--test-docker', m.socket, '--test-door', `0x${'11'.repeat(20)}`], { ...env, ...(hasHomes ? {} : NO_HOMES), CHARTER_HOST_PORT: String(await freePort()) });
     await Promise.race([once(child.stdout!, 'data'), ended.then(({ error }) => { throw new Error(error); })]);
     child.kill('SIGKILL');
-    const { error } = await ended;
+    // How the host is comes a moment after it listens, if it was not stopped before.
+    const error = (await ended).error.replace(/^charter-host: state: .*\n/m, '');
     if (hasHomes && isMissing) assert.match(error, /^charter-host: there is no image charter-disk: .*\n$/);
     else assert.equal(error, '');
     assert.equal(m.asked.some(({ path }) => path === '/v1.45/images/charter-disk/json'), hasHomes);
