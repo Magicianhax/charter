@@ -733,7 +733,9 @@ the three of leases above, that they call.
   that holds while it sleeps too, and nothing that Docker says meanwhile takes it off the list.
 - **The thread of the rounds never waits for Docker.** Whatever asks Docker has a thread of its own, so one call that hangs, for up to 2 minutes, does not keep the rounds from the other homes.
 - **While no door is known nobody is let in**, so the door is asked again every 5 seconds until it has said who it is. After that it is read again every 10 minutes, and a failure leaves the last one, as in TypeScript.
-- **The log says how the host is**, in one line each time that it changes: `state: the door is known, leases not up: 0`. `deploy/host/switch-host.sh` reads it. `/v1/health` is for everybody and says neither.
+- **No id is whole in the log**, only its first 8 characters: homes, leases, channels, boxes, images and transactions. All of it goes through `log` in `host.rt`, which does that, and the tests look at all that a whole host wrote. The id of a lease is the only
+  key to it. An address stays whole, as in the log of the TypeScript host, which writes ids whole too. That one also writes whole transaction hashes, but where it collects, which this host does not do.
+- **The log says how the host is**, in one line each time that it changes, and each hour: `state: the door is known, leases not up: 0`. `deploy/host/switch-host.sh` reads it. `/v1/health` is for everybody and says neither.
 - **No lease is judged by a Docker that does not answer.** Only its words `No such container` say that a box is gone.
 - **Order of locks**: `homes`, `telling` (for the file that tells a box its paid time), `tries`, `records`, then the small lists. None is held while Docker, the door or the facilitator is asked, but that `homes` works on one home at a time.
 

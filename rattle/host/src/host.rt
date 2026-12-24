@@ -41,6 +41,8 @@ pub struct Host {
     pub homes: Homes,
     /// How often the door's address is read again, in milliseconds.
     pub read_every: u64,
+    /// How often the log is told how the host is though that did not change, in milliseconds: the journal keeps only so much.
+    pub say_every: u64,
     pub tries: Mutex<Tries>,
     /// The leases whose box a thread is starting now. Nobody else touches that box.
     pub busy: Mutex<Vec<String>>,
@@ -122,6 +124,7 @@ impl Host {
             records,
             homes,
             read_every: crate::link::READ_EVERY_MS,
+            say_every: crate::SWEEP_MS,
             tries: Mutex::new(Tries::new()),
             busy: Mutex::new(Vec::new()),
             left: Mutex::new(Vec::new()),
@@ -233,7 +236,7 @@ impl Host {
         }
     }
 
-    /// How this host is, in a line of the log and nowhere else: whether anybody is let in, and how many leases are not up. `/v1/health` is for everybody and says
+    /// How this host is, in a line of the log each time that it changes and each hour, and nowhere else: whether anybody is let in, and how many leases are not up. `/v1/health` is for everybody and says
     /// neither. **deploy/host/switch-host.sh reads the last of these lines**, so the words are not to change alone.
     pub fn state(&self) -> String {
         let down = self.records.with(|r| r.leases.as_slice().iter().filter(|l| self.is_down(l)).count());
@@ -668,12 +671,42 @@ impl Host {
 // ---- The log
 
 /// A line of the log. Whether anybody reads it does not matter.
+///
+/// **All that this program writes to its log goes through here**, and no id is whole in it: the id of a lease is the only key to that lease, and logs get copied.
 #[unconfined]
 pub fn log(what: &str) {
     let mut line = "charter-host: ".to_string();
-    line.push_str(what);
+    line.push_str(short(what).as_str());
     line.push('\n');
     let _ = write_all(ERRORS, line.as_bytes());
+}
+
+/// The text with 8 characters of each id: of a home (16), a lease (32), a channel, a transaction, a box or an image (64). An address stays, since the log is where
+/// an operator compares those. It is 40 characters after `0x`.
+pub fn short(text: &str) -> String {
+    let mut out = String::new();
+    let mut run = String::new();
+    for c in text.chars() {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+        } else {
+            add_run(&mut out, run.as_str());
+            run = String::new();
+            out.push(c);
+        }
+    }
+    add_run(&mut out, run.as_str());
+    out
+}
+
+fn add_run(out: &mut String, run: &str) {
+    if run.len() < 16 || (run.len() == 40 && out.as_str().ends_with("0x")) {
+        out.push_str(run);
+        return;
+    }
+    for c in run.chars().take(8) {
+        out.push(c);
+    }
 }
 
 #[unconfined]

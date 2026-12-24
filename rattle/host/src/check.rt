@@ -24,7 +24,7 @@ pub fn check(folder: Option<String>) -> u8 {
         Ok(it) => (OUTPUT, it, 0),
         Err(why) => {
             let mut line = "charter-host: ".to_string();
-            line.push_str(why.as_str());
+            line.push_str(crate::host::short(why.as_str()).as_str());
             line.push('\n');
             (ERRORS, line, 1)
         }

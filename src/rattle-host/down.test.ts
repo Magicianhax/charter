@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { coreRunsHere } from '../door/test-core.js';
@@ -8,9 +8,10 @@ import { homeJob } from '../jobs.js';
 import type { Lease } from '../types.js';
 import { startAfter } from './killing.js';
 import { KEYS } from './leases.js';
+import { DOOR } from './programs.js';
 import { ID, recordFile } from './tills.js';
 import { plantBox } from './town.js';
-import { World } from './world.js';
+import { World, short, wholeIds } from './world.js';
 
 /** Homes that are not up though they are paid for: records that can't be written, a Docker that hangs or does not say all, and the ticks meanwhile. */
 
@@ -144,7 +145,7 @@ test('a home that went to sleep before its uncharged first tick could be taken b
     // The close is tried again after 5 seconds. Until then the record says that it runs, with an interval that nobody paid.
     assert.equal((await w.ask('POST', `/v1/leases/${a}/sleep`, {})).status, 200, w.errors);
     assert.equal((await w.ask('POST', `/v1/leases/${a}/ticks`, { index: 0 })).status, 503, 'whoever paid now would lose it with the close');
-    assert.match(w.errors, new RegExp(`lease ${a}: a tick is refused: it is not up`), 'the operator\'s watch looks for this line');
+    assert.match(w.errors, new RegExp(`lease ${short(a)}: a tick is refused: it is not up`), 'the operator\'s watch looks for this line');
     if (isWoken) {
       await w.until('it sleeps', () => w.lease(a).sleep?.phase === 'asleep' || w.lease(a).state === 'closed', 5_000);
       assert.equal(w.lease(a).state, 'running', 'the wake is asked for before the close is tried again');
@@ -349,4 +350,43 @@ test('a world with another Docker than the stand-in does not start the TypeScrip
   const w = await World.make(t, {}, { socket: '/nowhere.test.sock' });
   await assert.rejects(w.launch('theirs'), /stand-in for Docker only/);
   await assert.rejects(w.start('theirs'), /stand-in for Docker only/);
+});
+
+test('the life of a home with all that can go wrong in it: the log has no id whole, and says enough of each to find it', { skip, timeout: 120_000 }, async (t) => {
+  const w = await World.make(t, LONG);
+  await w.start('ours');
+  const a = await paidHome(w, 0);
+  const home = w.lease(a).homeId!;
+  await w.kill();
+  // The machine starts again without the disk, with a box of nobody's, a lock and a damaged record.
+  w.town.reboot();
+  plantBox(w.town, 'd'.repeat(32), false);
+  const other = `0x${'ef'.repeat(32)}`;
+  writeFileSync(recordFile(w.dataDir, other), '{');
+  mkdirSync(`${recordFile(w.dataDir, other)}.lock`);
+  utimesSync(`${recordFile(w.dataDir, other)}.lock`, 1, 1);
+  const disk = join(w.homesDir, home, 'disk.img');
+  renameSync(disk, `${disk}.away`);
+  await w.start('ours');
+  assert.equal((await tried(w.tick(a, 1))).status, 503);
+  await w.kill();
+  renameSync(`${disk}.away`, disk);
+  // Docker refuses, and its words have the name of the box.
+  w.town.before = (it) => (it.path.includes('/start') ? { status: 500, json: { message: `can't start charter-${a} on charter-home-${home}, sha256:${'9c'.repeat(32)}` } } : undefined);
+  await w.start('ours');
+  await w.until('it is given up', () => w.lease(a).state === 'closed' || /can't start/.test(w.errors), 20_000);
+  w.town.before = undefined;
+  const { wrote } = w;
+  for (const line of [`lease ${short(a)}: a tick is refused: it is not up`, `lease ${short(a)}: its home is not brought back: home ${short(home)} in `, `can't start charter-${short(a)} on charter-home-${short(home)}, sha256:9c9c9c9c`,
+    'lease dddddddd: there is a box, and no such lease on record', "can't read the record of channel 0xefefefef, so", `door https://door.example is ${DOOR.address}`]) assert.ok(wrote.includes(line), `${line}\nis not in\n${wrote}`);
+  assert.deepEqual(wholeIds(wrote), []);
+
+  // On another machine: a first tick, with a deposit, for which the facilitator has no answer.
+  const v = await World.make(t, LONG);
+  await v.start('ours');
+  const unpaid = await awaiting(v, 1);
+  v.facilitator.reply = async () => ({ status: 500, body: {} });
+  assert.notEqual((await tried(v.tick(unpaid, 0))).status, 200);
+  await v.until('it says of which channel', () => v.wrote.includes(`a paid tick failed on channel ${short(ID)}: `), 5_000);
+  assert.deepEqual(wholeIds(v.wrote), []);
 });

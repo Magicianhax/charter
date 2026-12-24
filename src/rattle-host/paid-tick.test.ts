@@ -535,7 +535,7 @@ test('a reservation that can\'t be cleared: no 2xx, a line in the log, and it is
     writeFileSync(lockFile(it), '');
     assert.match((await paid) ?? 'paid', /^HostError/);
     assert.equal(it.said.at(-1)!.status, 500);
-    assert.match(it.errors(), /can't free channel 0x[0-9a-f]{64}/);
+    assert.match(it.errors(), /can't free channel 0x[0-9a-f]{8}(?![0-9a-f])/);
     assert.deepEqual([it.lease(fresh).state, it.lease(fresh).closedReason, it.lease(fresh).paidIntervals], ['closed', 'missed_tick', 0]);
     assert.ok(!it.town.names().includes(`charter-${fresh}`));
     // It would hold the channel for 5 minutes, and with it each home on this host.
@@ -549,7 +549,7 @@ test('a reservation that can\'t be cleared: no 2xx, a line in the log, and it is
     if (ends === 'by a start') await it.restart();
     else {
       for (let n = 0; n < 80 && it.record()!.pendingRequest; n++) await sleep(100);
-      assert.match(it.errors(), /freed channel 0x[0-9a-f]{64}/);
+      assert.match(it.errors(), /freed channel 0x[0-9a-f]{8}(?![0-9a-f])/);
     }
     assert.equal(it.record()!.pendingRequest, undefined, ends);
     assert.equal(it.record()!.onchainSyncedAt, undefined);
@@ -656,7 +656,7 @@ test('a claim address on record that is another stops the host at start', { skip
   const docker = ['--test-docker', (await Town.start(t)).socket];
   const { status, error } = await startProgram(['run', ...docker], env).ended;
   assert.equal(status, 1);
-  assert.equal(error, `charter-host: the record of channel ${id} names the claim address ${STRANGER.address}, and CHARTER_CLAIM_ADDRESS is ${CLAIM}\n`);
+  assert.equal(error, `charter-host: the record of channel ${id.slice(0, 10)} names the claim address ${STRANGER.address}, and CHARTER_CLAIM_ADDRESS is ${CLAIM}\n`);
   assert.ok((await storage.get(ID))!.pendingRequest, 'nothing was changed');
   // With that record gone it starts.
   rmSync(recordFile(dataDir, id));

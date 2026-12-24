@@ -1777,17 +1777,27 @@ losetup -j <homes folder>/<home id>/disk.img            # goes by the inode, so 
 docker volume inspect -f '{{index .Options "device"}}' charter-home-<home id>   # has to say the same device
 ```
 
+**The log names a home, a lease or a channel by its first 8 characters**, since the whole id of a lease is the only key to it. Where a whole id is needed here, look it up, as the host's user in its data folder:
+
+```sh
+jq -r --arg it <8 characters> '.[] | select(.homeId | startswith($it)) | .homeId' homes.json        # a home, by its own
+jq -r --arg it <8 characters> '.[] | select(.id | startswith($it)) | .homeId, .state' leases.json    # a home, by its lease
+ls x402-channels/server/ | grep '^0x<8 characters>'                                                # a channel: its record is the file
+```
+
+There should be one line of each. If there are two, look at both before you change anything. The whole id of a lease (`.id`) is not for a message or a ticket.
+
 **An open that fails with `the disk is attached 2 times`** needs a person, since two file systems on one disk damage it. Close the box that has the volume first, then detach every device
 that the first line above names with `sudo losetup -d <device>`, and check that the line then prints nothing. The next open attaches the disk once. Never use `losetup -D`,
 which lets go of every home's disk.
 
-**`disk_missing` in the log** names a home and the folder where its disk should be. The home was paid for, and its disk is not there. The host makes no new disk and keeps the record. In this order:
+**`disk_missing` in the log** names a home, by 8 characters, and the folder where its disk should be. Its whole id is found as above. The home was paid for, and its disk is not there. The host makes no new disk and keeps the record. In this order:
 
 1. Is the folder the right one, and mounted? `findmnt -T <homes folder>`, `ls <homes folder>`, and `CHARTER_HOME_DIR` in the host's env file. After a mount or a change of the setting, restart the host.
    If all homes are missing at once, it is this. A file system that was mounted late may also **hide** the disks: what was written before the mount is below the mount point. Look there, with
    `mount --bind <parent of the mount point> /mnt` and `ls /mnt/<the rest of the path>`, then `umount /mnt`.
    A lease that was open when the host started stays open meanwhile and is tried again each minute, so nothing more is needed once the disk is back. **Its paid time runs on**, so tell the renter.
-2. Is the disk somewhere else? Look for `<homes folder>/<home id>/new-*/disk.img`, which the log names (`There is one at`) if it is there, and on other file systems for a file of the same size. With the host stopped, move
+2. Is the disk somewhere else? Look for `<homes folder>/<home id>/new-*/disk.img`, which the log says (`There is one at`) if it is there, with 8 characters of each part, and on other file systems for a file of the same size. With the host stopped, move
    it to `<homes folder>/<home id>/disk.img`. If a loop device still has a deleted `disk.img` (`losetup -a` shows `(deleted)`), do not detach it: it is the last copy. Copy it with `dd` to a new file first.
 3. **Only if the disk is really gone, and you have looked below the mount point and for a deleted file that a loop device still has**, the renter's files are lost. Tell the renter. No live lease may be on the home.
    Stop the host, take the record out of `homes.json` **as the user that the host runs as, and not as root** (a file of root's stops the host at its next start), and start the host. The next open with the same keys
@@ -1854,7 +1864,7 @@ switch-host.sh ts          # at any time. --now: do not wait for a quiet moment,
 It refuses while a lease waits for its first tick, a tick is due within 5 minutes, or a payment is under way, and says so: try again in some minutes. Then it starts the other unit, and systemd stops the one that ran
 first. It waits up to 3 minutes for an answer, and compares the offer (without `expiresAt` and the free homes), that each running home is still in the same box, and that each sleeping one is still there. After 20 seconds it compares
 all of that again, since the rounds of a host start after its first answer. Then it looks at the collector and the way out, and at the last line `state:` in the Rattle host's log: `the door is known, leases not up: 0`. The
-host writes one each time that this changes, and says it nowhere else. While it knows no door it lets nobody in, and it has 3 minutes to learn it. If anything is wrong **the script goes back by itself**, and says what it compared.
+host writes one each time that this changes and each hour, and says it nowhere else. While it knows no door it lets nobody in, and it has 3 minutes to learn it. If anything is wrong **the script goes back by itself**, and says what it compared.
 A home that was closed meanwhile is not opened again by that: then it exits with 4.
 
 **A host that answers is never given up for one that has just failed to**, whichever way it goes. If the way back leads to a host that does not come up, the one that answered is started again and stays, also with a home down, and
@@ -1878,7 +1888,7 @@ back, a start of the collector stops the TypeScript host**, which collects by it
 systemctl --user is-active charter-host-rattle && systemctl --user restart charter-collector
 ```
 
-The same goes for `start` and `restart` of `charter-host-rattle` and of `charter-host` by hand: each stops the other host, with no look at what is due. `switch-host.sh` is for that. `charter-egress` and `charter-host-watch` stop nothing.
+The same goes for `start` and `restart` of `charter-host-rattle` and of `charter-host` by hand: each stops the other host, with no look at what is due. `switch-host.sh` is for that. To stop both, stop them one after the other: in one command systemd refuses the second (`Transaction order is cyclic`), since each is ordered after the other. `charter-egress` and `charter-host-watch` stop nothing.
 
 **What is different while the Rattle host runs:**
 
@@ -1892,7 +1902,7 @@ The same goes for `start` and `restart` of `charter-host-rattle` and of `charter
 ### The watch on the Rattle host
 
 `charter-host-watch.sh` looks every 15 seconds and alerts through `charter-alert.sh`, as `~/.config/charter/ops.env` says. Each line has its own key, so each is said once and recovers on its own.
-It names leases, homes and channels by 8 characters, since the whole id is the only key to a lease. The log on the server has them whole: `journalctl --user -u charter-host-rattle | grep <the 8 characters>`.
+It names leases, homes and channels by 8 characters, since the whole id is the only key to a lease. So does the host's log: `journalctl --user -u charter-host-rattle | grep <the 8 characters>`. "Home disks of the host in Rattle", above, says how to find the whole id.
 
 | key | what it means | what to do |
 |---|---|---|

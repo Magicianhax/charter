@@ -14,7 +14,7 @@ import type { Lease } from '../types.js';
 import { KEYS } from './leases.js';
 import { ORIGIN } from './programs.js';
 import { plantBox } from './town.js';
-import { KINDS, World } from './world.js';
+import { KINDS, World, short } from './world.js';
 
 /** What a host does by itself: at its start, each second, and each hour. Those that take a minute or more are in rounds-slow.test.ts. */
 
@@ -89,7 +89,7 @@ test('after a start of the machine every old box goes before the first disk is a
   const change = lines.findIndex((l) => /^(DELETE|POST) \/v1.45\/volumes/.test(l));
   assert.ok(removed.every((n) => n >= 0 && n < attached && n < change), `${removed.join()} and ${attached}, ${change}`);
   assert.deepEqual(w.town.names(), [box(homes[0]!), box(homes[1]!), box(nobodys)].sort());
-  assert.match(w.errors, /lease d{32}: there is a box, and no such lease on record: left/);
+  assert.match(w.errors, /lease d{8}: there is a box, and no such lease on record: left/);
   assert.deepEqual([w.wrongDisks(), w.town.twice], [[], []]);
   assert.ok(homes.every((id) => w.lease(id).state === 'running'));
   assert.equal((await w.ask('POST', `/v1/leases/${homes[2]}/wake`, {})).status, 200);
@@ -112,7 +112,7 @@ test('a dead box that Docker does not remove: no other home gets the device that
   await w.start('ours');
   assert.deepEqual([w.lease(a).state, w.lease(b).state], ['running', 'running']);
   assert.ok(!w.town.names(true).includes(box(a)), 'A waits, since the box of B may start on its disk');
-  assert.match(w.errors, new RegExp(`a box of home ${w.lease(b).homeId} may be there, and its volume is on the device of this home`));
+  assert.match(w.errors, new RegExp(`a box of home ${short(w.lease(b).homeId!)} may be there, and its volume is on the device of this home`));
 });
 
 test('one box of which Docker says nothing holds up nobody, and is judged once it is known', { skip, timeout: 60_000 }, async (t) => {
@@ -182,7 +182,7 @@ test('a paid home whose disk is gone: an open says boot_failed, makes no new dis
   assert.deepEqual([said.state, said.closedReason, said.error], ['closed', 'boot_failed', 'boot_failed']);
   assert.ok(!existsSync(join(folder, 'disk.img')));
   assert.equal(w.homes().length, 1);
-  assert.match(w.errors, new RegExp(`home ${homeId} in .*: its disk is not there, and it was paid for\\. There is one at ${left}/disk\\.img`));
+  assert.match(w.errors, new RegExp(`home ${short(homeId)} in .*: its disk is not there, and it was paid for\\. There is one at .*/${short(homeId)}/new-.*/disk\\.img`));
   assert.ok(existsSync(join(left, 'disk.img')));
 });
 
@@ -311,4 +311,15 @@ test('the door can\'t be reached at the start, and then it can: the host asks ag
   const { reads } = w.door;
   await sleep(7_000);
   assert.equal(w.door.reads, reads);
+});
+
+test('how the host is, is said again as often as the homes are swept, which is each hour, though nothing changed', { skip, timeout: 60_000 }, async (t) => {
+  const w = await World.make(t, LONG);
+  await w.start('ours', ['--test-every', '600000', '2000']);
+  const said = (): number => w.errors.match(/^charter-host: state: the door is known, leases not up: 0$/gm)?.length ?? 0;
+  await w.until('it said so three times', () => said() >= 3, 15_000);
+  await w.kill();
+  await w.start('ours');
+  await sleep(6_000);
+  assert.equal(said(), 1, 'and at its usual times not each few seconds');
 });

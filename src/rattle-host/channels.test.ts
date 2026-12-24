@@ -293,7 +293,7 @@ test('a lock that can\'t be removed does not end the sweep, and the host says so
   const { child, ended } = startProgram(['run'], { ...ENV, CHARTER_HOST_PORT: String(await freePort()), CHARTER_DATA_DIR: p.data });
   await Promise.race([once(child.stdout!, 'data'), ended]);
   child.kill('SIGKILL');
-  assert.match((await ended).error, new RegExp(`can't remove an abandoned lock of channel ${bad}`));
+  assert.match((await ended).error, new RegExp(`can't remove an abandoned lock of channel ${bad.slice(0, 10)}, so`));
 });
 
 test('at start only a channel with a reservation is locked', { skip }, async (t) => {
@@ -558,8 +558,8 @@ test('at start every reservation is cleared and onchainSyncedAt removed, before 
   assert.equal(p.bytes(ids[2]!), text(free), 'nothing was under way on this one');
   assert.equal(p.bytes(ids[3]!), '{');
   assert.equal(existsSync(lock), false);
-  assert.match(ended.error, new RegExp(`removed an abandoned lock of channel ${ids[0]}`));
-  assert.match(ended.error, new RegExp(`can't read the record of channel ${ids[3]}`));
+  assert.match(ended.error, new RegExp(`removed an abandoned lock of channel ${ids[0]!.slice(0, 10)}\\n`));
+  assert.match(ended.error, new RegExp(`can't read the record of channel ${ids[3]!.slice(0, 10)},`));
 
   // A lock that is not a minute old is somebody's: the host does not start over it, and opens no port.
   writeFileSync(p.file(ids[1]!), text(over));

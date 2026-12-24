@@ -66,12 +66,13 @@ pub struct Rounds {
     ask_at: u64,
     /// What the log was last told of how the host is.
     said: String,
+    say_at: u64,
 }
 
 impl Rounds {
     pub fn new() -> Rounds {
         let no = || Arc::new(Mutex::new(false));
-        Rounds { watches: Arc::new(Mutex::new(Vec::new())), is_judging: no(), is_clearing: no(), mending: Arc::new(Mutex::new(0)), ask_at: 0, said: String::new() }
+        Rounds { watches: Arc::new(Mutex::new(Vec::new())), is_judging: no(), is_clearing: no(), mending: Arc::new(Mutex::new(0)), ask_at: 0, said: String::new(), say_at: 0 }
     }
 }
 
@@ -468,9 +469,10 @@ pub fn every_second(host: &Arc<Host>, rounds: &mut Rounds) {
         start_wakes(host);
     }
     let state = host.state();
-    if state != rounds.said {
+    if state != rounds.said || now >= rounds.say_at {
         log(state.as_str());
         rounds.said = state;
+        rounds.say_at = now.saturating_add(host.say_every);
     }
 }
 

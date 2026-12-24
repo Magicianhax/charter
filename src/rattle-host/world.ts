@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -21,6 +22,10 @@ import { ID, PAID_ENV, PRICE, door as doorOf, offerOf, recordFile } from './till
 import { Town } from './town.js';
 
 export type Kind = 'theirs' | 'ours';
+/** An id as the log of the host in Rattle has it: the whole one is the only key to a lease. */
+export const short = (id: string): string => id.replace(/^((?:0x)?.{8}).*$/, '$1');
+/** The ids that a text has whole. An address is none: the TypeScript host writes those too. */
+export const wholeIds = (text: string): string[] => text.replace(/0x[0-9a-f]{40}(?![0-9a-f])/gi, '').match(/[0-9a-f]{16,}/gi) ?? [];
 export const KINDS: readonly Kind[] = ['theirs', 'ours'];
 /** What a host answered. */
 export interface Got { status: number; json: any; receipt?: any }
@@ -51,6 +56,8 @@ export class World {
   child?: ChildProcess;
   ended?: Promise<unknown>;
   errors = '';
+  /** All that the host in Rattle wrote, over all of its starts. */
+  wrote = '';
   private constructor(readonly town: Town, readonly facilitator: StandIn, readonly door: DoorStand, readonly env: Env, private readonly paying: ReturnType<typeof doorOf>, private readonly isStandIn: boolean) {}
 
   /** `machine` is another Docker than the stand-in, by its socket. Then `town` is not to be used. */
@@ -65,7 +72,12 @@ export class World {
       X402_FACILITATOR_URL: facilitator.url, CHARTER_CLAIM_KEY_FILE: key, TEST_DOOR_PORT: String(door.port), ...more,
     };
     const w: World = new World(town, facilitator, door, env, doorOf(t, () => w.port, facilitator, []), machine === undefined);
-    t.after(async () => { await w.kill(); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
+    t.after(async () => {
+      await w.kill();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+      // So that no new line of the log can forget it.
+      assert.deepEqual(wholeIds(w.wrote), [], 'the host in Rattle wrote a whole id');
+    });
     return w;
   }
 
@@ -96,7 +108,8 @@ export class World {
       ? startProgram(['run', '--test-docker', this.town.socket, ...args], ourEnv).child
       : spawn(process.execPath, ['--import', 'tsx', '--import', fileURLToPath(new URL('./their-net.ts', import.meta.url)), fileURLToPath(new URL('../host/main.ts', import.meta.url)), 'run'], { env: { ...this.env, PATH: `${this.town.bin}:/usr/bin:/bin`, HOME: '/tmp' }, stdio: ['ignore', 'pipe', 'pipe'] });
     this.errors = '';
-    child.stderr!.on('data', (part: Buffer) => { this.errors += part.toString(); });
+    child.stderr!.on('data', (part: Buffer) => { this.errors += part.toString(); if (kind === 'ours') this.wrote += part.toString(); });
+    if (kind === 'ours') child.stdout!.on('data', (part: Buffer) => { this.wrote += part.toString(); });
     this.child = child;
     this.ended = once(child, 'close');
   }

@@ -142,7 +142,7 @@ const VERSION_MS: u64 = 5000;
 const SECOND_MS: u64 = 1000;
 /// How often the size of the records is looked at, and the free disk space of a host that does not register.
 const LOOK_MS: u64 = 60000;
-/// How often the homes that are done with are removed.
+/// How often the homes that are done with are removed, and how the host is, is said again.
 const SWEEP_MS: u64 = 3600000;
 
 /// What the arguments ask for.
@@ -292,6 +292,7 @@ fn run(tests: Tests) -> String {
     let mut host = Host::new(c, socket, place, records, homes, test_door);
     let (read_every, sweep_every) = every.unwrap_or((link::READ_EVERY_MS, SWEEP_MS));
     host.read_every = read_every;
+    host.say_every = sweep_every;
     let host = Arc::new(host);
     let mut rounds = Rounds::new();
     if let Err(why) = rounds::at_start(&host, &mut rounds) {
@@ -443,7 +444,7 @@ fn remove_locks(place: &Place) {
             }
         }
         Err(_) => {
-            let _ = write_all(ERRORS, b"charter-host: can't look for abandoned locks in CHARTER_DATA_DIR\n");
+            host::log("can't look for abandoned locks in CHARTER_DATA_DIR");
         }
     }
 }
@@ -451,12 +452,10 @@ fn remove_locks(place: &Place) {
 /// A line of the log about a channel.
 #[unconfined]
 fn say(before: &str, id: &[u8; 32], after: &str) {
-    let mut line = "charter-host: ".to_string();
-    line.push_str(before);
+    let mut line = before.to_string();
     line.push_str(payment::write_id(id).as_str());
     line.push_str(after);
-    line.push('\n');
-    let _ = write_all(ERRORS, line.as_bytes());
+    host::log(line.as_str());
 }
 
 fn is_for_tests(c: &Config) -> bool {
@@ -480,10 +479,7 @@ fn main() -> u8 {
         }),
         Some(Command::Check(folder)) => check::check(folder),
         Some(Command::Run(tests)) => {
-            let mut line = "charter-host: ".to_string();
-            line.push_str(run(tests).as_str());
-            line.push('\n');
-            let _ = write_all(ERRORS, line.as_bytes());
+            host::log(run(tests).as_str());
             1
         }
         None => {

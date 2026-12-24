@@ -8,7 +8,7 @@ import { homeJob } from '../jobs.js';
 import { KEYS } from './leases.js';
 import { ORIGIN } from './programs.js';
 import { plantBox } from './town.js';
-import { World } from './world.js';
+import { World, short } from './world.js';
 
 /** What takes a host a minute or more. All of it waits, so it runs side by side. */
 
@@ -34,7 +34,7 @@ test('side by side', { skip, concurrency: true, timeout: 400_000 }, async (t) =>
       renameSync(disk, `${disk}.away`);
       await w.start('ours');
       assert.deepEqual([w.lease(a).state, w.lease(b).state, w.town.names(true)], ['running', 'running', [box(b)]]);
-      assert.match(w.errors, new RegExp(`lease ${a}: its home is not brought back: home ${w.lease(a).homeId} in .*: its disk is not there, and it was paid for`));
+      assert.match(w.errors, new RegExp(`lease ${short(a)}: its home is not brought back: home ${short(w.lease(a).homeId!)} in .*: its disk is not there, and it was paid for`));
       const state = (): string | undefined => w.errors.match(/^charter-host: state: .*$/gm)?.at(-1);
       await w.until('it says that one is not up', () => state() === 'charter-host: state: the door is known, leases not up: 1');
       // It is still paid for. No more of it is sold while it is down: nobody is asked for money, and the same tick is good later.
