@@ -1848,7 +1848,7 @@ It prints how many there are of what, and nothing of whose they are. If `run` wo
 
 ```sh
 switch-host.sh rattle
-switch-host.sh ts          # at any time. --now: do not wait for a quiet moment, and stay there whatever the checks say
+switch-host.sh ts          # at any time. --now: do not wait for a quiet moment, and stay there if that host answers, whatever else is wrong
 ```
 
 It refuses while a lease waits for its first tick, a tick is due within 5 minutes, or a payment is under way, and says so: try again in some minutes. Then it starts the other unit, and systemd stops the one that ran
@@ -1856,6 +1856,12 @@ first. It waits up to 3 minutes for an answer, and compares the offer (without `
 all of that again, since the rounds of a host start after its first answer. Then it looks at the collector and the way out, and at the last line `state:` in the Rattle host's log: `the door is known, leases not up: 0`. The
 host writes one each time that this changes, and says it nowhere else. While it knows no door it lets nobody in, and it has 3 minutes to learn it. If anything is wrong **the script goes back by itself**, and says what it compared.
 A home that was closed meanwhile is not opened again by that: then it exits with 4.
+
+**A host that answers is never given up for one that has just failed to**, whichever way it goes. If the way back leads to a host that does not come up, the one that answered is started again and stays, also with a home down, and
+the script ends with 4 and says why.
+
+**If no host answers**, run either command, at any time: `switch-host.sh ts` or `switch-host.sh rattle`. It does not refuse then and compares nothing. It starts the host that you ask for, again if it hangs, and if that does not answer in 3 minutes, the other one. If neither does,
+it leaves the one that you asked for, which systemd goes on starting, and says `NO HOST ANSWERS` with the reasons.
 
 On a server where the switch to the Rattle host was finished, `rattle` only looks, and changes nothing: it exits with 0, or with 4 and what is wrong. If the switch was cut off, the next run finishes it, and goes back only at a quiet moment.
 It exits with 0 when it is done, 1 when it refused and stopped nothing, 3 when it went back, and 4 when a person has to look now. If it was killed or the connection dropped, run it again, to either side.

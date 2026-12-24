@@ -37,12 +37,14 @@ case "$verb" in
   is-enabled) if [ -e "$T/enabled/${units[0]}" ]; then echo enabled; else echo disabled; exit 1; fi ;;
   enable) for u in "${units[@]}"; do touch "$T/enabled/$u"; [ $now = 0 ] || up "$u"; done ;;
   disable) for u in "${units[@]}"; do rm -f "$T/enabled/$u"; [ $now = 0 ] || down "$u"; done ;;
+  restart) for u in "${units[@]}"; do down "$u"; up "$u" || exit 1; done ;;
   stop) for u in "${units[@]}"; do down "$u"; done ;;
   start)
     # With both enabled, or none, a server that boots now may come up with no host: real systemd was seen to start neither of two.
     case "${units[0]}" in charter-host|charter-host-rattle) if [ ! -e "$T/enabled/${units[0]}" ] || { [ -e "$T/enabled/charter-host" ] && [ -e "$T/enabled/charter-host-rattle" ]; }; then echo "$(ls "$T/enabled")" >> "$T/enabled-wrongly"; fi ;; esac
     if [ "${units[0]}" = "${KILL_AT_START:-}" ]; then up "${units[0]}"; kill -9 "$PPID"; exit 0; fi
     if [ "${units[0]}" = "${TERM_AT_START:-}" ]; then up "${units[0]}"; kill -TERM "$PPID"; exit 0; fi
+    [ "${units[0]}" != charter-host-rattle ] || [ ! -e "$T/at-start" ] || . "$T/at-start"
     if [ "${units[0]}" = "${SICK_AT_START:-}" ]; then touch "$T/broken/health-ts"; fi
     r=0; for u in "${units[@]}"; do up "$u" || r=1; done; exit $r ;;
   show)
@@ -67,7 +69,9 @@ who=""; [ -e "$T/on/charter-host" ] && who=ts; [ -e "$T/on/charter-host-rattle" 
 case "$url" in
   http://127.0.0.1:7401/v1/health) if [ -s "$T/flaky" ]; then left=$(cat "$T/flaky"); [ "$left" -gt 0 ] && { echo $((left - 1)) > "$T/flaky"; exit 28; }; fi
     { [ -n "$who" ] && [ ! -e "$T/broken/health-$who" ]; } || exit 7; echo '{"ok":true}' ;;
-  http://127.0.0.1:7401/v1/offer) [ -n "$who" ] || exit 7; if [ -e "$T/offer-$who" ]; then cat "$T/offer-$who"; else jq -c ".expiresAt=$RANDOM" "$T/offer"; fi ;;
+  http://127.0.0.1:7401/v1/offer) [ -n "$who" ] && [ ! -e "$T/broken/health-$who" ] || exit 7
+    # Each time the first call after an answer is lost.
+    if [ -e "$T/lossy" ]; then if [ -e "$T/lost" ]; then rm "$T/lost"; else touch "$T/lost"; exit 28; fi; fi; if [ -e "$T/offer-$who" ]; then cat "$T/offer-$who"; else jq -c ".expiresAt=$RANDOM" "$T/offer"; fi ;;
   http://127.0.0.1:3781/v1/door) { [ -e "$T/on/charter-egress" ] && [ ! -e "$T/broken/door" ]; } || exit 22; echo '{"payer":"0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A"}' ;;
   http://127.0.0.1:3782/supported) [ -e "$T/on/charter-egress" ] || exit 22; echo '{}' ;;
   *) echo "curl to $url" >> "$T/strange"; exit 7 ;;
@@ -110,6 +114,7 @@ unit() { printf 'LoadState=loaded\nNeedDaemonReload=no\nConflicts=%s\nExecStart=
 leases() { jq "$1" "$DATA/leases.json" > "$T/x" && mv "$T/x" "$DATA/leases.json"; }
 
 # A new server, in a folder of its own, on which the TypeScript host runs, with one home that is paid for another half an hour.
+change() { echo "jq '$1' $DATA/leases.json > $T/y && mv $T/y $DATA/leases.json"; }
 fresh() {
   n=$((n + 1)); T="$SCRATCH/$n"; export T
   H="$T/home"; DATA="$H/.local/share/charter"; STATE="$H/.local/state/charter-switch"; ENVF="$H/.config/charter/env"
@@ -166,7 +171,7 @@ expect() {
   elif [ "$rc" = "$2" ] && grep -q -- "$3" <<<"$out" && [ "$(on)" = "$4" ] && [ "$(enabled)" = "$5" ]; then pass "$1"
   else fail "$1" "exit $rc, on: $(on), enabled: $(enabled): $out"; fi
 }
-starts() { grep -c '^start charter-host\(-rattle\)\?\.service$' "$T/calls"; }
+starts() { grep -cE '^(re)?start charter-host(-rattle)?\.service$' "$T/calls"; }
 untouched() { if [ "$(starts)" = 0 ] && ! grep -q '^stop charter-host\.service' "$T/calls"; then pass "$1: the host was never stopped"; else fail "$1: the host was never stopped" "$(cat "$T/calls")"; fi; }
 
 # The units themselves.
@@ -223,7 +228,7 @@ fresh; rm "$T/show/charter-collector"; refuse 'a unit is not installed' 'charter
 fresh; unit charter-host-rattle ''; refuse 'a unit without Conflicts=' 'Conflicts='
 fresh; sed -i 's/host.lock//' "$T/show/charter-host-rattle"; refuse 'a unit without the lock' 'host.lock'
 fresh; sed -i 's/Reload=no/Reload=yes/' "$T/show/charter-host"; refuse 'systemd has not read the units again' 'daemon-reload'
-fresh; touch "$T/broken/health-ts"; refuse 'the TypeScript host does not answer' 'does not answer'
+fresh; touch "$T/broken/health-ts"; run check; expect 'check while no host answers: it says what repairs that' 1 'NO HOST ANSWERS.*switch-host.sh ts' "$TS_ON" "$TS_EN"; untouched 'check while no host answers'
 fresh; touch "$T/broken/journal"; refuse 'the log cannot be read, which the checks need' "log can't be read"
 fresh; touch "$T/broken/check"; refuse 'the new host names a home and a channel: shortened' 'channel 0xabababab and home aa11aa11 are'
 fresh; mkdir -p "$STATE"; ( flock 8; sleep 3 ) 8> "$STATE/switch.lock" & sleep 0.3; run rattle; expect 'refused: another switch is under way' 1 'under way' "$TS_ON" "$TS_EN"; wait
@@ -239,7 +244,7 @@ fresh; touch "$T/broken/health-rattle"; back 'the new host does not answer' 'doe
 fresh; echo '{"id":"main","price":"12000","home":{"slots":2,"free":1},"expiresAt":9}' > "$T/offer-rattle"; back 'another offer' 'offer'
 fresh; echo '{"home":{"free":0,"slots":2},"price":"11000","id":"main","expiresAt":9}' > "$T/offer-rattle"; goes 'the same offer in another order, with a home less free, is the same'
 fresh; echo 'false c0nta1ner 2026-12-24T00:00:00Z' > "$T/boxes/charter-$A-rattle"; back 'the box of a running home is down' 'not as before'
-fresh; echo 'true an0ther 2026-12-24T01:00:00Z' > "$T/boxes/charter-$A-rattle"; back 'a running home got another box' 'not as before'
+fresh; echo 'true an0ther 2026-12-24T01:00:00Z' > "$T/boxes/charter-$A-rattle"; echo "$(change '.[0].restarts=1')" > "$T/at-start"; back 'a running home was brought back in another box' 'not as before'
 fresh; echo 'true c0nta1ner 2026-12-24T01:00:00Z' > "$T/boxes/charter-$A-rattle"; back 'the box of a running home was started again' 'not as before'
 fresh; touch "$T/broken/charter-collector"; back 'the collector does not run' 'charter-collector'
 fresh; echo 'charter-host: state: no door is known, leases not up: 0' > "$T/states"; back 'the new host does not know its door' 'does not know its door'
@@ -250,9 +255,8 @@ fresh; echo 'charter-host: state: the door is known, leases not up: 1' > "$T/sta
 later() { echo "$2" > "$T/at-settle"; back "$1, after its first answers" "$3"; }
 # A home that is lost stays lost, so the way back ends with 4: somebody has to look.
 lost() { echo "$2" > "$T/at-settle"; run rattle; expect "goes back: $1, after its first answers" 4 'Going back to the TypeScript host' "$TS_ON" "$TS_EN"; grep -q 'runs again, but 1 of the 2 homes are not as before' <<<"$out" || fail "goes back: $1" "it does not say so: $out"; }
-change() { echo "jq '$1' $DATA/leases.json > $T/y && mv $T/y $DATA/leases.json"; }
 fresh; lost 'a running home is closed' "$(change '.[0].state="closed" | .[0].closedReason="host_restart"')"
-fresh; later 'a running home gets another box' "echo 'true an0ther 2026-12-24T01:00:00Z' > $T/boxes/charter-$A-rattle" '1 of the 2 homes are not as before'
+fresh; later 'a running home is brought back in another box' "echo 'true an0ther 2026-12-24T01:00:00Z' > $T/boxes/charter-$A-rattle; $(change '.[0].restarts=1')" '1 of the 2 homes are not as before'
 fresh; later 'the offer is another' "echo '{\"id\":\"main\",\"price\":\"1\"}' > $T/offer-rattle" 'offer'
 fresh; lost 'a sleeping home is closed' "$(change '.[2].state="closed" | .[2].closedReason="host_restart"')"
 fresh; lost 'a sleeping home is closed as not paid, while it is' "$(change '.[2].state="closed" | .[2].closedReason="missed_tick"')"
@@ -260,11 +264,18 @@ fresh; lost 'a sleeping home is not on record any more' "$(change 'del(.[2])')"
 fresh; lost 'a sleeping home is awake, and has no box' "$(change '.[2].sleep.phase="awake"')"
 fine() { echo "$2" > "$T/at-settle"; goes "$1 meanwhile, as on any day"; }
 fresh; fine 'a running home goes to sleep' "$(change '.[0].sleep={phase:"asleep"}')"
+fresh; fine 'a running home sleeps and is woken, so it has a new box' "echo 'true n3w 2026' > $T/boxes/charter-$A-rattle"
+fresh; later 'a running home has a new box, and its paid time is over' "echo 'true n3w 2026' > $T/boxes/charter-$A-rattle; $(change '.[0].paidThrough=1')" '1 of the 2 homes are not as before'
+fresh; touch "$T/lossy"; goes 'an answer with the offer is lost now and then'
 fresh; fine 'a sleeping home wakes' "$(change '.[2].sleep.phase="awake"'); echo 'true n3w 2026' > $T/boxes/charter-$C"
 fresh; fine 'a sleeping home is closed by its renter' "$(change '.[2].state="closed"')"
 fresh; run rattle; if grep -q 'Compared with before: the offer, 1 running homes and 1 sleeping ones' <<<"$out"; then pass 'it says what was compared'; else fail 'it says what was compared' "$out"; fi
 fresh; export TERM_AT_START=charter-host-rattle; run rattle; unset TERM_AT_START; expect 'goes back: the script is told to stop half way' 3 'told to stop' "$TS_ON" "$TS_EN"
-# And if that fails too, it says so, and leaves the host that systemd keeps starting.
+# A host that answers is not given up for one that has just failed to. Here the way back fails, and the Rattle host had answered, only not as it should.
+sick_ts() { export SICK_AT_START=charter-host; run "$@"; unset SICK_AT_START; }
+fresh; echo 'charter-host: state: the door is known, leases not up: 1' > "$T/states"; sick_ts rattle; expect 'the new host answers with a home down, and the way back does not answer: the new one stays' 4 '1 of its leases are not up' "$RT_ON" "$RT_EN"
+if grep -q 'the Rattle host answers, and stays' <<<"$out"; then pass 'and it says which host is on'; else fail 'and it says which host is on' "$out"; fi
+# And if neither answers, it says so, and leaves the host that systemd keeps starting.
 fresh; touch "$T/broken/charter-host-rattle"; export SICK_AT_START=charter-host; run rattle; unset SICK_AT_START; expect 'neither host answers' 4 'NO HOST ANSWERS' "$TS_ON" "$TS_EN"
 
 # Killed half way, and run again.
@@ -275,8 +286,28 @@ fresh; killed charter-host-rattle rattle; echo '{"id":"main","price":"12000"}' >
 fresh; killed charter-host-rattle rattle; touch -d '-16 minutes' "$STATE"/seen*; echo 'charter-host: state: the door is known, leases not up: 1' > "$T/states"; run rattle; expect 'killed, and run again after 16 minutes: it goes back, and does not say that all is as before' 3 'Compared with before: nothing' "$TS_ON" "$TS_EN"
 fresh; killed charter-host-rattle rattle; echo '{"id":"main","price":"12000"}' > "$T/offer-rattle"; leases ".[0].paidThrough=$(ms 100)"; run rattle; expect 'killed, and the check that was left fails while a tick is due: it does not go back now' 4 'due within 5 minutes' "$RT_ON" "$RT_EN"
 fresh; run rattle; killed charter-host ts; run ts; expect 'killed on the way back, and ts again' 0 'the TypeScript host runs' "$TS_ON" "$TS_EN"
-fresh; rm "$T/on/charter-host"; run rattle; expect 'no host runs: rattle is refused' 1 'switch-host.sh ts' 'charter-host-core-watch' "$TS_EN"
-run ts; expect 'no host runs: ts brings one' 0 'the TypeScript host runs' "$TS_ON" "$TS_EN"
+fresh; rm "$T/on/charter-host"; run rattle; expect 'no host runs: rattle starts the Rattle host' 0 'the Rattle host runs' "$RT_ON" "$RT_EN"
+run ts; expect 'ts then goes back from there' 0 'the TypeScript host runs' "$TS_ON" "$TS_EN"
+
+# When nothing answers, each command brings its host, and if that does not answer either, the other one.
+none_answers() { # <name> <what to do to a new server>
+  local it="$1" how="$2"
+  fresh; eval "$how"; run rattle; expect "nothing answers, $it: rattle" 0 'the Rattle host runs' "$RT_ON" "$RT_EN"
+  fresh; eval "$how"; run ts; expect "nothing answers, $it: ts" 0 'the TypeScript host runs' "$TS_ON" "$TS_EN"
+}
+none_answers 'and none is on' 'rm "$T/on/charter-host"'
+none_answers 'a tick is due, and none is on' 'rm "$T/on/charter-host"; leases ".[0].paidThrough=$(ms 60)"'
+# One that hangs until it is started again.
+hangs() { touch "$T/broken/health-$1"; sed -i "s|^  restart) |  restart) rm -f \$T/broken/health-$1; |; s|^    if \[ \"\${units\[0\]}\" = \"\${SICK|    [ \"\${units[0]}\" != $2 ] \|\| rm -f \$T/broken/health-$1\n&|" "$BIN/systemctl"; }
+cp "$BIN/systemctl" "$SCRATCH/systemctl"; same() { cp "$SCRATCH/systemctl" "$BIN/systemctl"; }
+none_answers 'and the TypeScript host hangs' 'hangs ts charter-host'; same
+none_answers 'and the Rattle host hangs' 'run rattle; hangs rattle charter-host-rattle'; same
+fresh; run rattle; touch "$T/broken/health-rattle"; run rattle; expect 'nothing answers, and the Rattle host is broken: rattle brings the other' 4 'the TypeScript host answers, and stays' "$TS_ON" "$TS_EN"
+fresh; touch "$T/broken/health-ts"; run ts; expect 'nothing answers, and the TypeScript host is broken: ts brings the other' 4 'the Rattle host answers, and stays' "$RT_ON" "$RT_EN"
+fresh; touch "$T/broken/health-ts"; run ts --now; expect 'and with --now too' 4 'the Rattle host answers, and stays' "$RT_ON" "$RT_EN"
+fresh; touch "$T/broken/health-ts" "$T/broken/health-rattle"; run rattle; expect 'both are broken: rattle' 4 'NO HOST ANSWERS' "$RT_ON" "$RT_EN"
+fresh; touch "$T/broken/health-ts" "$T/broken/health-rattle"; run ts; expect 'both are broken: ts' 4 'NO HOST ANSWERS' "$TS_ON" "$TS_EN"
+fresh; touch "$T/broken/health-ts"; echo 'CHARTER_HOME_WEB_DOMAIN=s3cret-value' >> "$ENVF"; run rattle; expect 'nothing answers, and the Rattle host would not take the settings: the TypeScript host is left on' 4 'NO HOST ANSWERS.*CHARTER_HOME_WEB_DOMAIN' "$TS_ON" "$TS_EN"
 
 # The way back does not depend on the new host.
 fresh; run rattle; leases ".[0].paidThrough=$(ms 100)"
@@ -286,6 +317,14 @@ run ts --now; expect 'back, with --now' 0 'the TypeScript host runs' "$TS_ON" "$
 fresh; run rattle; leases ".[0].paidThrough=$(ms 100)"; touch "$T/broken/health-rattle"; rm "$H/.local/bin/charter-host-rattle"
 run ts; expect 'back: the Rattle host does not answer, so no tick is waited for' 0 'the TypeScript host runs' "$TS_ON" "$TS_EN"
 fresh; run rattle; touch "$T/broken/charter-host"; run ts; expect 'back fails, and the Rattle host was well: it runs again' 3 'the Rattle host runs again' "$RT_ON" "$RT_EN"
+# The Rattle host answers, not as it should, and somebody goes back. The other host does not come up. So the one that answers stays.
+for how in '' --now; do
+  fresh; run rattle; echo 'charter-host: state: the door is known, leases not up: 1' > "$T/states"; touch "$T/broken/health-ts"; run ts $how; expect "ts $how: the TypeScript host does not answer, and the Rattle host answered with a home down" 4 '1 of its leases are not up' "$RT_ON" "$RT_EN"
+  fresh; run rattle; echo 'charter-host: state: no door is known, leases not up: 0' > "$T/states"; touch "$T/broken/health-ts"; run ts $how; expect "ts $how: the same, and it does not know its door" 4 'does not know its door' "$RT_ON" "$RT_EN"
+done
+fresh; run rattle; echo '{"id":"main","price":"5"}' > "$T/offer-ts"; echo "touch $T/broken/health-rattle" > "$T/at-start"; run ts; expect 'ts: the TypeScript host answers with another offer, and the Rattle host does not come back: the TypeScript host stays' 4 'the TypeScript host answers, and stays' "$TS_ON" "$TS_EN"
+# The journal has dropped the line of long ago. That is no fault of the host.
+fresh; run rattle; echo 'charter-host: registered' > "$T/states"; again 'the log does not say how the host is' 0 "can't tell"
 fresh; run bogus; if [ "$rc" = 2 ]; then pass 'usage'; else fail 'usage' "$out"; fi
 [ "$fails" = 0 ] && echo "all passed"
 exit "$fails"

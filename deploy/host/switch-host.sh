@@ -3,7 +3,9 @@
 #
 #   switch-host.sh check          says whether `rattle` could switch, and changes nothing
 #   switch-host.sh rattle         from the TypeScript host (charter-host.service) to the Rattle host (charter-host-rattle.service)
-#   switch-host.sh ts [--now]     and back. --now does not wait for a quiet moment, and stays there whatever the checks say
+#   switch-host.sh ts [--now]     and back. --now does not wait for a quiet moment, and stays there if the TypeScript host answers, whatever else is wrong
+#
+# If no host answers, `rattle` and `ts` do not refuse: they bring the one that is asked for, and the other one if that does not answer.
 #
 # Before anything is stopped it copies the records, reads the copy with the new host, and looks at the settings, the units, the images and
 # the way out. It refuses while a tick is due within 5 minutes, a first tick is waited for, or a payment is under way. Then ONE start of the new
@@ -96,23 +98,31 @@ not_quiet() { # says why, or nothing
 
 # ---- What a host shows
 
-offer_of() { get "${E[CHARTER_HOST_PORT]:-7401}" /v1/offer | jq -Sc 'del(.expiresAt, .home.free)' 2>/dev/null; }
+# Tried a few times, as health is: one answer that is lost says nothing.
+offer_of() {
+  local n it
+  for n in 1 2 3 4 5; do
+    it="$(get "${E[CHARTER_HOST_PORT]:-7401}" /v1/offer | jq -Sc 'del(.expiresAt, .home.free)' 2>/dev/null)"
+    [ -z "$it" ] || { echo "$it"; return; }
+    [ "$n" = 5 ] || sleep "$POLL"
+  done
+}
 
-# A line for each home that is paid for: `up` or `asleep`, and its lease.
-homes_now() { jq -r '.[] | select(.state == "running" and .homeId != null) | (if .sleep == null or .sleep.phase == "awake" then "up" else "asleep" end) + " " + .id' "$DATA/leases.json" 2>/dev/null; }
+# A line for each home that is paid for: `up` or `asleep`, its lease, and how often a host brought it back.
+homes_now() { jq -r '.[] | select(.state == "running" and .homeId != null) | (if .sleep == null or .sleep.phase == "awake" then "up" else "asleep" end) + " " + .id + " " + (.restarts // 0 | tostring)' "$DATA/leases.json" 2>/dev/null; }
 # Of a box: whether it runs, which it is, and since when.
 box_of() { docker inspect -f '{{.State.Running}} {{.Id}} {{.State.StartedAt}}' "charter-$1" 2>/dev/null 9>&-; }
 
 look() { # keeps what the host shows now
-  local kind id box
+  local kind id times box
   rm -f "$SEEN.new"
   offer_of > "$STATE/offer.new" && [ -s "$STATE/offer.new" ] || return 1
-  while read -r kind id; do
+  while read -r kind id times; do
     case "$kind" in
-      asleep) echo "asleep $id" >> "$SEEN.new" ;;
+      asleep) echo "asleep $id $times" >> "$SEEN.new" ;;
       up)
         box="$(box_of "$id")"
-        case "$box" in true\ *) echo "up $id $box" >> "$SEEN.new" ;; *) say "a running home has no box that runs, before anything was changed: it is not compared" ;; esac ;;
+        case "$box" in true\ *) echo "up $id $times $box" >> "$SEEN.new" ;; *) say "a running home has no box that runs, before anything was changed: it is not compared" ;; esac ;;
     esac
   done < <(homes_now)
   touch "$SEEN.new"
@@ -129,17 +139,25 @@ fate_of() {
     elif .closedReason == "missed_tick" and (.paidThrough // 0) > $now then "lost" else "over" end' "$DATA/leases.json" 2>/dev/null
 }
 
+# A home that slept and was woken since has a new box, and nothing is wrong with that: the box runs, there is paid time, and no host had to bring it back, which would count.
+slept_since() { # <lease> <how often it was brought back> <its box before>
+  local box old new
+  box="$(box_of "$1")"; read -r _ new _ <<<"$box"; read -r _ old _ <<<"$3"
+  case "$box" in true\ *) ;; *) return 1 ;; esac
+  [ "$new" != "$old" ] && jq -e --arg id "$1" --argjson times "$2" --argjson now $(( $(date +%s) * 1000 )) 'any(.[]; .id == $id and (.restarts // 0) == $times and (.paidThrough // 0) > $now)' "$DATA/leases.json" >/dev/null 2>&1
+}
+
 # Compares what the host shows with what was seen before. Sets `why` to what differs, or to nothing, and `compared` to what there was to compare.
 changed() {
-  local kind id box fate bad=0 up=0 asleep=0
+  local kind id times box fate bad=0 up=0 asleep=0
   why=""; compared="nothing, since what was seen then is not there, or too old"
   [ -s "$SEEN.offer" ] && [ -e "$SEEN" ] || return
-  while read -r kind id box; do
+  while read -r kind id times box; do
     [ "$kind" = up ] && up=$((up + 1)) || asleep=$((asleep + 1))
     fate="$(fate_of "$id")"
     case "$kind $fate" in
       *" over"|*" asleep") ;;
-      "up up") [ "$(box_of "$id")" = "$box" ] || bad=$((bad + 1)) ;;
+      "up up") [ "$(box_of "$id")" = "$box" ] || slept_since "$id" "$times" "$box" || bad=$((bad + 1)) ;;
       "asleep up") case "$(box_of "$id")" in true\ *) ;; *) bad=$((bad + 1)) ;; esac ;;
       *) bad=$((bad + 1)) ;;
     esac
@@ -153,9 +171,9 @@ changed() {
 state_of() { journalctl --user -q -b -o cat -u "$RATTLE" "_PID=$1" 2>/dev/null 9>&- | sed -n 's/^charter-host: state: //p' | tail -1; }
 
 # Sets `why` to what is wrong with the Rattle host or the services beside it, and `may_pass` if that may be over in a moment.
-beside_wrong() { # <process id> [patient]
+beside_wrong() { # <process id> [patient | finished]
   local it state down
-  why=""; may_pass=""
+  why=""; may_pass=""; untold=""
   state="$(state_of "$1")"; down="${state##*leases not up: }"
   if [[ "$down" =~ ^[0-9]+$ ]] && [ "$down" != 0 ]; then why="$down of its leases are not up: journalctl --user -u $RATTLE says why"; return; fi
   for it in "$COLLECTOR" "$EGRESS"; do
@@ -165,21 +183,27 @@ beside_wrong() { # <process id> [patient]
   case "$state" in
     "the door is known, leases not up: 0") ;;
     "no door is known"*) why="it does not know its door, so it lets nobody in"; may_pass=1 ;;
-    *) why="it has not said in its log how it is"; may_pass=1 ;;
+    # The journal may have dropped what it said, as it keeps only so much. That is no fault of a host that runs since long.
+    *) if [ "${2:-}" = finished ]; then untold=1; else why="it has not said in its log how it is"; may_pass=1; fi ;;
   esac
 }
 
-# Sets `why` to what is wrong with the host that runs, or to nothing. $1: its unit. $2: patient, for a host that runs since long.
+# Waits until the host of this unit answers. False if it does not, with `why`.
+comes_up() {
+  local until=$(( $(date +%s) + WAIT ))
+  until is_on "$1" && is_well; do
+    [ -z "$told" ] || { why="the script was told to stop"; return 1; }
+    if [ "$(date +%s)" -ge "$until" ]; then why="$1 does not answer after $WAIT s"; return 1; fi
+    sleep "$POLL"
+  done
+}
+
+# Sets `why` to what is wrong with the host that runs, or to nothing. $1: its unit. $2: patient, for a host that runs since long, or finished, if the switch to it was.
 # Not in $(..): a shell in there would not hear that it is to stop.
 wrong() {
   local until pid
   why=""; compared="nothing, since it did not get that far"
-  until=$(( $(date +%s) + WAIT ))
-  until is_on "$1" && is_well; do
-    [ -z "$told" ] || { why="the script was told to stop"; return; }
-    if [ "$(date +%s)" -ge "$until" ]; then why="$1 does not answer after $WAIT s"; return; fi
-    sleep "$POLL"
-  done
+  comes_up "$1" || return
   pid="$(pid_of "$1")"
   changed; [ -z "$why" ] || return
   sleep "$SETTLE"
@@ -279,30 +303,105 @@ way_out_wrong() {
 told=""
 trap 'told=1' TERM INT
 
-# Starts the TypeScript host again, after the Rattle host was not as it has to be. Never returns.
+# **The rule of every way back: a host that answers is never given up for one that has just failed to**, whatever else is wrong with it. A home that is down is
+# one home, and no host is all of them.
+
+name_of() { if [ "$1" = "$RATTLE" ]; then echo "the Rattle host"; else echo "the TypeScript host"; fi; }
+other_of() { if [ "$1" = "$RATTLE" ]; then echo "$TS"; else echo "$RATTLE"; fi; }
+is_up() { is_on "$1" && answers; }
+bring() { # <unit> [restart]: a boot starts it too. A start stops the other host first
+  only "$1" "$(other_of "$1")" || say "WARNING: $1 can't be enabled, so a boot does not start it"
+  ctl "${2:-start}" "$1" >/dev/null 2>&1
+}
+settle() { if [ "$1" = "$RATTLE" ]; then rest_core_watch; else settle_ts; fi; forget; }
+
+# The last words, for a person. Never return.
+stays() { # <unit> <what is wrong with it, or nothing> <why the other one is not on>
+  settle "$1"
+  say "$(name_of "$1") answers, and stays${2:+, but $2}. The other one is not on: $3. Look at both: journalctl --user -u $1, and -u $(other_of "$1")"; exit 4
+}
+none_answers() { # <the unit that is left on> <why>
+  settle "$1"
+  say "NO HOST ANSWERS: $2. systemd goes on starting $1. Look at it now: journalctl --user -u $1. switch-host.sh ts, or rattle, tries both hosts again"; exit 4
+}
+
+# Starts a host again that answered before the other one failed. Returns only if it does not answer any more, with `why`.
+try_again() { # <unit> <exit code if nothing is wrong with it> <why the other one is not on>
+  bring "$1"
+  wrong "$1"
+  if [ -z "$why" ]; then settle "$1"; say "went back: $(name_of "$1") runs again. The other one is not on: $3"; exit "$2"; fi
+  ! is_up "$1" || stays "$1" "$why" "$3"
+}
+
+# After the Rattle host was not as it has to be. Never returns.
 go_back() {
+  local why compared had_answer="" first="$1"
   trap '' TERM INT; told=""
-  say "$1. Going back to the TypeScript host"
-  only "$TS" "$RATTLE" || say "WARNING: $TS can't be enabled, so a boot does not start it"
-  ctl start "$TS" >/dev/null 2>&1 || say "$TS did not start"
-  local why compared; wrong "$TS"
-  settle_ts
-  if [ -z "$why" ]; then forget; say "went back: the TypeScript host runs again. Compared with before: $compared"; exit 3; fi
-  if is_on "$TS" && answers; then forget; say "went back: the TypeScript host runs again, but $why. Look at it: journalctl --user -u $TS"; exit 4; fi
-  say "NO HOST ANSWERS: $why. systemd goes on starting $TS. Look at it now: journalctl --user -u $TS"; exit 4
+  ! is_up "$RATTLE" || had_answer=1
+  say "$first. Going back to the TypeScript host"
+  bring "$TS" || say "$TS did not start"
+  wrong "$TS"
+  if [ -z "$why" ]; then settle "$TS"; say "went back: the TypeScript host runs again. Compared with before: $compared"; exit 3; fi
+  if is_up "$TS"; then settle "$TS"; say "went back: the TypeScript host runs again, but $why. Look at it: journalctl --user -u $TS"; exit 4; fi
+  [ -n "$had_answer" ] || none_answers "$TS" "$first; $why"
+  first="$why"
+  say "$first. The Rattle host answered, so it is started again"
+  try_again "$RATTLE" 4 "$first"
+  none_answers "$RATTLE" "$first; $why"
+}
+
+# When no host answers there is nothing to compare with and nothing to be careful of. It brings the one that is asked for, and if that does not answer, the other. Never returns.
+repair() { # <unit>
+  local want="$1" why="" compared first
+  trap '' TERM INT; told=""
+  say "NO HOST ANSWERS. Bringing $(name_of "$want")"
+  forget
+  if is_on "$want"; then
+    # It may be about to answer: a start waits for Docker.
+    comes_up "$want" || bring "$want" restart
+  else
+    [ "$want" = "$TS" ] || stands_in_the_way
+    if [ -n "$why" ]; then
+      first="$why"
+      say "$first. So it is the TypeScript host"
+      if is_on "$TS"; then bring "$TS" restart; else bring "$TS"; fi
+      wrong "$TS"
+      ! is_up "$TS" || stays "$TS" "$why" "$first"
+      none_answers "$TS" "$first; $why"
+    fi
+    bring "$want"
+  fi
+  wrong "$want"
+  if [ -z "$why" ]; then settle "$want"; say "done: $(name_of "$want") runs. Nothing was compared, as no host answered before"; exit 0; fi
+  if is_up "$want"; then settle "$want"; say "$(name_of "$want") answers, but $why. Look at it: journalctl --user -u $want"; exit 4; fi
+  first="$why"
+  say "$first. Trying $(name_of "$(other_of "$want")")"
+  if bring "$(other_of "$want")"; then
+    wrong "$(other_of "$want")"
+    ! is_up "$(other_of "$want")" || stays "$(other_of "$want")" "$why" "$first"
+  else why="$(other_of "$want") did not start"; fi
+  bring "$want"
+  none_answers "$want" "$first; $why"
 }
 
 read_env || refuse "the env file can't be read, or has no CHARTER_DATA_DIR"
 DATA="${E[CHARTER_DATA_DIR]%/}"
 
+no_host() { [ "$want" != check ] || refuse "NO HOST ANSWERS: switch-host.sh ts, or rattle, starts one, whatever the time"; repair "$1"; }
+
 to_rattle() {
-  local why compared busy="" had_egress=1
-  if is_on "$RATTLE" && [ "$want" = check ]; then say "the Rattle host is on already"; exit 0; fi
+  local why compared untold="" busy="" had_egress=1
+  if is_on "$RATTLE"; then
+    if [ "$want" = check ] && answers; then say "the Rattle host is on already"; exit 0; fi
+    # A switch that was cut off goes on below, and its way back leads to a host that answered a moment ago.
+    [ "$want" != check ] && { [ -e "$SEEN" ] || answers; } || no_host "$RATTLE"
+  elif ! is_up "$TS"; then no_host "$RATTLE"; fi
   if is_on "$RATTLE" && [ ! -e "$SEEN" ]; then
     # The switch was finished. So this only looks, and the way back is for a person to choose.
     say "the Rattle host is on already: looking at it"
-    wrong "$RATTLE" patient
+    wrong "$RATTLE" finished
     [ -z "$why" ] || { say "the Rattle host is on, but $why. Nothing was changed. Back: switch-host.sh ts"; exit 4; }
+    [ -z "$untold" ] || say "its log does not say any more whether it knows its door and has all homes up, so this can't tell. It says so again within an hour"
   elif is_on "$RATTLE"; then
     # An earlier run ended before its checks did. What it saw is of use for a quarter of an hour.
     [ -z "$(find "$SEEN" -mmin +15 2>/dev/null)" ] || forget
@@ -319,8 +418,6 @@ to_rattle() {
     rest_core_watch; forget
     say "done: the Rattle host runs. Compared with before: $compared"; exit 0
   fi
-  is_on "$TS" || refuse "$TS does not run, so there is nothing to compare with. switch-host.sh ts starts it"
-  answers || refuse "$TS does not answer"
   stands_in_the_way; [ -z "$why" ] || refuse "$why"
   if [ "$want" = check ]; then
     if is_on "$EGRESS"; then way_out_wrong; [ -z "$why" ] || refuse "$why"; else say "$EGRESS does not run, so the way out was not tried: \`rattle\` starts it first"; fi
@@ -348,17 +445,18 @@ to_rattle() {
 }
 
 to_ts() {
-  local why compared was_well=""
-  if is_on "$TS"; then
+  local why compared first ts_answered=""
+  if is_up "$TS"; then
     forget; wrong "$TS"
     only "$TS" "$RATTLE" || say "WARNING: $TS can't be enabled, so a boot does not start it"
-    settle_ts; forget
+    settle "$TS"
     [ -z "$why" ] || { say "the TypeScript host is on, but $why. Look at it: journalctl --user -u $TS"; exit 4; }
     say "done: the TypeScript host runs"; exit 0
   fi
-  if is_on "$RATTLE" && answers; then was_well=1; fi
+  is_up "$RATTLE" || repair "$TS"
+  # From here on the Rattle host is one that answers.
   forget
-  if [ -n "$was_well" ] && [ -z "$now_flag" ]; then
+  if [ -z "$now_flag" ]; then
     why="$(not_quiet)"; [ -z "$why" ] || refuse "$why, or use --now"
     copy_records || refuse "the records can't be copied to $STATE. --now goes on without"
     look || refuse "the Rattle host gives no offer. --now goes on without"
@@ -366,29 +464,26 @@ to_ts() {
   fi
   [ -z "$told" ] || refuse "the script was told to stop"
   say "starting the TypeScript host, which stops the Rattle host"
-  only "$TS" "$RATTLE" || say "WARNING: $TS can't be enabled, so a boot does not start it"
   why=""
-  ctl start "$TS" >/dev/null 2>&1 || why="$TS did not start"
+  bring "$TS" || why="$TS did not start"
   [ -n "$why" ] || wrong "$TS"
-  if [ -n "$why" ] && [ -n "$was_well" ] && [ -z "$now_flag" ]; then
-    trap '' TERM INT; told=""
-    say "$why. Going back to the Rattle host, which was well"
-    only "$RATTLE" "$TS"
-    ctl start "$RATTLE" >/dev/null 2>&1
-    wrong "$RATTLE"
-    if [ -z "$why" ]; then forget; say "went back: the Rattle host runs again"; exit 3; fi
-    say "the Rattle host is not as it was either: $why. Starting the TypeScript host for good"
-    only "$TS" "$RATTLE"
-    ctl start "$TS" >/dev/null 2>&1
-    wrong "$TS"
+  if [ -z "$why" ]; then settle "$TS"; say "done: the TypeScript host runs"; exit 0; fi
+  ! is_up "$TS" || ts_answered=1
+  if [ -n "$ts_answered" ] && [ -n "$now_flag" ]; then
+    settle "$TS"; say "the TypeScript host runs, but $why. Look at it: journalctl --user -u $TS"; exit 4
   fi
-  settle_ts; forget
-  if [ -n "$why" ]; then
-    if is_on "$TS" && answers; then say "the TypeScript host runs, but $why. Look at it: journalctl --user -u $TS"
-    else say "NO HOST ANSWERS: $why. systemd goes on starting $TS. Look at it now: journalctl --user -u $TS"; fi
-    exit 4
+  trap '' TERM INT; told=""
+  first="$why"
+  say "$first. Going back to the Rattle host, which answered"
+  try_again "$RATTLE" 3 "$first"
+  if [ -n "$ts_answered" ]; then
+    first="$why"
+    say "$first. The TypeScript host answered, so it is started again"
+    bring "$TS"; wrong "$TS"
+    ! is_up "$TS" || stays "$TS" "$why" "$first"
+    none_answers "$TS" "$first; $why"
   fi
-  say "done: the TypeScript host runs"
+  none_answers "$RATTLE" "$first; $why"
 }
 
 if [ "$want" = ts ]; then to_ts; else to_rattle; fi
