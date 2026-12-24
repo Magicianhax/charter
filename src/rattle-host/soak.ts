@@ -15,11 +15,16 @@ import { World } from './world.js';
  *
  *     MINUTES=60 node --test --import tsx src/rattle-host/soak.ts
  *
- * `KINDS` picks some of the loads. With `KINDS=ticks,looks,hostile`, which add no lease, it fails too if the host's memory at the end is over 10% more than
- * after 5 minutes. Each job leaves a lease on record for good, so with jobs the memory grows and is only told.
+ * `KINDS` picks some of the loads. Each comes at a constant rate, well below what this program can keep to the end: if it falls behind, that is a failure of the run.
+ *
+ * The rules for the host's memory, with any load: the highest of the last third of the time is at most 10% above the highest of the middle third, and it is never
+ * above 32 MiB. It is looked at each second. Each job leaves a lease on record for good, and that is in these numbers.
  */
 const MINUTES = Number(process.env.MINUTES ?? 60);
-const SETTLED = Math.min(5, MINUTES / 4);
+const MOST_KIB = 32 * 1024;
+/** How many samples are told, and the time between the requests of each load, in milliseconds. */
+const SAMPLES = 12;
+const EVERY = { ticks: 500, looks: 200, hostile: 500 };
 
 test(`a host for ${MINUTES} minutes`, { timeout: (MINUTES + 5) * 60_000 }, async (t) => {
   const seed = Number(process.env.SEED ?? Math.floor(Math.random() * 1e9));
@@ -37,6 +42,16 @@ test(`a host for ${MINUTES} minutes`, { timeout: (MINUTES + 5) * 60_000 }, async
   let isOver = false;
   after(() => { isOver = true; });
   const goes = (): boolean => !isOver && Date.now() < until;
+  /** Does it again and again, each `ms` after the last was due, however long one takes. */
+  const paced = async (what: string, ms: number, f: () => Promise<void>): Promise<void> => {
+    for (let due = Date.now(); goes(); due += ms) {
+      await f();
+      const wait = due + ms - Date.now();
+      if (wait > 0) await sleep(wait);
+      // A Docker that is silent for 8 s may hold up a tick, and that is made up for.
+      if (wait < -30_000) { bad(`${what} fell ${-wait} ms behind`); return; }
+    }
+  };
 
   const homes: string[] = [];
   for (const keys of [0, 1, 2]) {
@@ -50,29 +65,23 @@ test(`a host for ${MINUTES} minutes`, { timeout: (MINUTES + 5) * 60_000 }, async
   let turn: Promise<unknown> = Promise.resolve();
   const pay = (id: string, n: number) => { const mine = turn.then(() => w.tick(id, n)); turn = mine.catch(() => undefined); return mine; };
 
-  const ticks = async (): Promise<void> => {
-    while (goes()) {
-      const id = homes[below(3)]!;
-      const n = next.get(id)!;
-      // Now and then one that comes twice, or too early.
-      const kind = below(20);
-      if (kind === 0) { const { status, json } = await w.ask('GET', `/v1/leases/${id}`); if (status !== 200 || json.lease.paidIntervals !== n) bad(`${id} has ${json.lease?.paidIntervals} of ${n}`); }
-      const said = await pay(id, n).catch((e: unknown) => ({ status: 0, json: String(e) }));
-      if (said.status !== 200 || said.json.paidIntervals !== n + 1 || said.json.duplicate) bad(`tick ${n} of ${id}: ${JSON.stringify(said)}`);
-      else { next.set(id, n + 1); one('ticks'); }
-      await sleep(40);
+  const ticks = (): Promise<void> => paced('ticks', EVERY.ticks, async () => {
+    const id = homes[below(3)]!;
+    const n = next.get(id)!;
+    // Now and then one that comes twice, or too early.
+    const kind = below(20);
+    if (kind === 0) { const { status, json } = await w.ask('GET', `/v1/leases/${id}`); if (status !== 200 || json.lease.paidIntervals !== n) bad(`${id} has ${json.lease?.paidIntervals} of ${n}`); }
+    const said = await pay(id, n).catch((e: unknown) => ({ status: 0, json: String(e) }));
+    if (said.status !== 200 || said.json.paidIntervals !== n + 1 || said.json.duplicate) bad(`tick ${n} of ${id}: ${JSON.stringify(said)}`);
+    else { next.set(id, n + 1); one('ticks'); }
+  });
+  const looks = (): Promise<void> => paced('looks', EVERY.looks, async () => {
+    for (const path of [`/v1/leases/${homes[below(3)]}`, '/v1/offer', '/v1/health']) {
+      const { status } = await w.ask('GET', path).catch(() => ({ status: 0 }));
+      if (status !== 200) bad(`${path}: ${status}`);
+      one('looks');
     }
-  };
-  const looks = async (): Promise<void> => {
-    while (goes()) {
-      for (const path of [`/v1/leases/${homes[below(3)]}`, '/v1/offer', '/v1/health']) {
-        const { status } = await w.ask('GET', path).catch(() => ({ status: 0 }));
-        if (status !== 200) bad(`${path}: ${status}`);
-        one('looks');
-      }
-      await sleep(20);
-    }
-  };
+  });
   const jobs = async (): Promise<void> => {
     while (goes()) {
       await sleep(10_000);
@@ -133,37 +142,43 @@ test(`a host for ${MINUTES} minutes`, { timeout: (MINUTES + 5) * 60_000 }, async
       () => raw(forged('{"index":1}'), true), () => raw(Buffer.from(`POST /v1/leases HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n`)),
       async () => { const all = await Promise.all(Array.from({ length: 40 }, () => raw(Buffer.from('GET /v1/offer HTTP/1.1\r\nHos')))); return all.join(''); },
     ];
-    while (goes()) {
-      const got = await kinds[below(kinds.length)]!();
-      if (/^HTTP\/1\.1 2/m.test(got)) bad(`somebody was let in: ${got.slice(0, 200)}`);
-      one('hostile');
-      await sleep(50);
-    }
+    // Some of them take 20 seconds, and nobody waits for these.
+    const under = new Set<Promise<void>>();
+    await paced('hostile', EVERY.hostile, async () => {
+      const it: Promise<void> = kinds[below(kinds.length)]!().then((got) => {
+        if (/^HTTP\/1\.1 2/m.test(got)) bad(`somebody was let in: ${got.slice(0, 200)}`);
+        one('hostile');
+      }).finally(() => under.delete(it));
+      under.add(it);
+    });
+    await Promise.all(under);
   };
 
-  const samples: Array<{ minute: number; rss: number; threads: number; files: number }> = [];
-  /** The median of 30 looks, a second apart: one alone may fall into a crowd of hostile connections. */
-  const look = async (minute: number): Promise<void> => {
-    const looks: Array<{ rss: number; threads: number; files: number }> = [];
-    for (let n = 0; n < 30; n++) {
+  const began = Date.now();
+  /** The resident memory each second, in KiB. */
+  const memory: Array<{ at: number; rss: number }> = [];
+  let highest = 0;
+  const samples: object[] = [];
+  const watching = async (): Promise<void> => {
+    let before: Record<string, number> = {};
+    for (let n = 1; goes();) {
       const status = readFileSync(`/proc/${pid}/status`, 'utf8');
       const of = (name: string): number => Number(new RegExp(`^${name}:\\s+(\\d+)`, 'm').exec(status)![1]);
-      looks.push({ rss: of('VmRSS'), threads: of('Threads'), files: readdirSync(`/proc/${pid}/fd`).length });
+      memory.push({ at: Date.now() - began, rss: of('VmRSS') });
+      // The kernel's own mark, so that nothing between two looks is missed.
+      highest = of('VmHWM');
+      if (Date.now() - began >= (n * MINUTES * 60_000) / SAMPLES - 2_000) {
+        const part = memory.filter(({ at }) => at >= ((n - 1) * MINUTES * 60_000) / SAMPLES).map(({ rss }) => rss).sort((a, b) => a - b);
+        const since = Object.fromEntries(Object.entries(did).map(([kind, all]) => [kind, all - (before[kind] ?? 0)]));
+        before = { ...did };
+        samples.push({ minute: Math.round((n * MINUTES * 10) / SAMPLES) / 10, lowest: part[0], median: part[part.length >> 1], highest: part.at(-1), everHighest: highest, threads: of('Threads'), files: readdirSync(`/proc/${pid}/fd`).length, leases: w.leases().length, since, wrong: wrong.length });
+        console.log(JSON.stringify(samples.at(-1)));
+        n++;
+      }
       await sleep(1_000);
     }
-    samples.push({ minute, ...looks.sort((a, b) => a.rss - b.rss)[15]! });
   };
-  const began = Date.now();
-  const watching = async (): Promise<void> => {
-    for (let n = 1; goes(); n++) {
-      // The last one ends before the loads do.
-      while (goes() && Date.now() < began + n * SETTLED * 60_000 - 32_000) await sleep(200);
-      if (!goes()) return;
-      await look(Math.round((Date.now() - began) / 6_000) / 10);
-      console.log(JSON.stringify({ ...samples.at(-1), did, wrong: wrong.length }));
-    }
-  };
-  const loads: Record<string, () => Promise<unknown>> = { ticks, looks, jobs, naps, silences, hostile: () => Promise.all([hostile(), hostile(), hostile()]) };
+  const loads: Record<string, () => Promise<unknown>> = { ticks, looks, jobs, naps, silences, hostile };
   const kinds = process.env.KINDS?.split(',') ?? Object.keys(loads);
   await Promise.all([watching(), ...kinds.map((kind) => loads[kind]!())]);
 
@@ -172,8 +187,10 @@ test(`a host for ${MINUTES} minutes`, { timeout: (MINUTES + 5) * 60_000 }, async
   if (w.charged() !== total) bad(`${w.charged()} ticks were charged, and ${total} were taken`);
   for (const it of [...w.wrongDisks(), ...w.town.twice]) bad(it);
   t.diagnostic(`seed ${seed}: ${JSON.stringify(did)}`);
-  for (const it of samples) t.diagnostic(JSON.stringify(it));
+  const third = (n: number): number => Math.max(...memory.filter(({ at }) => Math.min(2, Math.floor((3 * at) / (MINUTES * 60_000))) === n).map(({ rss }) => rss));
+  const [first, middle, last] = [third(0), third(1), third(2)];
+  t.diagnostic(`the highest of each third, in KiB: ${first}, ${middle}, ${last} (${((last / middle - 1) * 100).toFixed(1)}% above the middle one), and ever: ${highest}`);
   assert.deepEqual(wrong, [], w.errors.slice(-3_000));
-  const [first, last] = [samples[0]!, samples.at(-1)!];
-  if (!kinds.includes('jobs')) assert.ok(last.rss <= first.rss * 1.1, `${first.rss} KiB after ${first.minute} minutes, ${last.rss} KiB at the end`);
+  assert.ok(last <= middle * 1.1, `${middle} KiB in the middle third, and ${last} in the last`);
+  assert.ok(highest <= MOST_KIB, `${highest} KiB`);
 });
