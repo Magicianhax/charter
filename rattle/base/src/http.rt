@@ -13,6 +13,9 @@ pub mod client;
 /// The head of a request and of a response: reading it, and writing it.
 pub mod head;
 
+/// A request that is passed on to a port of this machine, and its answer, in pieces.
+pub mod relay;
+
 /// A server: a thread for each connection, with limits on time, size and number.
 pub mod server;
 

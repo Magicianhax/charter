@@ -18,7 +18,7 @@ use super::socket::{Stop, after, read_some, take, take_chunks, take_head, write_
 use crate::base::json::{self, Json};
 
 /// The stack of a connection's thread. The handler runs on it.
-const STACK: usize = 1048576;
+pub const STACK: usize = 1048576;
 
 /// How long, and for how many bytes, a connection that is closing still reads. Closing with bytes unread resets the
 /// connection, and that can destroy an answer which the client has not read.
@@ -90,7 +90,7 @@ impl Answer {
 
 /// Why no request can be taken from a connection.
 #[derive(Clone, Copy)]
-enum Bad {
+pub enum Bad {
     /// The client left or was too slow. It gets no answer.
     Gone,
     Request,
@@ -155,11 +155,11 @@ where
 }
 
 /// One of a number of places, which is free again when this is dropped.
-struct Place(Arc<AtomicUsize>);
+pub struct Place(Arc<AtomicUsize>);
 
 impl Place {
     /// None if all are taken. Only the thread that accepts takes one, so no two take the last.
-    fn take(taken: &Arc<AtomicUsize>, most: usize) -> Option<Place> {
+    pub fn take(taken: &Arc<AtomicUsize>, most: usize) -> Option<Place> {
         if taken.load(Ordering::Relaxed) >= most {
             return None;
         }
@@ -217,6 +217,12 @@ where
 
 // ---- Reading
 
+/// The same for a server of another kind, with the time that the head may take.
+#[unconfined]
+pub fn next_request(stream: &TcpStream, buffer: &mut Vec<u8>, ms: u64) -> Result<Request, Bad> {
+    read_head(stream, buffer, after(ms)?)
+}
+
 /// Takes the head of the next request from `buffer`, and from the connection until it is whole.
 #[unconfined]
 fn read_head(stream: &TcpStream, buffer: &mut Vec<u8>, until: Instant) -> Result<Request, Bad> {
@@ -272,7 +278,7 @@ fn refused(bad: BodyBad) -> Bad {
 }
 
 /// Whether a header of this name has this option, among those that a comma parts. Both are in lower case.
-fn says(headers: &[(String, String)], key: &[u8], option: &[u8]) -> bool {
+pub fn says(headers: &[(String, String)], key: &[u8], option: &[u8]) -> bool {
     for (name, value) in headers {
         if is_called(name.as_bytes(), key) && lists(value.as_bytes(), option) {
             return true;
@@ -309,6 +315,17 @@ fn refuse(stream: &TcpStream, bad: Bad, is_head: bool, limits: Limits) -> Result
 #[unconfined]
 fn send_last(stream: &TcpStream, answer: &Answer, is_head: bool, ms: u64) -> Result<(), Bad> {
     send(stream, answer, is_head, true, ms)?;
+    read_on(stream)
+}
+
+/// Gives the client a while to read the last answer, which was sent.
+#[unconfined]
+pub fn linger(stream: &TcpStream) {
+    let _ = read_on(stream);
+}
+
+#[unconfined]
+fn read_on(stream: &TcpStream) -> Result<(), Bad> {
     if stream.shutdown(Shutdown::Write).is_err() {
         return Ok(());
     }
