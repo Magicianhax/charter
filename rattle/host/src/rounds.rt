@@ -523,6 +523,13 @@ enum Work {
     AfterWake,
 }
 
+fn is_stopping(l: &Lease) -> bool {
+    match &l.sleep {
+        Some(it) => matches!(it.phase, Phase::Stopping),
+        None => false,
+    }
+}
+
 /// Has a thread do this. The caller has taken the lease, and the thread lets it go. If there is no thread, the next round finds it as it was, and the box of a lease that is
 /// closed on the list of those that go.
 #[unconfined]
@@ -535,8 +542,17 @@ fn at_box(host: &Arc<Host>, id: &str, work: Work) {
         let id = of.as_str();
         match work {
             Work::Closed(lease) => other.clear_closed(&lease),
-            Work::Sleep => turn_sleep(&other, id, false, if other.stop(id) { Turn::Asleep } else { Turn::Again }),
-            Work::AfterWake => clear_after_wake(&other, id),
+            // Read again, now that the lease is taken: it may have been woken since.
+            Work::Sleep => {
+                if other.records.with(|r| r.lease(id).map(is_stopping).unwrap_or(false)) {
+                    turn_sleep(&other, id, false, if other.stop(id) { Turn::Asleep } else { Turn::Again });
+                }
+            }
+            Work::AfterWake => {
+                if other.records.with(|r| r.lease(id).map(box_left).unwrap_or(false)) {
+                    clear_after_wake(&other, id);
+                }
+            }
         }
         other.let_go(id);
     });
@@ -546,7 +562,7 @@ fn at_box(host: &Arc<Host>, id: &str, work: Work) {
     }
 }
 
-/// Closes a lease, and has a thread remove its box. Whoever is at its box now sees that the lease is over, and removes it.
+/// Closes a lease, and has a thread remove its box. If somebody is at its box now, it goes right after that: they may have looked at the lease before it was over.
 #[unconfined]
 fn close<F: FnOnce(&mut Lease) -> bool + Unconditional + Drop>(host: &Arc<Host>, id: &str, reason: CloseReason, judge: F) {
     let is_mine = host.take(id);
@@ -555,6 +571,8 @@ fn close<F: FnOnce(&mut Lease) -> bool + Unconditional + Drop>(host: &Arc<Host>,
             about(id, "closed: ", reason_name(reason));
             if is_mine {
                 at_box(host, id, Work::Closed(closed));
+            } else {
+                host.leave(id, STOP_AGAIN_MS);
             }
         }
         Err(_) => {

@@ -117,30 +117,36 @@ test('side by side', { skip, concurrency: true, timeout: 400_000 }, async (t) =>
       writeFileSync(join(w.dataDir, 'leases.json'), JSON.stringify([w.lease(a), { ...w.lease(a), id: over, homeId: 'c'.repeat(16), state: 'closed', closedReason: 'missed_tick' }]));
       w.town.reboot();
       plantBox(w.town, over, false);
-      // The start of A gets no answer, so its box goes, and goes once more after 60 s. That is also when A is tried again.
-      let failedAt = 0;
-      w.town.before = (it) => {
-        if (failedAt || !it.path.endsWith(`${box(a)}/start`)) return undefined;
-        failedAt = Date.now();
-        return { text: '' };
-      };
-      // The box that is over does not go at the start. The next removal of it ends without success right in time for the one after, 5 s later, to come in
-      // the same round as A's. That one hangs until A is back.
-      let tries = 0;
+      // At the start neither goes, first the one that is over and 5 ms later A's, so 5 s later one round tries both again, in that order. The first of these
+      // hangs. If a round fell between the two, which is seen by the time, the host starts again.
+      const failed = new Map<string, number>();
+      let isHanging = false;
       let go!: () => void;
       const held = new Promise<void>((resolve) => { go = resolve; });
       w.town.hook = async (call, name) => {
-        if (call !== 'remove' || name !== box(over)) return undefined;
-        tries++;
-        if (tries === 2) await sleep(failedAt + 55_050 - Date.now());
-        if (tries < 3) return 'device or resource busy';
-        await held;
-        return undefined;
+        if (call !== 'remove' || isHanging) return undefined;
+        const last = failed.get(box(a));
+        if (name === box(over) && last && Date.now() > last + 5_050) {
+          isHanging = true;
+          await held;
+          return undefined;
+        }
+        if (name === box(a)) {
+          await w.until('the other one failed', () => failed.has(box(over)));
+          await sleep(5);
+        }
+        if (!failed.has(name)) failed.set(name, Date.now());
+        return 'device or resource busy';
       };
-      await w.start('ours');
-      assert.deepEqual([w.town.names(true), failedAt > 0], [[], true]);
+      for (let n = 0; n < 5 && !isHanging; n++) {
+        await w.kill();
+        failed.clear();
+        await w.start('ours');
+        await w.until('one round tried both, or not', () => isHanging || Date.now() > failed.get(box(a))! + 6_500);
+      }
+      assert.ok(isHanging);
+      // A is tried again a minute after the start.
       await w.until('A is back', () => w.lease(a).restarts === 1, 75_000);
-      assert.equal(tries, 3, 'the other removal hangs');
       w.town.calls.length = 0;
       go();
       await w.until('the other box is gone', () => !w.town.names().includes(box(over)));

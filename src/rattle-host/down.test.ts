@@ -229,6 +229,26 @@ test('Docker hangs on one removal: other homes sleep and wake, and a lease that 
   assert.equal(hanging, 1);
 });
 
+test('the paid time of a home ends while Docker is asked whether its box runs: the box goes all the same', { skip, timeout: 60_000 }, async (t) => {
+  const w = await World.make(t, LONG);
+  await w.start('ours');
+  const a = await paidHome(w, 0);
+  await w.kill();
+  writeFileSync(join(w.dataDir, 'leases.json'), JSON.stringify(w.leases().map((l): Lease => ({ ...l, paidThrough: Date.now() + 6_000 }))));
+  let looks = 0;
+  w.town.before = async (it) => {
+    if (it.method !== 'GET' || !it.path.endsWith(`${box(a)}/json`)) return undefined;
+    // The start can't be told, so it is asked again. That answer takes until the lease is closed, and says that the box runs.
+    if (++looks === 1) return { status: 500, json: { message: 'no' } };
+    if (looks === 2) await w.until('A is closed', () => w.lease(a).state === 'closed', 30_000);
+    return undefined;
+  };
+  await w.start('ours');
+  await w.until('it is closed while Docker is asked', () => looks >= 2 && w.lease(a).state === 'closed', 30_000);
+  assert.equal(w.lease(a).closedReason, 'missed_tick');
+  await w.until('its box is gone', () => w.town.names().length === 0, 12_000);
+});
+
 test('a world with another Docker than the stand-in does not start the TypeScript host', { skip, timeout: 20_000 }, async (t) => {
   const w = await World.make(t, {}, { socket: '/nowhere.test.sock' });
   await assert.rejects(w.launch('theirs'), /stand-in for Docker only/);
