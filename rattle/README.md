@@ -492,14 +492,15 @@ short numbers takes many times its length. 64 MiB of the line `1` took 1,600 MiB
 
 ## charter-host
 
-The host in Rattle. **Nothing runs it yet**: the host that runs is `src/host/main.ts`. It reads the same env file, so that one can take the place of the other, and
+The host in Rattle. **No server runs it yet**: the host that runs is `src/host/main.ts`, and `docs/ops.md`, "Switching a server to the Rattle host", says how one is switched. It reads the same env file, so that one can take the place of the other, and
 the same `leases.json` and `homes.json`. It has every route that the door uses, takes the door's payments, and keeps leases, boxes and homes by itself. It has no web names for
-homes yet (`CHARTER_HOME_WEB_DOMAIN`), and does not collect what it charged: that is `charter-host collect`, in TypeScript, which has the claim key. Only one host may run on a data folder.
+homes yet (`CHARTER_HOME_WEB_DOMAIN`), and does not collect what it charged: that is `charter-host collect`, in TypeScript, which has the claim key. Only one host may run on a data folder. **The program does not check that**: its unit takes a lock on the folder first.
 
 | Command | What it does |
 |---|---|
 | `charter-host run` | Serves on 127.0.0.1 at `CHARTER_HOST_PORT`. It exits with 1 when a setting is wrong, and names it, or when the channel records can't be made ready |
 | `charter-host run` with `--test-door <address>`, `--test-docker <socket>`, `--test-times <wait> <held> <abandoned>`, `--test-gib <bytes>`, `--test-every <door> <sweep>` | For tests: the door's address is given, so the host neither asks for it nor registers; Docker is at another socket, whose name has to end with `.test.sock`; other times for the locks on channel records; a GiB of a disk has fewer bytes; and how often the door's address is read and old homes are removed, in milliseconds. **Each is refused unless the name in `CHARTER_HOST_URL` ends with `.example`**, which nobody can have, so no host that a door can reach runs like this |
+| `charter-host check [data folder]` | Reads the settings, or the records in a folder, by the same functions as `run`, and says how many there are of what, or why `run` would stop. It writes nothing, and takes no lock and no socket. Nothing it says is a renter's |
 | `charter-host ask --test-docker <socket>` | The same Docker for `ask` |
 | `charter-host ask [data folder [wait held abandoned]]` | Answers questions, below. Without `--test-docker` it opens no socket. The three are times of a lock in milliseconds, in place of 5000, 45000 and 60000 |
 
@@ -728,7 +729,8 @@ the three of leases above, that they call.
 - **A lease that is not up is sold no more time.** While it waits, and until Docker has answered since the start, each tick of it gets 503 with `not_up`, before anything is said of money (no 402), and again right before the tick
   would be counted. Nobody is charged, so the door books no loss, and the same tick is good once the home is up. Waiting never closes a lease. Its paid time runs on, and when that is over the lease ends like any other
   (`missed_tick`), with its disk kept.
-- **A box goes only after the records say so.** If a close can't be saved, the box stays and the close is tried again: each second at the end of the paid time, else every 5 seconds, and in that case the lease counts as not up.
+- **A box goes only after the records say so.** If a close can't be saved, the box stays and the close is tried again: each second at the end of the paid time, else every 5 seconds, and in that case the lease counts as not up. If it has to be closed because its first tick was not charged,
+  that holds while it sleeps too, and nothing that Docker says meanwhile takes it off the list.
 - **The thread of the rounds never waits for Docker.** Whatever asks Docker has a thread of its own, so one call that hangs, for up to 2 minutes, does not keep the rounds from the other homes.
 - **No lease is judged by a Docker that does not answer.** Only its words `No such container` say that a box is gone.
 - **Order of locks**: `homes`, `telling` (for the file that tells a box its paid time), `tries`, `records`, then the small lists. None is held while Docker, the door or the facilitator is asked, but that `homes` works on one home at a time.

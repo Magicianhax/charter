@@ -1,4 +1,4 @@
-//! charter-host: the host in Rattle. Nothing runs it yet. The host that runs is src/host/main.ts, and this one is made to take its place, on
+//! charter-host: the host in Rattle. No server runs it yet. The host that runs is src/host/main.ts, and this one is made to take its place, on
 //! the same folder.
 //!
 //!     charter-host run
@@ -6,6 +6,10 @@
 //! Sees to what an earlier host left, serves on 127.0.0.1, at `CHARTER_HOST_PORT`, and registers with the door, until it is stopped. Its settings are
 //! variables (config.rt). It exits with 1 when one is wrong, which it names, when a file of its records can't be read, when Docker is of another
 //! version, or when it can't listen.
+//!
+//!     charter-host check [data folder]
+//!
+//! Reads the settings, or the records in a folder, as `run` does, and says whether it can and how many there are (check.rt).
 //!
 //!     charter-host ask [data folder [wait held abandoned]]
 //!
@@ -59,6 +63,9 @@ mod ask;
 /// The channel records, on disk.
 mod channels;
 
+/// `charter-host check`.
+mod check;
+
 /// The settings.
 mod config;
 
@@ -108,7 +115,7 @@ use base::http::head::Request;
 use base::http::server::{Answer, Limits, serve};
 use base::json::get;
 use base::signer::{Address, checksummed, parse_address};
-use channels::{Place, Times};
+use channels::{Place, Record, Times};
 use config::Config;
 use docker::DockerBad;
 use homes::Homes;
@@ -127,7 +134,7 @@ pub enum Credited {
     UntilBig,
 }
 
-const USAGE: &str = "usage: charter-host run [--test-docker <socket>] [--test-door <address>] [--test-times <wait> <held> <abandoned>] [--test-gib <bytes>] [--test-every <door> <sweep>] | ask [--test-docker <socket>] [data folder [wait held abandoned]]\n";
+const USAGE: &str = "usage: charter-host run [--test-docker <socket>] [--test-door <address>] [--test-times <wait> <held> <abandoned>] [--test-gib <bytes>] [--test-every <door> <sweep>] | check [data folder] | ask [--test-docker <socket>] [data folder [wait held abandoned]]\n";
 
 /// How long the host waits at start for Docker to say its version.
 const VERSION_MS: u64 = 5000;
@@ -142,6 +149,8 @@ const SWEEP_MS: u64 = 3600000;
 #[derive(Drop)]
 enum Command {
     Run(Tests),
+    /// The folder.
+    Check(Option<String>),
     /// The data folder, and the socket.
     Ask(Option<Place>, Option<String>),
 }
@@ -161,6 +170,15 @@ fn read_arguments() -> Option<Command> {
     let mut arguments = env::args();
     let _ = arguments.next_bytes()?;
     let name = arguments.next_bytes()?;
+    if name == b"check" {
+        return match arguments.next_bytes() {
+            None => Some(Command::Check(None)),
+            Some(folder) => match str::from_utf8(folder) {
+                Ok(folder) if !folder.starts_with("--") && arguments.next_bytes().is_none() => Some(Command::Check(Some(folder.to_string()))),
+                _ => None,
+            },
+        };
+    }
     let is_run = name == b"run";
     if !is_run && name != b"ask" {
         return None;
@@ -213,7 +231,7 @@ fn milliseconds(text: &[u8]) -> Option<u64> {
 }
 
 /// The variables, with U+FFFD for what is not UTF-8. `config::read` refuses that where it matters.
-fn variables() -> Vec<(String, String)> {
+pub fn variables() -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for (name, value) in env::vars_os() {
         out.push((name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()));
@@ -362,10 +380,7 @@ fn check_claim_address(place: &Place, claim: &Address) -> Result<(), String> {
     let Ok(all) = channels::list(place) else { return Err("can't read the channel records in CHARTER_DATA_DIR".to_string()); };
     for (id, record) in all {
         let Some(record) = record else { continue; };
-        let named = match get(&record.whole, "channelConfig") {
-            Some(config) => payment::text(config, "receiverAuthorizer").unwrap_or("nobody"),
-            None => "nobody",
-        };
+        let named = claim_of(&record);
         if parse_address(named) != Some(*claim) {
             let mut why = "the record of channel ".to_string();
             why.push_str(payment::write_id(&id).as_str());
@@ -377,6 +392,14 @@ fn check_claim_address(place: &Place, claim: &Address) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Who collects on this channel, as its record says it.
+pub fn claim_of(record: &Record) -> &str {
+    match get(&record.whole, "channelConfig") {
+        Some(config) => payment::text(config, "receiverAuthorizer").unwrap_or("nobody"),
+        None => "nobody",
+    }
 }
 
 /// Gets the channel records ready, before anybody is answered: a reservation there is of a host that has ended. From then on abandoned
@@ -455,6 +478,7 @@ fn main() -> u8 {
             Some(path) => Some(path.as_str()),
             None => None,
         }),
+        Some(Command::Check(folder)) => check::check(folder),
         Some(Command::Run(tests)) => {
             let mut line = "charter-host: ".to_string();
             line.push_str(run(tests).as_str());
