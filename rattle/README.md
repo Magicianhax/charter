@@ -772,8 +772,10 @@ the tick gets through, and keys whose open was cut off can open again. After thi
 `leases.json` and `homes.json` have the form that `LeaseStore` and `HomeStore` give them, and either host reads what the other wrote. Members
 that this host does not know are kept, at every level, and come after those that it knows. When a home falls asleep or wakes its
 `sleep` is made anew, by either host, and only then do such members of it go. `Records` in `records.rt` reads both files once, at
-start, and keeps them behind one lock. A change works on a copy, writes the files, and only then puts the copy in the place of what readers see, all
-under the lock. If the leases can't be written after the homes were, the homes are put back.
+start, and keeps them behind one lock. A change works on the records themselves, notes what each step replaces, and writes the files, all under the lock. If
+it is declined or can't be written, what it replaced is put back before the lock is let go, so nobody sees a change that was not saved. If the leases
+can't be written after the homes were, homes.json is put back too. No change copies all of the records: leases are kept for good, and each thread that made
+such a copy kept memory for it (`memory.test.ts`).
 
 A file that is not there is empty. One that can't be read, or is not JSON, not a list, or has a record that is no object, stops the host at start
 with the reason, and is left as it is. A second record with the same id takes the place of the first. All this is as in TypeScript, but for these:
