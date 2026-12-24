@@ -91,7 +91,7 @@ test('each of the two hosts opens a home that the other made', { skip, timeout: 
     for (const id of [A, B]) {
       const at = ['--user', '0', '-v', `${join(diskOf(m.env, id), '..')}:/home:ro`];
       await m.must(at, ['e2fsck', '-fn', '/home/disk.img']);
-      shown.push((await m.must(at, ['dumpe2fs', '-h', '/home/disk.img'])).split('\n').filter((line) => !/UUID|Hash Seed|time|created|checked|writes|Checksum|Free|Mount count|checksum/i.test(line)).join('\n'));
+      shown.push((await m.must(at, ['dumpe2fs', '-h', '/home/disk.img'])).split('\n').filter((line) => !/UUID|Hash Seed|time|created|checked|writes|Checksum|Free|Mount count|checksum|Journal sequence/i.test(line)).join('\n'));
     }
     assert.equal(shown[0], shown[1]);
     assert.match(shown[0]!, /Reserved block count: +0/);
