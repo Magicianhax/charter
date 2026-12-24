@@ -117,8 +117,8 @@ owed 7000 7000; well 'collected'; NOW=""
 echo '{' > "$CH"; alerts 'a channel record that is damaged' vouchers 1 "can't be read"; owed 1 1; well 'and that is over'
 touch "$SCRATCH/vanish"; well 'a channel record that is removed while it is read is not a damaged one'; rm "$SCRATCH/vanish"
 
-truncate -s 16777217 "$DATA/leases.json"; alerts 'over 16 MiB of leases' records 1 'leases.json has 16 MiB'
-truncate -s 16777216 "$DATA/leases.json"; well '16 MiB is not over it'
+truncate -s 2097153 "$DATA/leases.json"; alerts 'over 2 MiB of leases' records 1 'leases.json has 2 MiB. Over 8 no lease is opened'
+truncate -s 2097152 "$DATA/leases.json"; well '2 MiB is not over it'
 rm "$SCRATCH/images/charter-disk"; alerts 'charter-disk is gone' images 1 'charter-disk'
 HOMES=0; well 'a host without homes needs none'; HOMES=1
 touch "$SCRATCH/images/charter-disk"; well 'and it is there'

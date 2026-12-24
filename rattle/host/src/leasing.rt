@@ -13,8 +13,8 @@ use crate::base::sha256::hex;
 use crate::boxes::{self, BoxCode, are_whole_keys, code_name, home_id_of};
 use crate::config::{LARGEST, digits};
 use crate::homes::NO_PORT;
-use crate::host::{Host, Needs, Pending, about};
-use crate::lease::{Access, CloseReason, Job, Lease, Refused, State, Tick, arg, is_home, is_home_image, is_live, new_lease, on_booted, on_tick};
+use crate::host::{Host, Needs, Pending, about, log};
+use crate::lease::{Access, CloseReason, Job, Lease, Refused, State, Tick, arg, forget_args, is_home, is_home_image, is_live, new_lease, on_booted, on_tick};
 use crate::offer::{add, number};
 use crate::records::Unsaved;
 use crate::shapes::{lease_json, reason_name};
@@ -99,6 +99,13 @@ pub fn open(host: &Host, said: &Json, now: u64) -> Answer {
             return bad_request();
         }
     }
+    if let Some(length) = host.records.too_long() {
+        let mut why = "an open is refused: leases.json has ".to_string();
+        why.push_str((length / 1048576).to_string().as_str());
+        why.push_str(" MiB");
+        log(why.as_str());
+        return Answer::error(503, "records_full");
+    }
     let c = &host.c;
     let Some(id) = new_id() else { return internal(); };
     let id = id.as_str();
@@ -109,6 +116,7 @@ pub fn open(host: &Host, said: &Json, now: u64) -> Answer {
         if let Some(reason) = refused {
             lease.state = State::Closed;
             lease.closed_reason = Some(reason);
+            forget_args(&mut lease);
         }
         r.put_lease(lease);
         Ok(refused)
@@ -355,6 +363,7 @@ fn end_unpaid(host: &Host, id: &str, index: u64, reason: CloseReason) -> Undone 
                         l.paid_through = None;
                         l.state = State::Closed;
                         l.closed_reason = Some(reason);
+                        forget_args(l);
                         return Ok(Some(l.clone()));
                     }
                     if without_interval(l, interval) { Ok(None) } else { Err(()) }

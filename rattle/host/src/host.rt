@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::docker;
 use crate::homes::{self, Homes};
 use crate::kept::mark_paid_closed;
-use crate::lease::{CloseReason, Lease, State, is_home, is_live};
+use crate::lease::{CloseReason, Lease, State, forget_args, is_home, is_live};
 use crate::records::{Contents, Records, Unsaved};
 use crate::shapes::reason_name;
 use crate::sleep::asleep;
@@ -577,6 +577,9 @@ impl Host {
             }
             l.state = State::Closed;
             l.closed_reason = Some(reason);
+            if l.paid_intervals == 0 {
+                forget_args(l);
+            }
             let closed = l.clone();
             if let Some(home_id) = &closed.home_id {
                 if closed.paid_intervals > 0 && !is_home_held(r.leases(), home_id.as_str(), Some(lease_id)) {

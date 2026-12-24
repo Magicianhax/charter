@@ -1962,7 +1962,7 @@ It names leases, homes and channels by 8 characters, since the whole id is the o
 | `host-rattle-locks` | A lock of a channel record was removed, so a program died while it had it | Nothing, if it comes once after a crash or a kill. Otherwise the log of both |
 | `host-rattle-log` | The log can't be read, so the last three are not known | `journalctl --user -u charter-host-rattle` as `charter` |
 | `host-rattle-vouchers` | A voucher was not collected for 26 hours, where the collector takes one after a day; or a channel record can't be read | `charter-host x402 status` with the env, then `charter-host x402 claim` |
-| `host-rattle-records` | `leases.json` or `homes.json` is over 16 MiB. Over 64 MiB nothing can be opened or paid | With the host stopped, take out the closed leases that were never paid, and only those: "To make `leases.json` smaller" in "Home disks of the host in Rattle", above |
+| `host-rattle-records` | `leases.json` or `homes.json` is over 2 MiB. While `leases.json` is over 8 MiB each open gets 503 `records_full`, and what is open goes on. Over 64 MiB nothing can be paid either. If a stranger fills it with opens, as many as the door lets through (30 an hour), 8 MiB are about 40 days, and 30 of them come after this alert | With the host stopped, take out the closed leases that were never paid, and only those: "To make `leases.json` smaller" in "Home disks of the host in Rattle", above |
 | `host-rattle-images` | `charter-disk` or an allowed image is gone, or Docker does not answer | `bash deploy/host/install-host.sh images` |
 
 ## The Rattle host

@@ -26,8 +26,11 @@ use crate::kept::HomeRecord;
 use crate::lease::Lease;
 use crate::shapes::{Record, whole_pairs};
 
-/// A file over this is warned of: 16 MiB. `store` writes none over 64 MiB, and then no lease could be opened or paid.
-const LARGE: usize = 16777216;
+/// A file over this is warned of: 2 MiB.
+const LARGE: usize = 2097152;
+/// While leases.json is over this no lease is opened: 8 MiB. `store` writes none over 64 MiB, so ticks and closes always have room. A start with 8 MiB of
+/// small records takes 130 MiB, and a change under a tenth of a second.
+const FULL: usize = 8388608;
 /// How much longer than the last text the next may be before it is copied.
 const MORE: usize = 1024;
 /// Between two warnings.
@@ -265,7 +268,13 @@ impl Records {
         Ok(given)
     }
 
-    /// A line for the log and the alerts while a file is over 16 MiB, at most once a day.
+    /// The bytes of leases.json if they are too many for another lease.
+    pub fn too_long(&self) -> Option<usize> {
+        let held = self.held.lock();
+        if held.leases.length > FULL { Some(held.leases.length) } else { None }
+    }
+
+    /// A line for the log while a file is over 2 MiB, at most once a day.
     pub fn warning(&self, now: u64) -> Option<String> {
         let mut held = self.held.lock();
         let homes = match &held.homes {
@@ -285,7 +294,7 @@ impl Records {
         let mut line = name.to_string();
         line.push_str(" has ");
         line.push_str((length / 1048576).to_string().as_str());
-        line.push_str(" MiB. Over 64 MiB it can't be written, and then no lease can be opened or paid");
+        line.push_str(" MiB. Over 8 MiB no lease is opened, and over 64 MiB none can be paid");
         Some(line)
     }
 }

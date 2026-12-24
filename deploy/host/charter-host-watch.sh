@@ -15,7 +15,7 @@
 #   host-rattle-locks       in that time a lock on a channel record was removed, or could not be: a program died, or is very slow. At once
 #   host-rattle-log         the log can't be read, so the last three are not known (3)
 #   host-rattle-vouchers    a voucher is uncollected for 26 hours (the collector takes one after a day), or a channel record can't be read. At once
-#   host-rattle-records     leases.json or homes.json is over 16 MiB. Over 64 no lease can be opened or paid
+#   host-rattle-records     leases.json or homes.json is over 2 MiB. Over 8 no lease is opened, over 64 none can be paid
 #   host-rattle-images      charter-disk or an allowed image is gone: the host pulls none. Or Docker does not answer (4)
 # Of the id of a lease, a home or a channel it says 8 characters, as the id is the only key to a lease.
 # --alert sends each key through charter-alert.sh. --watch does that every WATCH_SECONDS (15), for charter-host-watch.service.
@@ -122,9 +122,9 @@ report vouchers "Charter host: vouchers" 1 "$why" "no voucher waits for 26 hours
 why=""
 for name in leases.json homes.json; do
   size="$(stat -c %s "$DATA/$name" 2>/dev/null || echo 0)"
-  [ "$size" -le 16777216 ] || why="${why:+$why; }$name has $(( size / 1048576 )) MiB. Over 64 no lease can be opened or paid"
+  [ "$size" -le 2097152 ] || why="${why:+$why; }$name has $(( size / 1048576 )) MiB. Over 8 no lease is opened, and over 64 none can be paid"
 done
-report records "Charter host: size of the records" 1 "$why" "the records are under 16 MiB"
+report records "Charter host: size of the records" 1 "$why" "the records are under 2 MiB"
 
 if ! docker version -f '{{.Server.Version}}' >/dev/null 2>&1; then
   report images "Charter host: images" 4 "Docker does not answer"

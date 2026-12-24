@@ -435,22 +435,22 @@ test('any other text that JSON.parse takes: one that the host in TypeScript can 
   }
 });
 
-test('over 16 MiB warns, once a day', { skip }, async (t) => {
+test('over 2 MiB warns, once a day', { skip }, async (t) => {
   const dir = folder(t);
-  const line = (name: string, mib: number): string => `${name} has ${mib} MiB. Over 64 MiB it can't be written, and then no lease can be opened or paid`;
+  const line = (name: string, mib: number): string => `${name} has ${mib} MiB. Over 8 MiB no lease is opened, and over 64 MiB none can be paid`;
   // The text of a lease with a member of this many bytes, to come to a length exactly.
   const file = (length: number): string => {
     const empty = JSON.stringify([{ ...LEASE, later: '' }]).length;
     return JSON.stringify([{ ...LEASE, later: 'x'.repeat(length - empty) }]);
   };
   const warnings = [['warning', NOW], ['warning', NOW + 1], ['warning', NOW + DAY - 1], ['warning', NOW + DAY], ['warning', NOW + DAY + 1]];
-  writeFileSync(join(dir, 'leases.json'), file(16 * 1024 * 1024));
+  writeFileSync(join(dir, 'leases.json'), file(2 * 1024 * 1024));
   assert.deepEqual(await records(dir, warnings), [null, null, null, null, null]);
-  writeFileSync(join(dir, 'leases.json'), file(16 * 1024 * 1024 + 1));
-  assert.deepEqual(await records(dir, warnings), [line('leases.json', 16), null, null, line('leases.json', 16), null]);
+  writeFileSync(join(dir, 'leases.json'), file(2 * 1024 * 1024 + 1));
+  assert.deepEqual(await records(dir, warnings), [line('leases.json', 2), null, null, line('leases.json', 2), null]);
   // By a change of the host itself.
-  writeFileSync(join(dir, 'leases.json'), file(16 * 1024 * 1024 - 100));
-  assert.deepEqual(await records(dir, [['warning', NOW], ['putLease', OTHER], ['warning', NOW], ['warning', NOW + 1]]), [null, 'ok', line('leases.json', 16), null]);
+  writeFileSync(join(dir, 'leases.json'), file(2 * 1024 * 1024 - 100));
+  assert.deepEqual(await records(dir, [['warning', NOW], ['putLease', OTHER], ['warning', NOW], ['warning', NOW + 1]]), [null, 'ok', line('leases.json', 2), null]);
   rmSync(join(dir, 'leases.json'));
   writeFileSync(join(dir, 'homes.json'), JSON.stringify([{ ...HOME, later: 'x'.repeat(17 * 1024 * 1024) }]));
   assert.deepEqual(await records(dir, warnings), [line('homes.json', 17), null, null, line('homes.json', 17), null]);

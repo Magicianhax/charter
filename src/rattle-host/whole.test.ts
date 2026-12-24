@@ -183,6 +183,10 @@ test('one script to both hosts: answers, records and calls to Docker', { skip, t
   assert.deepEqual(ours.steps.map(([about]) => about), theirs.steps.map(([about]) => about));
   // The clocks of two scripts go apart by as much as one is slower, and a home that sleeps stretches that by 12.
   for (const [i, [about, said]] of theirs.steps.entries()) alike(ours.steps[i]![1], said, 60_000, about);
+  // A listed difference: the job of a lease that nobody paid for goes from the record here.
+  const unpaid = theirs.leases.filter((l) => l.state === 'closed' && l.paidIntervals === 0);
+  assert.ok(unpaid.length >= 4, `${unpaid.length} closed with nothing paid`);
+  for (const l of unpaid) l.job.args = {};
   // How often each home was paid for depends on the clock too.
   const still = (all: any[]) => all.map(({ paidIntervals, paidThrough, paidMs, ...rest }) => { void paidIntervals; void paidThrough; void paidMs; return rest; });
   alike(still(ours.leases), still(theirs.leases), 60_000, 'leases.json');
@@ -419,4 +423,90 @@ test('more jobs than the host waits for at once: each is seen to end', { skip, t
   await w.until('the last eight are done', () => ids.slice(32).every((id) => w.lease(id).state === 'done'), 40_000);
   assert.ok(w.town.mostWaits <= 32, `${w.town.mostWaits} waits at once`);
   assert.ok(ids.slice(0, 32).every((id) => w.lease(id).state === 'running'));
+});
+
+test('the record of a refused or never paid lease stays without its job, and the TypeScript host goes on with the file', { skip, timeout: 60_000 }, async (t) => {
+  const w = await World.make(t, { ...HOUR, CHARTER_MAX_LEASES: '2', CHARTER_MAX_HOMES: '2' });
+  await w.start('ours');
+  const kept = await withHome(w, 0);
+  const id = async (job: unknown, reason?: string): Promise<string> => {
+    const { status, json } = await w.open(job);
+    assert.deepEqual([status, json.state, json.closedReason], [200, reason ? 'closed' : 'awaiting_first_tick', reason]);
+    return json.leaseId as string;
+  };
+  const args = (it: string): object => w.lease(it).job.args;
+  const large = python('x'.repeat(8_000));
+  // Refused: no place, a home that is in use, and a box that Docker does not make.
+  const waits = await id(homeJob(KEYS[1]!));
+  const busy = await id(large, 'busy');
+  const used = await id(homeJob(KEYS[0]!), 'home_in_use');
+  // The first tick never comes.
+  assert.notDeepEqual(args(waits), {});
+  await w.kill();
+  writeFileSync(join(w.dataDir, 'leases.json'), JSON.stringify(w.leases().map((l) => (l.id === waits ? { ...l, createdAt: l.createdAt - 1e7, bootedAt: l.bootedAt! - 1e7 } : l))));
+  await w.start('ours');
+  await w.until('the one that was never paid is closed', () => w.lease(waits).state === 'closed');
+  const broken = await id({ image: 'charter-job-nope', args: { SCRIPT: 'x' } }, 'boot_failed');
+  const jobs = [[waits, 'charter-home'], [busy, 'charter-job-python'], [used, 'charter-home'], [broken, 'charter-job-nope']] as const;
+  const check = (): void => { for (const [it, image] of jobs) assert.deepEqual([w.lease(it).state, w.lease(it).paidIntervals, w.lease(it).job], ['closed', 0, { image, args: {} }]); };
+  check();
+  assert.deepEqual(args(kept), homeJob(KEYS[0]!).args);
+  const before = await Promise.all(jobs.map(async ([it]) => (await w.ask('GET', `/v1/leases/${it}`)).json));
+  await w.kill();
+
+  // Back to the TypeScript host, and then here again: status, a tick, and the same keys once more.
+  for (const kind of KINDS) {
+    await w.start(kind);
+    check();
+    assert.deepEqual(await Promise.all(jobs.map(async ([it]) => (await w.ask('GET', `/v1/leases/${it}`)).json)), before, kind);
+    assert.equal((await w.tick(kept, w.lease(kept).paidIntervals)).status, 200, kind);
+    assert.equal((await w.tick(busy, 0)).status, 409, kind);
+    const again = await id(homeJob(KEYS[1]!));
+    // A lease that lives needs its job.
+    assert.deepEqual(args(again), homeJob(KEYS[1]!).args, kind);
+    await w.kill();
+    // As if its first tick had not come, so that the place is free for the next round.
+    writeFileSync(join(w.dataDir, 'leases.json'), JSON.stringify(w.leases().map((l) => (l.id === again ? { ...l, createdAt: l.createdAt - 1e7, bootedAt: l.bootedAt! - 1e7 } : l))));
+    await w.start(kind);
+    await w.until('it is closed', () => w.lease(again).state === 'closed');
+    await w.kill();
+  }
+});
+
+test('over 8 MiB of leases no lease is opened, while ticks, a sleep and a close go on', { skip, timeout: 120_000 }, async (t) => {
+  const w = await World.make(t, { CHARTER_INTERVAL_SECONDS: '30', CHARTER_MAX_LEASES: '5', CHARTER_MAX_HOMES: '3' });
+  await w.start('ours');
+  const [a, b] = [await withHome(w, 0), await withHome(w, 1)];
+  await w.until('both homes have their address', () => w.lease(a).access && w.lease(b).access);
+  await w.kill();
+  const LIMIT = 8 * 1024 * 1024;
+  const size = (): number => readFileSync(join(w.dataDir, 'leases.json')).length;
+  // Old leases, and one whose member that nobody knows fills the file up to 1,000 bytes under the limit.
+  const old = { ...w.lease(a), state: 'closed', closedReason: 'busy', paidIntervals: 0, homeId: undefined, access: undefined, job: { image: 'charter-job-python', args: {} } };
+  const live = w.leases();
+  const text = (fill: number): string => JSON.stringify([...Array.from({ length: 5_000 }, (_, i) => ({ ...old, id: i.toString(16).padStart(32, '0') })), { ...old, id: 'e'.repeat(32), later: 'x'.repeat(fill) }, ...live]);
+  writeFileSync(join(w.dataDir, 'leases.json'), text(LIMIT - 1_000 - Buffer.byteLength(text(0))));
+  await w.start('ours');
+  assert.ok(size() < LIMIT);
+  const last = await w.open(python('y'.repeat(2_000)));
+  assert.deepEqual([last.status, last.json.state], [200, 'awaiting_first_tick']);
+  assert.ok(size() > LIMIT);
+  const count = w.leases().length;
+  for (const job of [python(), homeJob(KEYS[2]!)]) {
+    const { status, json } = await w.open(job);
+    assert.deepEqual([status, json], [503, { error: 'records_full' }]);
+  }
+  // One that is no job gets the answer that it always gets.
+  assert.equal((await w.open({ image: 'charter-home', args: {} })).status, 400);
+  assert.equal(w.leases().length, count);
+  assert.match(w.errors, /an open is refused: leases\.json has 8 MiB/);
+  // What is there goes on: the first tick of the last one, ticks, a sleep and a wake, and a close.
+  assert.equal((await w.tick(last.json.leaseId, 0)).status, 200);
+  for (const n of [1, 2]) assert.equal((await w.tick(a, n)).status, 200);
+  assert.equal((await w.ask('POST', `/v1/leases/${a}/sleep`, {})).status, 200);
+  await w.until('it sleeps', () => w.lease(a).sleep?.phase === 'asleep');
+  assert.equal((await w.ask('POST', `/v1/leases/${a}/wake`, {})).status, 200);
+  await w.until('the other home is closed', () => w.lease(b).state === 'closed', 60_000);
+  assert.equal(w.homes().find((it) => it.homeId === w.lease(b).homeId)!.paidOnce, true);
+  assert.ok(size() > LIMIT);
 });

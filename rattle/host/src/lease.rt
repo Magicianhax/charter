@@ -283,6 +283,12 @@ pub fn on_home_restarted(l: &mut Lease) {
     l.restarts = Some(l.restarts.unwrap_or(0).saturating_add(1));
 }
 
+/// Takes the job's arguments out of a lease that is closed and was never paid. Nobody reads them again, here or in the other host, and anyone can fill the
+/// records with such leases for nothing. The image stays: it says whether the lease was a home.
+pub fn forget_args(l: &mut Lease) {
+    l.job.args = Vec::new();
+}
+
 /// Why the lease has to be closed now, if it has to.
 pub fn due(l: &Lease, now: u64) -> Option<CloseReason> {
     let (since, grace) = match l.state {
