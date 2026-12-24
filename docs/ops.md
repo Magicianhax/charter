@@ -1893,9 +1893,10 @@ file in its place (`mv`, `sed -i`) is not seen in the container, which has the o
 
 ```sh
 cd /etc/charter-caddy && cp -p Caddyfile Caddyfile.before && cp -p Caddyfile Caddyfile.new
-nano Caddyfile.new && diff Caddyfile Caddyfile.new
-docker run --rm --network none -v "$PWD/Caddyfile.new:/etc/caddy/Caddyfile:ro" caddy:2.10.2 caddy validate --config /etc/caddy/Caddyfile     # "Valid configuration"
-cat Caddyfile.new > Caddyfile && docker exec charter-caddy caddy reload --config /etc/caddy/Caddyfile
+nano Caddyfile.new; diff Caddyfile Caddyfile.new
+# The file is written only if the copy is valid: "Valid configuration".
+docker run --rm --network none -v "$PWD/Caddyfile.new:/etc/caddy/Caddyfile:ro" caddy:2.10.2 caddy validate --config /etc/caddy/Caddyfile &&
+  cat Caddyfile.new > Caddyfile && docker exec charter-caddy caddy reload --config /etc/caddy/Caddyfile
 ```
 
 A reload drops no request and asks for no new certificate. Then look, as `charter`:
@@ -2017,7 +2018,14 @@ switch-host.sh rattle                                                    # only 
 
 The collector reads the same file, so after a change of `CHARTER_CLAIM_KEY_FILE`, `CHARTER_CLAIM_ADDRESS` or the data folder also `systemctl --user restart charter-collector`. A setting that only the TypeScript host knows can't stay in the file.
 
-**A new release**, from its checkout, as `charter`:
+**A new release**, from its checkout, as `charter`. First see what this server has of its own in the files that step 3 writes over. What is to stay goes into the file of the checkout before you go on, or it is lost:
+
+```sh
+diff ~/.config/charter/egress.Caddyfile deploy/egress/Caddyfile
+for it in host host-rattle collector egress host-watch; do diff ~/.config/systemd/user/charter-$it.service deploy/host/charter-$it.service; done
+```
+
+Then:
 
 ```sh
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
@@ -2031,9 +2039,7 @@ npm ci && npm run build && npm install -g --prefix ~/.local .
 cp -p ~/.local/bin/charter-host-rattle ~/.local/bin/charter-host-rattle.before
 install -m 755 rattle/bin/charter-host ~/.local/bin/charter-host-rattle
 install -m 755 deploy/host/switch-host.sh deploy/host/charter-host-watch.sh deploy/ops/charter-alert.sh ~/.local/bin/
-diff ~/.config/charter/egress.Caddyfile deploy/egress/Caddyfile
 install -m 644 deploy/egress/Caddyfile ~/.config/charter/egress.Caddyfile
-for it in host host-rattle collector egress host-watch; do diff ~/.config/systemd/user/charter-$it.service deploy/host/charter-$it.service; done     # what this server has of its own stays
 install -m 644 deploy/host/charter-{host,host-rattle,collector,egress,host-watch}.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 bash deploy/host/install-host.sh images
@@ -2064,7 +2070,7 @@ It names leases, homes and channels by 8 characters, since the whole id is the o
 | `host-rattle-locks` | A lock of a channel record was removed, so a program died while it had it | Nothing, if it comes once after a crash or a kill. Otherwise the log of both |
 | `host-rattle-log` | The log can't be read, so the last three are not known | `journalctl --user -u charter-host-rattle` as `charter` |
 | `host-rattle-vouchers` | A voucher was not collected for 26 hours, where the collector takes one after a day; or a channel record can't be read | `charter-host x402 status` with the env, then `charter-host x402 claim` |
-| `host-rattle-records` | `leases.json` or `homes.json` is over 2 MiB. While `leases.json` is over 8 MiB each open gets 503 `records_full`, and what is open goes on. Over 64 MiB nothing can be paid either. If a stranger fills it with opens, as many as the door lets through (30 an hour), 8 MiB are about 40 days, and 30 of them come after this alert | With the host stopped, take out the closed leases that were never paid, and only those: "To make `leases.json` smaller" in "Home disks of the host in Rattle", above |
+| `host-rattle-records` | `leases.json` or `homes.json` is over 2 MiB. While `leases.json` is over 8 MiB each open gets 503 `records_full`, and what is open goes on. The door's probe is an open too, so it fails and the door stops offering this host. Over 64 MiB nothing can be paid either. If a stranger fills it with opens, as many as the door lets through (30 an hour), 8 MiB are about 40 days, and 30 of them come after this alert | With the host stopped, take out the closed leases that were never paid, and only those: "To make `leases.json` smaller" in "Home disks of the host in Rattle", above |
 | `host-rattle-images` | `charter-disk` or an allowed image is gone, or Docker does not answer | `bash deploy/host/install-host.sh images` |
 
 ## The Rattle host

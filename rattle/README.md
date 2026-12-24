@@ -790,7 +790,7 @@ with the reason, and is left as it is. A second record with the same id takes th
 | A damaged `homes.json` | The host runs, and fails each time that it looks at the homes | The host does not start. With no homes it is not looked at, as there |
 | A file that somebody edits while the host runs | Counts at once | Not seen, and the next change writes over it. Stop the host first |
 | The arguments of the job, in the record of a lease that is closed and was never paid | Kept | Taken out, `"args": {}`. Nobody reads them again, and anyone may open leases for nothing |
-| An open while `leases.json` is over 8 MiB | Opened | 503 `records_full`, which costs nobody anything. Ticks, sleeps and closes go on |
+| An open while `leases.json` is over 8 MiB | Opened | 503 `records_full`, and nobody is charged. The door's probe gets it too, so the door stops offering the host. Ticks, sleeps and closes go on |
 | Half of a surrogate pair alone in a `\u` escape, which a job may have, such as `"\ud800"` | Kept | Read as U+FFFD, and so written with the next change. The box got that too: Node gives docker the job as UTF-8, where such a half is U+FFFD |
 | A tick, or another change, that would give a number over 2^53 - 1 | A rounded number is written | The tick is refused as `NoTime`, and any other change is not saved |
 | Taking back an interval from a lease with none, or with less paid time than one interval | The number or the time goes below 0 | Nothing changes, and it says so |
