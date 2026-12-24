@@ -197,7 +197,7 @@ export class RealMachine {
         res.on('data', (part: Buffer) => parts.push(part));
         res.on('end', () => {
           const got = Buffer.concat(parts);
-          resolve({ status: res.statusCode!, bytes: path.includes('/logs') ? got : Buffer.from(this.told(got.toString())) });
+          resolve({ status: res.statusCode!, bytes: /\/(logs|archive)\?/.test(path) && res.statusCode === 200 ? got : Buffer.from(this.told(got.toString())) });
         });
       }).on('error', reject).end(bytes);
     });

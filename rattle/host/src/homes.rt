@@ -16,7 +16,7 @@ use crate::config::{Config, Home};
 use crate::disks::{self, Identity};
 use crate::docker::{self, DockerBad};
 use crate::kept::{HomeRecord, is_any_paid, is_removal_begun, was_paid};
-use crate::lease::{Door, HomeAccess};
+use crate::lease::{Door, HomeAccess, Web};
 use crate::records::{Contents, Records, Unsaved};
 use crate::slots::allocate_port;
 
@@ -429,7 +429,15 @@ pub fn access(records: &Records, c: &Config, home_id: &str) -> Result<HomeAccess
         return Err(bad(BoxCode::BadInput, "no home record"));
     };
     let ssh = Door { host: it.public_host.as_str().to_string(), port, user: "tenant".to_string(), other: Vec::new() };
-    Ok(HomeAccess { ssh, onion: None, http: None, other: Vec::new() })
+    let mut http = None;
+    if let Some(web) = &it.web {
+        let mut url = "https://h".to_string();
+        url.push_str(home_id);
+        url.push('.');
+        url.push_str(web.domain.as_str());
+        http = Some(Web { url, port: 8080, is_static: false, other: Vec::new() });
+    }
+    Ok(HomeAccess { ssh, onion: None, http, other: Vec::new() })
 }
 
 /// Tells the box how far it is paid, in milliseconds since 1970. The box reads the file over and over, so it is replaced whole.

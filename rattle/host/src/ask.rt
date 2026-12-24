@@ -16,7 +16,7 @@ use crate::base::json::{self, Json};
 use crate::base::sha256::hex;
 use crate::base::signer::parse_address;
 use crate::channels::Place;
-use crate::config::{self, Config, Home};
+use crate::config::{self, Config, Home, WebNames};
 use crate::offer::{self, add, number, text, texts};
 use crate::tries::{After, Tries};
 
@@ -59,6 +59,7 @@ fn answer(operation: u8, bytes: &[u8], place: Option<&Place>, socket: Option<&st
         b'R' | b'S' | b'N' | b'l' | b't' => crate::ask_rules::answer(operation, bytes),
         b'd' => crate::ask_disks::answer(bytes),
         b'u' => tries(bytes),
+        b'w' | b'W' => crate::ask_site::answer(operation, bytes),
         b'P' | b'Q' | b'X' | b'O' | b'0' => crate::ask_boxes::answer(operation, bytes, socket),
         _ => Err("op".to_string()),
     }
@@ -104,11 +105,11 @@ fn settings(bytes: &[u8]) -> Result<(Config, Option<u64>, u64), String> {
     Ok((read_settings(pairs)?, free, now))
 }
 
-/// The settings for a list of variables, with each home's web port published or not, which no setting says yet.
+/// The settings for a list of variables, with each home's web port published or not, whatever they say.
 pub fn home_flag(pairs: &Json, has_web: bool) -> Result<Config, String> {
     let mut c = read_settings(pairs)?;
     if let Some(it) = &mut c.home {
-        it.has_web = has_web;
+        it.web = if has_web { Some(WebNames { domain: "homes.example.net".to_string(), port: 7402 }) } else { None };
     }
     Ok(c)
 }
@@ -174,6 +175,10 @@ fn home(it: &Home) -> Json {
     add(&mut out, "diskGib", number(it.disk_gib));
     add(&mut out, "root", Json::Bool(it.is_root));
     add(&mut out, "publicHost", text(&it.public_host));
+    if let Some(web) = &it.web {
+        add(&mut out, "webDomain", text(&web.domain));
+        add(&mut out, "webListenPort", number(web.port as u64));
+    }
     Json::Obj(out)
 }
 

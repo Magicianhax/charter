@@ -20,9 +20,8 @@ const KNOWN: [&str; 40] = [
     "CHARTER_OFFER_ID", "CHARTER_PROXY", "CHARTER_RATTLE", "CHARTER_RUNTIME", "CHARTER_TICK_PRICE",
 ];
 
-/// Settings of the other host that are refused here unless they are empty: those of onion homes and of web names.
-const UNSUPPORTED: [&str; 4] =
-    ["CHARTER_ANON_HS_DIR", "CHARTER_ANON_PIDFILE", "CHARTER_HOME_WEB_DOMAIN", "CHARTER_HOME_WEB_LISTEN_PORT"];
+/// Settings of the other host that are refused here unless they are empty: those of onion homes.
+const UNSUPPORTED: [&str; 2] = ["CHARTER_ANON_HS_DIR", "CHARTER_ANON_PIDFILE"];
 
 const FACILITATOR: &str = "X402_FACILITATOR_URL";
 const DEFAULT_FACILITATOR: &str = "https://facilitator.payai.network";
@@ -95,8 +94,16 @@ pub struct Home {
     pub is_root: bool,
     /// The IPv4 address that homes are reached on.
     pub public_host: String,
-    /// Each home's port 8080 is published on 127.0.0.1, for its web name. Always false until this host has web names.
-    pub has_web: bool,
+    /// None if homes have no web names. With them each home's port 8080 is published on 127.0.0.1.
+    pub web: Option<WebNames>,
+}
+
+#[derive(Drop)]
+pub struct WebNames {
+    /// A home's name is `h<its id>.` and this, in lower case.
+    pub domain: String,
+    /// On 127.0.0.1, where Caddy brings the requests.
+    pub port: u16,
 }
 
 /// The settings that these variables say, or why not: the name of a setting, a space, and what is wrong. Variables of other
@@ -226,7 +233,7 @@ fn look_over(env: &[(String, String)]) -> Result<(), String> {
             }
         }
         if text.len() > 0 && is_among(name, &UNSUPPORTED) {
-            return Err(bad(name, "is not supported by this host: it has no onion homes and no web names"));
+            return Err(bad(name, "is not supported by this host: it has no onion homes"));
         }
     }
     if is_on(env, "CHARTER_HOME_ONION") {
@@ -276,8 +283,42 @@ fn home(env: &[(String, String)], max_leases: u64, data_dir: &str, runtime: Opti
         disk_gib: whole(env, "CHARTER_HOME_DISK_GIB", 2, 1, 64)?,
         is_root,
         public_host: public_host.to_string(),
-        has_web: false,
+        web: web_names(env)?,
     }))
+}
+
+fn web_names(env: &[(String, String)]) -> Result<Option<WebNames>, String> {
+    let port = port(env, "CHARTER_HOME_WEB_LISTEN_PORT", 7402)?;
+    let Some(domain) = value(env, "CHARTER_HOME_WEB_DOMAIN") else { return Ok(None); };
+    let domain = domain.to_ascii_lowercase();
+    if !is_domain(domain.as_str()) {
+        return Err(bad("CHARTER_HOME_WEB_DOMAIN", "must be a DNS name such as homes.example.net, without a scheme, path or wildcard"));
+    }
+    Ok(Some(WebNames { domain, port }))
+}
+
+/// At least two names with a dot between them, each of 1 to 63 letters, digits and inner hyphens.
+fn is_domain(text: &str) -> bool {
+    if text.len() > 200 || !text.contains('.') {
+        return false;
+    }
+    let mut rest = text;
+    loop {
+        let (one, after) = match rest.split_once('.') {
+            Some((one, after)) => (one, Some(after)),
+            None => (rest, None),
+        };
+        if one.len() == 0 || one.len() > 63 || one.starts_with("-") || one.ends_with("-") {
+            return false;
+        }
+        for &byte in one.as_bytes() {
+            if !byte.is_ascii_lowercase() && !byte.is_ascii_digit() && byte != b'-' {
+                return false;
+            }
+        }
+        let Some(after) = after else { return true; };
+        rest = after;
+    }
 }
 
 /// What the operator says of Rattle: that homes run it, and that jobs prove with it.
