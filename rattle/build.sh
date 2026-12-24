@@ -156,7 +156,7 @@ as_many refused on-the-torn-line check "$glued" src/base/lines.rt "if is_torn {
         out.push(b' ');"
 # The server asks that its handler never panics: one that says it may.
 may_panic='goal serve-requires-clause-never_panics'
-as_many refused a-handler-that-may-panic serve "$may_panic" src/main.rt 'body: &[u8]| answer(request, body, keeper.as_ref());' 'body: &[u8]| -> Answer panics_only_if { ⊤ } { answer(request, body, keeper.as_ref()) };'
+as_many refused a-handler-that-may-panic serve "$may_panic" src/main.rt 'body: Option<&[u8]>| body.map(|body| answer(request, body, keeper.as_ref()));' 'body: Option<&[u8]>| -> Option<Answer> panics_only_if { ⊤ } { body.map(|body| answer(request, body, keeper.as_ref())) };'
 # SHA-256 and Keccak promise only that they never panic: one word more than there is room for, or than the block has.
 as_many refused past-the-words check "$(goals base-sha256-compress)" src/base/sha256.rt 'while i < 48 {' 'while i < 49 {'
 as_many refused past-the-block check "$(goals base-keccak-absorb)" src/base/keccak.rt 'while i < 17 {' 'while i < 18 {'

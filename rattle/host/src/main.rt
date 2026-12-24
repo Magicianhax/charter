@@ -346,9 +346,10 @@ fn run(tests: Tests) -> String {
     // Whether anybody reads it does not matter.
     let _ = write_all(OUTPUT, line.as_bytes());
 
-    let handler = move |request: &Request, body: &[u8]| match now() {
-        Some(now) => routes::answer(&host, request, body, now),
-        None => Answer::error(500, "internal"),
+    let handler = move |request: &Request, body: Option<&[u8]>| match (now(), body) {
+        (Some(now), Some(body)) => Some(routes::answer(&host, request, body, now)),
+        (Some(now), None) => routes::refuse(&host, request, now),
+        (None, _) => Some(Answer::error(500, "internal")),
     };
     let _ = serve(listener, Limits::usual(), Arc::new(handler));
     "can't serve".to_string()

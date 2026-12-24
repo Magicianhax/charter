@@ -183,7 +183,7 @@ fn listen(folder: Option<String>, port: u16, limits: Limits) {
             Some(folder) => Some(Keeper::new(folder.as_str())),
             None => None,
         };
-        let handler = move |request: &Request, body: &[u8]| answer(request, body, keeper.as_ref());
+        let handler = move |request: &Request, body: Option<&[u8]>| body.map(|body| answer(request, body, keeper.as_ref()));
         let _ = serve(listener, limits, Arc::new(handler));
     }
 }

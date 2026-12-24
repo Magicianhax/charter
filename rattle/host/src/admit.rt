@@ -12,6 +12,8 @@ use crate::config::digits;
 
 /// How far the door's time may be from this machine's, either way.
 const WINDOW_MS: u64 = 60000;
+/// The characters of a signature: `0x` and 65 bytes in hex.
+const SIGNATURE: usize = 132;
 
 #[derive(Clone, Copy)]
 pub enum Refusal {
@@ -45,22 +47,42 @@ pub fn admit(request: &Request, body: &[u8], origin: &str, door: Option<Address>
     Ok(said)
 }
 
-/// What the body says: an object or an array, as `express.json()` wants it.
-fn read_body(request: &Request, body: &[u8]) -> Result<Json, Refusal> {
+/// What can be said of a request whose body is still to come: `admit` would refuse it whatever the body is. A yes says nothing of who sent it.
+///
+/// A body that is no JSON would get 400 from `admit`. Here nobody waits to see that.
+pub fn without_body(request: &Request) -> Result<(), Refusal> {
+    let headers = request.headers.as_slice();
+    read_head(request)?;
+    if let (Some(signature), Some(time)) = (only(headers, b"x-charter-door-sig"), only(headers, b"x-charter-door-ts")) {
+        if signature.len() == SIGNATURE && signature.starts_with("0x") && digits(time).is_some() {
+            return Ok(());
+        }
+    }
+    Err(if is_get(request) { Refusal::BadRequest } else { Refusal::NotDoor })
+}
+
+/// What the headers say of the body.
+fn read_head(request: &Request) -> Result<(), Refusal> {
     let headers = request.headers.as_slice();
     if count(headers, b"content-encoding") > 0 || count(headers, b"content-type") > 1 {
         return Err(Refusal::BadRequest);
     }
     if is_get(request) {
-        return if body.len() == 0 { Ok(Json::Null) } else { Err(Refusal::BadRequest) };
+        return Ok(());
     }
     // What is signed is the method in capitals, so `post` must not pass for it.
     if request.method.as_str() != "POST" {
         return Err(Refusal::BadRequest);
     }
     let Some(kind) = only(headers, b"content-type") else { return Err(Refusal::BadRequest); };
-    if !is_json(kind.as_bytes()) {
-        return Err(Refusal::BadRequest);
+    if is_json(kind.as_bytes()) { Ok(()) } else { Err(Refusal::BadRequest) }
+}
+
+/// What the body says: an object or an array, as `express.json()` wants it.
+fn read_body(request: &Request, body: &[u8]) -> Result<Json, Refusal> {
+    read_head(request)?;
+    if is_get(request) {
+        return if body.len() == 0 { Ok(Json::Null) } else { Err(Refusal::BadRequest) };
     }
     match json::read(body) {
         Ok(Json::Obj(members)) => Ok(Json::Obj(members)),

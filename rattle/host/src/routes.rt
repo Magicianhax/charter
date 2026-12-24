@@ -33,9 +33,9 @@ const FREE_EVERY_MS: u64 = 1000;
 const MISMATCH: &str = "invalid_batch_settlement_evm_cumulative_amount_mismatch";
 const BUSY: &str = "invalid_batch_settlement_evm_channel_busy";
 
-/// Answers one request. `now` is in milliseconds.
+/// What is after `/v1/leases` and its slash in the path of a request that has to be the door's, or the answer to any other, for which no body counts.
 #[unconfined]
-pub fn answer(host: &Host, request: &Request, body: &[u8], now: u64) -> Answer {
+fn route<'a>(host: &Host, request: &'a Request, now: u64) -> Result<&'a [u8], Answer> {
     let path = match cut(request.target.as_bytes(), b'?') {
         Some((path, _)) => path,
         None => request.target.as_bytes(),
@@ -44,24 +44,49 @@ pub fn answer(host: &Host, request: &Request, body: &[u8], now: u64) -> Answer {
         if path == b"/v1/health" {
             let mut members: Vec<(String, Json)> = Vec::new();
             offer::add(&mut members, "ok", Json::Bool(true));
-            return Answer::json(200, &Json::Obj(members));
+            return Err(Answer::json(200, &Json::Obj(members)));
         }
         if path == b"/v1/offer" {
-            return Answer::json(200, &offer::json(&host.c, host.free_homes(now), now));
+            return Err(Answer::json(200, &offer::json(&host.c, host.free_homes(now), now)));
         }
     }
-    let rest = match path.strip_prefix(b"/v1/leases") {
-        Some(rest) if rest.len() == 0 && request.method.as_str() == "POST" => rest,
+    match path.strip_prefix(b"/v1/leases") {
+        Some(rest) if rest.len() == 0 && request.method.as_str() == "POST" => Ok(rest),
         Some(rest) => match rest.strip_prefix(b"/") {
-            Some(rest) if is_lease_route(request, rest) => rest,
-            _ => return Answer::error(404, "not_found"),
+            Some(rest) if is_lease_route(request, rest) => Ok(rest),
+            _ => Err(Answer::error(404, "not_found")),
         },
-        None => return Answer::error(404, "not_found"),
+        None => Err(Answer::error(404, "not_found")),
+    }
+}
+
+fn not_let_in(why: admit::Refusal) -> Answer {
+    match why {
+        admit::Refusal::BadRequest => Answer::error(400, "bad_request"),
+        admit::Refusal::NotDoor => Answer::error(401, "not_door"),
+    }
+}
+
+/// The answer to a request that can't be the door's, before its body is read, so that strangers with slow bodies do not take the places that the door
+/// needs. None if the body has to be read.
+#[unconfined]
+pub fn refuse(host: &Host, request: &Request, now: u64) -> Option<Answer> {
+    match route(host, request, now) {
+        Err(answer) => Some(answer),
+        Ok(_) => admit::without_body(request).err().map(not_let_in),
+    }
+}
+
+/// Answers one request. `now` is in milliseconds.
+#[unconfined]
+pub fn answer(host: &Host, request: &Request, body: &[u8], now: u64) -> Answer {
+    let rest = match route(host, request, now) {
+        Ok(rest) => rest,
+        Err(answer) => return answer,
     };
     let door = host.door();
     let said = match admit(request, body, host.c.host_url.as_str(), door, now) {
-        Err(admit::Refusal::BadRequest) => return Answer::error(400, "bad_request"),
-        Err(admit::Refusal::NotDoor) => return Answer::error(401, "not_door"),
+        Err(why) => return not_let_in(why),
         Ok(said) => said,
     };
     // Nobody is let in while the door is not known.

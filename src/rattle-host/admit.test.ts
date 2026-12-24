@@ -3,7 +3,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo, type Socket } from 'node:net';
 import { gzipSync } from 'node:zlib';
 import express from 'express';
 import type { LocalAccount } from 'viem';
@@ -248,7 +248,9 @@ test('the same requests to both hosts', { skip }, async (t) => {
       const { status, json } = await exchange(port, bytes);
       return status === 404 ? { value: json } : { status, json };
     }));
-    judge(name, their!, our!);
+    // A listed difference: nobody waits for the body of a request without the door's headers, so what is in it does not count.
+    if (/^the body .*, not signed$/.test(name)) assert.deepEqual([our, their], [{ status: 401, json: { error: 'not_door' } }, { status: 400, json: { error: 'bad_request' } }], name);
+    else judge(name, their!, our!);
     const judgedAlone = judged[names.indexOf(name)]!;
     assert.equal(isYes(our!), isYes(judgedAlone), name);
   }
@@ -386,4 +388,56 @@ test('a body over 163,840 bytes is refused by both, and one of just that is read
     const bytes = wire(await post(Date.now(), `{"a":"${'x'.repeat(length - 8)}"}`));
     for (const { port } of [theirs, ours]) assert.equal((await exchange(port, bytes)).status, status, `${length}`);
   }
+});
+
+/** Sends a head and a part of its body, and gives the status that comes back, or `waits` if none does for a second. */
+async function early(t: TestContext, port: number, it: Sent, sent: number): Promise<{ status: number | 'waits'; json?: unknown; socket: Socket }> {
+  const socket = connect(port, '127.0.0.1');
+  t.after(() => { socket.destroy(); });
+  await once(socket, 'connect');
+  let said = '';
+  socket.on('data', (part: Buffer) => { said += String(part); }).on('error', () => {});
+  const isOver = once(socket, 'end').then(() => true);
+  socket.write(Buffer.concat([headOf(it), it.body.subarray(0, sent)]));
+  const came = await Promise.race([isOver, new Promise<false>((resolve) => { setTimeout(resolve, 1_000, false); })]);
+  if (!came) return { status: 'waits', socket };
+  return { status: Number(said.split(' ')[1]), json: JSON.parse(said.slice(said.indexOf('\r\n\r\n') + 4) || 'null'), socket };
+}
+
+test('a request without the headers of the door is answered before its body is there', { skip }, async (t) => {
+  const { ours: { port } } = await startHosts(t);
+  const now = Date.now();
+  const no = (change: Parameters<typeof post>[2] = {}): Promise<Sent> => post(now, A, { change: () => [], ...change });
+  const at = (method: string, path: string, headers = [JSON_TYPE]): Sent => ({ method, path, headers, body: Buffer.from(A) });
+  const [bad, stranger, nowhere] = [[400, { error: 'bad_request' }], [401, { error: 'not_door' }], [404, { error: 'not_found' }]];
+  const cases: Array<[string, Sent, unknown]> = [
+    ['no signature', await no(), stranger],
+    ['an open', at('POST', '/v1/leases'), stranger],
+    ['in chunks', { ...await no(), isChunked: true }, stranger],
+    ['no time', await no({ change: (sig) => [`X-Charter-Door-Sig: ${sig}`] }), stranger],
+    ['a signature cut short', await no({ change: (sig, ts) => both([sig.slice(0, 131), ts]) }), stranger],
+    ['a time that is none', await no({ change: (sig) => both([sig, 'x']) }), stranger],
+    ['the signature twice', await no({ change: (sig, ts) => [...both([sig, ts]), `X-Charter-Door-Sig: ${sig}`] }), stranger],
+    ['text/plain', at('POST', WAKE, ['Content-Type: text/plain']), bad],
+    ['gzip', at('POST', WAKE, [JSON_TYPE, 'Content-Encoding: gzip']), bad],
+    ['a GET of a lease with a body', at('GET', READ), bad],
+    ['a path that is not there', at('POST', '/v1/offer'), nowhere],
+    ['a method that is not there', at('PUT', READ), nowhere],
+  ];
+  for (const [name, it, want] of cases) for (const sent of it.isChunked ? [0] : [0, 3]) {
+    const { status, json } = await early(t, port, it, sent);
+    assert.deepEqual([status, json], want, `${name}, ${sent} bytes of its body`);
+  }
+  assert.equal((await early(t, port, at('GET', '/v1/health'), 0)).status, 200);
+  // What may be the door's is waited for, and then judged as ever.
+  for (const [it, status] of [[await post(now, A), 404], [await post(now, A, { signed: { by: STRANGER } }), 401]] as const) {
+    const { status: first, socket } = await early(t, port, it, 3);
+    assert.equal(first, 'waits');
+    const answer = once(socket, 'data') as Promise<[Buffer]>;
+    socket.write(it.body.subarray(3));
+    assert.match(String((await answer)[0]), new RegExp(`^HTTP/1.1 ${status} `));
+  }
+  // So 200 of them that never send a body keep nobody out.
+  await Promise.all(Array.from({ length: 200 }, async () => early(t, port, await no(), 3)));
+  assert.equal((await exchange(port, wire(await get(Date.now())))).status, 404);
 });

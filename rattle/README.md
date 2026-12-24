@@ -266,7 +266,7 @@ The host in TypeScript reads these in another way than `base/` does, so a host i
 ## The server
 
 `serve` in `http/server.rt` answers HTTP/1.1 on a listener, with a thread for each connection, and gives each request and its
-body to a handler. It stands behind Caddy: it has no TLS, and no defence against many clients but the limits below.
+body to a handler. Before it reads a body it asks the handler with none, and an answer to that is sent at once and ends the connection. It stands behind Caddy: it has no TLS, and no defence against many clients but the limits below.
 
 **What Rattle checked:** the server is memory safe and does not panic, for any handler that never panics, and a handler that may
 panic is refused. The heads and bodies that it reads and writes go through the functions above, and their contracts hold here
@@ -570,7 +570,9 @@ The TypeScript host takes these. The message starts with the name of the setting
 
 ### Requests that it refuses
 
-The body is judged before the signature, as by the TypeScript host.
+The body is judged before the signature, as by the TypeScript host. But a request that the door can't have sent is answered as soon as its head is there: one on a path that nobody has, and one of a lease without
+the headers of the door in their form. Else strangers who send their bodies slowly would have the places among the connections that the door needs. Anybody can make headers in that form, so
+what really keeps such bodies away is Caddy, which waits for the whole body first (`deploy/host/install-host.sh`).
 
 | Request | TypeScript | Here |
 |---|---|---|
@@ -582,6 +584,7 @@ The body is judged before the signature, as by the TypeScript host.
 | A body with a byte order mark, or that is not UTF-8, or has half of a surrogate pair, or is over 64 deep | Read | 400 |
 | A GET with a body | Read | 400 |
 | A signature with `s` in the upper half, with `v` as 0 or 1, or in capitals | Taken | 401 |
+| A body that is no JSON, in a request without the headers of the door, `x-charter-door-sig` and `x-charter-door-ts`, once each and in their form | 400 | 401, and the body is not waited for |
 | A path in capitals or with a slash at the end, such as `/V1/Offer` and `/v1/health/` | Taken | 404 |
 | A lease's path with an escape that can't be read, such as `%zz` | 400 | Judged as any other: 401, or 404 for the door |
 
