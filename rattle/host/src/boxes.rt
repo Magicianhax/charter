@@ -582,7 +582,7 @@ fn published(home: &HomeRecord, it: &Home) -> Members {
     let port = home.port as u32;
     let mut out: Members = Vec::new();
     add(&mut out, "2222/tcp", at_port(it.public_host.as_str(), port));
-    if it.has_web {
+    if it.web.is_some() {
         add(&mut out, WEB_PORT, at_port("127.0.0.1", port.saturating_add(WEB_PORT_OFFSET)));
     }
     out

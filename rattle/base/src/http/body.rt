@@ -136,6 +136,22 @@ impl Chunks {
         Chunks { body: Vec::new(), limit, spare: SPARE, place: Place::Size }
     }
 
+    /// What the chunks held since it was last taken. The limit is then for what comes after.
+    pub fn take_body(&mut self) -> Vec<u8> {
+        std::mem::replace(&mut self.body, Vec::new())
+    }
+
+    /// Whether it is as `add` asks. It always is: this is for one who keeps it where nothing says so.
+    pub fn is_within(&self) -> bool
+        ensures { result ≡ true → http.Fits self.now.limit self.now }
+    {
+        let waits = match self.place {
+            Place::Data(count) => count,
+            _ => 0,
+        };
+        self.body.len() <= self.limit && waits <= self.limit - self.body.len() && self.spare <= SPARE
+    }
+
     /// Takes what it can of the bytes, and gives how many that were and whether the body has ended. The caller comes back
     /// with the bytes that were not taken and those after them. They are the start of one line, or a CR.
     ///

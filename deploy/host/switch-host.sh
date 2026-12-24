@@ -11,7 +11,7 @@
 # the way out. It refuses while a tick is due within 5 minutes, a first tick is waited for, or a payment is under way. Then ONE start of the new
 # unit does it: its Conflicts= and After= make systemd stop the other host first, so a script that dies here leaves no server without a host.
 # Then it compares what the new host shows with what it saw before, at once and again after a while: the offer, the box of each running home, and that each
-# sleeping one is still there. And it looks at the services beside the host, and at what the host says of itself in its log: that it knows its door, and that no
+# sleeping one is still there, and that a web name which this host answered for is still one of its homes'. And it looks at the services beside the host, and at what the host says of itself in its log: that it knows its door, and that no
 # lease is down. If anything is wrong it goes back by itself. On a server where a switch to the Rattle host was finished, `rattle` only looks.
 # However `rattle` or `ts` ends, a refusal too, the host that runs is the one that a boot starts, and it alone.
 #
@@ -120,9 +120,20 @@ homes_now() { jq -r '.[] | select(.state == "running" and .homeId != null) | (if
 # Of a box: whether it runs, which it is, and since when.
 box_of() { docker inspect -f '{{.State.Running}} {{.Id}} {{.State.StartedAt}}' "charter-$1" 2>/dev/null 9>&-; }
 
+# What a host with web names tells Caddy when it asks about the name of a home (deploy/host/install-host.sh): yes, no, or something that says nothing of the home, as when all
+# connections are taken. If nobody listens there that is a no.
+web_says() { # <home>
+  local code domain="${E[CHARTER_HOME_WEB_DOMAIN]:-}"
+  domain="${domain//[[:space:]]/}"
+  code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1:${E[CHARTER_HOME_WEB_LISTEN_PORT]:-7402}/ask?domain=h$1.${domain,,}" 2>/dev/null 9>&-)"
+  case "$?:$code" in 0:200) echo yes ;; 0:404|7:*) echo no ;; *) echo unsure ;; esac
+}
+# The homes that have a web name now, with their lease: those whose lease runs or sleeps, but for the ones that have it off.
+webs_now() { [ -z "${E[CHARTER_HOME_WEB_DOMAIN]:-}" ] || jq -r '.[] | select(.state == "running" and .homeId != null and .job.args.WEB != "0") | .id + " " + .homeId' "$DATA/leases.json" 2>/dev/null; }
+
 look() { # keeps what the host shows now
-  local kind id times box
-  rm -f "$SEEN.new"
+  local kind id times box home
+  rm -f "$SEEN.new" "$SEEN.web"
   offer_of > "$STATE/offer.new" && [ -s "$STATE/offer.new" ] || return 1
   while read -r kind id times; do
     case "$kind" in
@@ -132,10 +143,11 @@ look() { # keeps what the host shows now
         case "$box" in true\ *) echo "up $id $times $box" >> "$SEEN.new" ;; *) say "a running home has no box that runs, before anything was changed: it is not compared" ;; esac ;;
     esac
   done < <(homes_now)
+  while read -r id home; do [ "$(web_says "$home")" != yes ] || echo "$id $home" >> "$SEEN.web"; done < <(webs_now)
   touch "$SEEN.new"
   mv "$STATE/offer.new" "$SEEN.offer" && mv "$SEEN.new" "$SEEN"
 }
-forget() { rm -f "$SEEN" "$SEEN.offer"; }
+forget() { rm -f "$SEEN" "$SEEN.offer" "$SEEN.web"; }
 
 # What became of a lease. It may have ended or gone to sleep since, as any day (`over`, `asleep`). A host that closed it for the restart, or though it was paid for, or
 # that does not have it any more, has lost it.
@@ -172,6 +184,24 @@ changed() {
   compared="the offer, $up running homes and $asleep sleeping ones"
   if [ "$(offer_of)" != "$(cat "$SEEN.offer")" ]; then why="its offer is not the one of before"; return; fi
   [ "$bad" = 0 ] || why="$bad of the $((up + asleep)) homes are not as before: closed, gone, down, or in another box"
+}
+
+# The same for the web names that were answered for before. Sets `why`. Only a no counts, given 5 times, of a home that has its name still. In each round the ones that said
+# no are asked, so that many homes take no longer than one: a host that ended meanwhile is noticed only after this.
+web_changed() {
+  local id home n rest no have
+  [ -s "$SEEN.web" ] && [ -e "$SEEN" ] || return
+  rest="$(cat "$SEEN.web")"; compared="$compared, and $(wc -l <<<"$rest" | tr -d ' ') web names"
+  for n in 1 2 3 4 5; do
+    no=""; have="$(webs_now)"
+    while read -r id home; do
+      if [ "$(web_says "$home")" = no ] && grep -qxF "$id $home" <<<"$have"; then no+="$id $home"$'\n'; fi
+    done <<<"$rest"
+    rest="${no%$'\n'}"
+    [ -n "$rest" ] || return
+    [ "$n" = 5 ] || sleep "$POLL"
+  done
+  why="the web names of $(wc -l <<<"$rest" | tr -d ' ') homes are not answered any more"
 }
 
 # What the Rattle host with this process id last said of itself in its log. Not in what it answers, which is for everybody. The words are those of `state` in rattle/host/src/host.rt.
@@ -241,9 +271,11 @@ wrong() {
       sleep "$POLL"
     done
   fi
+  [ -n "$why" ] || changed
+  [ -n "$why" ] || web_changed
+  # Last, since to ask about many homes may take a while. A host that ended meanwhile gave no true answer to any of it.
   if ! { is_on "$1" && answers && [ "$(pid_of "$1")" = "$pid" ]; }; then waits_for "$1" "$PAUSE"; why="$1 did not stay up"; return; fi
   [ -z "$why" ] || return
-  changed; [ -z "$why" ] || return
   [ -z "$told" ] || why="the script was told to stop"
 }
 
@@ -299,7 +331,8 @@ copy_records() {
 
 # ---- Everything that can stand in the way of the Rattle host
 
-is_installed() { ctl show -p LoadState "$1" 2>/dev/null | grep -q '^LoadState=loaded$'; }
+# Read to the end before it is looked at: `| grep -q` goes at the first match, and with pipefail the writer's broken pipe would be a no.
+is_installed() { grep -q '^LoadState=loaded$' <<<"$(ctl show -p LoadState "$1" 2>/dev/null)"; }
 unit_wrong() { # <unit> <what its ExecStart has to have> [the unit that it has to conflict with]
   local about
   is_installed "$1" || { echo "$1 is not installed"; return; }
@@ -323,7 +356,7 @@ never_runs() {
   why=""
   is_installed "$RATTLE" || { why="$RATTLE is not installed"; return; }
   [ -x "$BIN/charter-host-rattle" ] || { why="there is no program $BIN/charter-host-rattle"; return; }
-  # It names a setting that it does not take, such as CHARTER_HOME_WEB_DOMAIN, and never its value.
+  # It names a setting that it does not take, such as CHARTER_HOME_ONION, and never its value.
   is_taken "take the settings" || return
   [ -n "$BACKUP" ] || copy_records || { unsure="the records can't be copied to $STATE"; return; }
   if ! is_taken "read the copy of the records" "$BACKUP"; then
@@ -337,7 +370,7 @@ lacks_something() {
   local it image images
   [ -z "$unsure" ] || { why="$unsure"; return; }
   for it in "$RATTLE" "$TS" "$COLLECTOR" "$EGRESS" "$WATCH"; do
-    ! ctl show -p NeedDaemonReload "$it" 2>/dev/null | grep -q '^NeedDaemonReload=yes$' || { why="$it was changed since systemd read it: systemctl --user daemon-reload"; return; }
+    ! grep -q '^NeedDaemonReload=yes$' <<<"$(ctl show -p NeedDaemonReload "$it" 2>/dev/null)" || { why="$it was changed since systemd read it: systemctl --user daemon-reload"; return; }
   done
   for it in "$(unit_wrong "$RATTLE" host.lock "$TS")" "$(unit_wrong "$TS" host.lock)" "$(unit_wrong "$COLLECTOR" . "$TS")" "$(unit_wrong "$EGRESS" .)" "$(unit_wrong "$WATCH" .)"; do [ -z "$it" ] || { why="$it"; return; }; done
   # The TypeScript host's program and its key. The Rattle host only looks whether the setting is there, but its collector needs both.
@@ -400,7 +433,7 @@ bring() { # <unit>: a boot starts it too, from before it is started. A start sto
   only "$1" "$(other_of "$1")" || say "WARNING: $1 can't be enabled, so a boot does not start it"
   if [ -n "${hung[$1]:-}" ] && is_kept_on "$1"; then verb=restart; fi
   # That is by its Conflicts=. Without it, as in a unit of another release, two hosts could run.
-  ctl show -p Conflicts "$1" 2>/dev/null | grep -qw -- "$(other_of "$1")" || ctl stop "$(other_of "$1")" >/dev/null 2>&1
+  grep '^Conflicts=' <<<"$(ctl show -p Conflicts "$1" 2>/dev/null)" | grep -qw -- "$(other_of "$1")" || ctl stop "$(other_of "$1")" >/dev/null 2>&1
   ctl "$verb" "$1" >/dev/null 2>&1
 }
 settle() { if [ "$1" = "$RATTLE" ]; then rest_core_watch; else settle_ts; fi; forget; }
@@ -527,7 +560,6 @@ to_ts() {
   # From here on the Rattle host is one that answers.
   forget
   if [ -z "$now_flag" ]; then
-    why="$(not_quiet)"; [ -z "$why" ] || refuse "$why, or use --now"
     copy_records || refuse "the records can't be copied to $STATE. --now goes on without"
     look || refuse "the Rattle host gives no offer. --now goes on without"
     say "the records are copied to $BACKUP"
@@ -538,6 +570,8 @@ to_ts() {
     [ -n "$now_flag" ] || { forget; refuse "it could not be started again if the TypeScript host does not come up: $never. --now goes on all the same"; }
     say "WARNING: there is no way back to the Rattle host if the TypeScript host does not come up: $never"
   fi
+  # As late as it can be: the questions above take their time.
+  if [ -z "$now_flag" ]; then why="$(not_quiet)"; [ -z "$why" ] || { forget; refuse "$why, or use --now"; }; fi
   # What it saw must not stay: the next `rattle` would take a finished switch for one that was cut off.
   [ -z "$told" ] || { forget; refuse "the script was told to stop"; }
   say "starting the TypeScript host, which stops the Rattle host"

@@ -39,7 +39,11 @@ function scratch(t: TestContext): string {
 
 test('check: the settings are read as `run` reads them, and what is wrong is named without its value', { skip }, () => {
   assert.deepEqual(check([], ENV), { status: 0, out: 'charter-host check: the settings can be read\n', err: '' });
-  for (const [name, value] of [['CHARTER_EGRESS_RPC_PATH', '/v2/s3cret-value'], ['CHARTER_HOME_WEB_DOMAIN', 's3cret-value.example.org'], ['CHARTER_CLAIM_ADDRESS', 's3cret-value'], ['CHARTER_HOST_PORT', 's3cret-value']] as const) {
+  // As hel1 has them.
+  const web = { ...ENV, CHARTER_MAX_HOMES: '1', CHARTER_HOME_PUBLIC_HOST: '8.8.8.8', CHARTER_HOME_WEB_DOMAIN: 'Homes.example.org', CHARTER_HOME_WEB_LISTEN_PORT: '7402' };
+  assert.deepEqual(check([], web), { status: 0, out: 'charter-host check: the settings can be read\n', err: '' });
+  assert.match(check([], { ...web, CHARTER_HOME_WEB_DOMAIN: 'https://s3cret-value' }).err, /^charter-host: CHARTER_HOME_WEB_DOMAIN must be a DNS name (?!.*s3cret)/);
+  for (const [name, value] of [['CHARTER_EGRESS_RPC_PATH', '/v2/s3cret-value'], ['CHARTER_ANON_PIDFILE', '/s3cret-value'], ['CHARTER_CLAIM_ADDRESS', 's3cret-value'], ['CHARTER_HOST_PORT', 's3cret-value']] as const) {
     const it = check([], { ...ENV, [name]: value });
     assert.equal(it.status, 1);
     assert.match(it.err, new RegExp(`^charter-host: ${name} `));

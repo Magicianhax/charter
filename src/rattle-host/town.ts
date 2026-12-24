@@ -16,8 +16,9 @@ export interface Box {
   /** The file that was mounted as its home when it started. */
   disk?: number;
 }
-interface Done { code: number; stdout: string; stderr: string }
+interface Done { code: number; stdout: string; stderr: string; bytes?: string }
 const OK: Done = { code: 0, stdout: '', stderr: '' };
+const PUBLISHED = '/home/tenant/charter-public';
 const DOWN: Done = { code: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' };
 
 /** What a job does once it is started: it ends after `ms` with `code`, and `result` is what it leaves. */
@@ -33,13 +34,26 @@ export class Town extends Machine {
   calls: string[] = [];
   /** Docker gives no answer. */
   isSilent = false;
-  /** How long each of these takes, by the name of the call. */
-  takes: Partial<Record<'create' | 'start' | 'remove', number>> = {};
+  /** How long each of these takes, by the name of the call: so many milliseconds, or until this is done. */
+  takes: Partial<Record<'create' | 'start' | 'remove', number | Promise<unknown>>> = {};
+  private async taking(call: 'create' | 'start' | 'remove'): Promise<void> {
+    const it = this.takes[call];
+    await (typeof it === 'number' ? new Promise((r) => setTimeout(r, it)) : it);
+  }
   /** Called before each of these is done. What it gives is an error of Docker's, in its place. */
   hook: (call: string, name: string) => string | undefined | Promise<string | undefined> = () => undefined;
   /** Called before and after each request to Docker is done, whichever host asks. With true it is not done, or its answer is lost. */
   gate: (when: 'before' | 'after', asked: Asked) => boolean | Promise<boolean> = () => false;
   work: (name: string, body: Body) => Work = () => ({ ms: 50, code: 0, result: Buffer.from('{}') });
+  /**
+   * What each box has in `/home/tenant/charter-public`, by the name of the box, as the archive that Docker makes of it. Without one there is no such folder. A number is
+   * a status, with which Docker says that something went wrong.
+   */
+  published = new Map<string, Uint8Array | number>();
+  /** The boxes that this folder was asked of, in order. */
+  copies: string[] = [];
+  /** Called before each copy is made. */
+  copying: (name: string) => void | Promise<void> = () => undefined;
   /** The most waits for an end that were open at once. */
   mostWaits = 0;
   bin = '';
@@ -60,7 +74,7 @@ const body = JSON.stringify([require('node:path').basename(process.argv[1]), pro
 const q = require('node:http').request({ socketPath: ${JSON.stringify(socket)}, path: '/cli', method: 'POST', headers: { 'content-length': Buffer.byteLength(body) } }, (r) => {
   let all = '';
   r.on('data', (part) => { all += part; });
-  r.on('end', () => { const it = JSON.parse(all); process.stderr.write(it.stderr); process.stdout.write(it.stdout, () => { process.exitCode = it.code; }); });
+  r.on('end', () => { const it = JSON.parse(all); process.stderr.write(it.stderr); process.stdout.write(it.bytes ? Buffer.from(it.bytes, 'base64') : it.stdout, () => { process.exitCode = it.code; }); });
 });
 q.on('error', (e) => { console.error(String(e)); process.exitCode = 1; });
 q.end(body);
@@ -92,7 +106,7 @@ q.end(body);
     this.calls.push(`create ${name}`);
     const bad = await this.hook('create', name);
     if (bad !== undefined) return bad;
-    if (this.takes.create) await new Promise((r) => setTimeout(r, this.takes.create));
+    if (this.takes.create) await this.taking('create');
     if (this.boxes.has(name)) return `Conflict. The container name "/${name}" is already in use`;
     for (const m of body.HostConfig.Mounts ?? []) if (m.Type === 'volume' && !this.volumes.has(m.Source)) return `no such volume: ${m.Source}`;
     this.boxes.set(name, { body, running: false, code: 0, waiting: [] });
@@ -103,7 +117,7 @@ q.end(body);
     this.calls.push(`start ${name}`);
     const bad = await this.hook('start', name);
     if (bad !== undefined) return bad;
-    if (this.takes.start) await new Promise((r) => setTimeout(r, this.takes.start));
+    if (this.takes.start) await this.taking('start');
     const it = this.boxes.get(name);
     if (!it) return null;
     if (it.running) return undefined;
@@ -130,11 +144,20 @@ q.end(body);
     if (it) this.calls.push(`remove ${name}`);
     const bad = await this.hook('remove', name);
     if (bad !== undefined) return bad;
-    if (this.takes.remove) await new Promise((r) => setTimeout(r, this.takes.remove));
+    if (this.takes.remove) await this.taking('remove');
     if (!it) return null;
     this.end(it, 137);
     this.boxes.delete(name);
     return undefined;
+  }
+  /** The archive of the published folder, or what Docker says in its place. */
+  private async copy(name: string): Promise<{ bytes: Uint8Array } | { status: number; message: string }> {
+    this.copies.push(name);
+    await this.copying(name);
+    if (!this.boxes.has(name)) return { status: 404, message: `No such container: ${name}` };
+    const it = this.published.get(name);
+    if (it === undefined) return { status: 404, message: `Could not find the file ${PUBLISHED} in container ${name}` };
+    return typeof it === 'number' ? { status: it, message: 'something is wrong' } : { bytes: it };
   }
   waitFor(name: string): Promise<number> | null {
     const it = this.boxes.get(name);
@@ -167,6 +190,10 @@ q.end(body);
       const code = this.waitFor(name);
       return code === null ? noContainer(name) : { status: 200, json: { StatusCode: await code } };
     }
+    if (action === `archive?path=${PUBLISHED}`) {
+      const it = await this.copy(name);
+      return 'bytes' in it ? { status: 200, bytes: it.bytes } : { status: it.status, json: { message: it.message } };
+    }
     const it = this.boxes.get(name);
     return it ? { status: 200, json: { State: { Running: it.running } } } : noContainer(name);
   }
@@ -191,6 +218,10 @@ q.end(body);
     if (verb === 'volume') return this.docker(argv, {});
     if (verb === 'create') return said(await this.create(argv[argv.indexOf('--name') + 1]!, bodyOf(argv) as never));
     if (verb === 'start') return said(await this.startBox(last));
+    if (verb === 'cp' && rest.length === 2 && last === '-' && rest[0]!.endsWith(`:${PUBLISHED}`)) {
+      const it = await this.copy(rest[0]!.slice(0, -PUBLISHED.length - 1));
+      return 'bytes' in it ? { ...OK, bytes: Buffer.from(it.bytes).toString('base64') } : { code: 1, stdout: '', stderr: `Error response from daemon: ${it.message}` };
+    }
     if (verb === 'rm') return said((await this.removeBox(last)) ?? undefined);
     if (verb === 'wait') {
       const code = await this.waitFor(last);

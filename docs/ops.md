@@ -1843,7 +1843,7 @@ switch-host.sh check
 
 `check` copies the records, reads the copy with the new host, and says what stands in the way. It stops nothing and leaves no copy. The Rattle host refuses a setting that it does not know, by
 its name. So the settings of the way out go in `~/.config/charter/egress.env` (mode 600) and not in the host's env, and it needs none for the usual door and facilitator.
-A server with `CHARTER_HOME_WEB_DOMAIN` can't switch before the Rattle host has web names.
+The settings of web names are the same for both hosts. Onion homes (`CHARTER_HOME_ONION`) the Rattle host does not have, so a server with those can't switch.
 
 To read a copy of another server's records, or an old one, by hand. It writes nothing, and asks neither Docker nor the network:
 
@@ -1863,8 +1863,9 @@ switch-host.sh ts          # at any time. --now: do not wait for a quiet moment,
 
 It refuses while a lease waits for its first tick, a tick is due within 5 minutes, or a payment is under way, and says so: try again in some minutes. Then it starts the other unit, and systemd stops the one that ran
 first. It waits up to 3 minutes for an answer, or until the host ended 3 times (a lock of a payment that the last minute left behind is waited for), and compares the offer (without `expiresAt` and the free homes), that each running home is still in the same box, and that each sleeping one is still there. After 20 seconds it compares
-all of that again, since the rounds of a host start after its first answer. Then it looks at the collector and the way out, and at the last line `state:` in the Rattle host's log: `the door is known, leases not up: 0`. The
-host writes one each time that this changes and each hour, and says it nowhere else. While it knows no door it lets nobody in, and it has 3 minutes to learn it. If anything is wrong **the script goes back by itself**, and says what it compared.
+all of that again, since the rounds of a host start after its first answer. It looks at the collector and the way out, and at the last line `state:` in the Rattle host's log: `the door is known, leases not up: 0`. The
+host writes one each time that this changes and each hour, and says it nowhere else. While it knows no door it lets nobody in, and it has 3 minutes to learn it.
+On a server with web names it last asks the new host, as Caddy does (`/ask`), about each home whose web name the old one answered for. A clear no, five times, is wrong. No answer in time, or 503, is not, as visitors can cause those. If anything is wrong **the script goes back by itself**, and says what it compared.
 A home that was closed meanwhile is not opened again by that: then it exits with 4.
 
 **A host that answers is never given up for one that has just failed to**, whichever way it goes. If the way back leads to a host that does not come up, the one that answered is started again and stays, also with a home down, and
@@ -1918,8 +1919,14 @@ systemctl --user is-active charter-host-rattle && systemctl --user restart chart
 
 The same goes for `start` and `restart` of `charter-host-rattle` and of `charter-host` by hand: each stops the other host, with no look at what is due. `switch-host.sh` is for that. To stop both, stop them one after the other: in one command systemd refuses the second (`Transaction order is cyclic`), since each is ordered after the other. `charter-egress` and `charter-host-watch` stop nothing.
 
+**After a switch on a server with web names, look by hand**, since the script asks only whether the names are known and opens no page of a renter's. Take one home with a server on 8080 and one with published files, note
+what they answer before the switch, and compare after it: `curl -sS -o /dev/null -w '%{http_code} %{size_download}\n' https://h<home id>.<name>/`. A home that answers 502 now and did not before sends something that the Rattle host refuses:
+the list is in `rattle/README.md`, "Web names". And `ls /proc/$(systemctl --user show -p MainPID --value charter-host-rattle)/fd | wc -l` is far under 4096, its limit.
+
 **What is different while the Rattle host runs:**
 
+- **Web names are stricter**, and have limits that the TypeScript host has not: 256 connections, 64 requests for one home, and 8 KiB a second at least for a published file. `rattle/README.md`, "Web names", has all of them.
+  The log says `web names on 127.0.0.1:7402` at a start, and `the published files can't be read` of a lease once until they can be again.
 - **It pulls no images.** An image that is missing is a home or a job that can't be opened. **`docker image prune -a` deletes `charter-disk`**, since no container uses it for longer than a moment, and then no home can be opened, moved to another box
   or removed. Never use it on a host. If it happened: `bash deploy/host/install-host.sh images`. The watch alerts on it.
 - **A home that was paid for and whose disk is missing is refused.** The TypeScript host made a new, empty disk there, so its renter lost the files for good, even if the disk was only out of sight. Now the log says `disk_missing`

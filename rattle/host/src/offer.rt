@@ -70,6 +70,10 @@ fn home(it: &Home, free: Option<u64>) -> Json {
     if it.is_root {
         add(&mut out, "root", Json::Bool(true));
     }
+    if it.web.is_some() {
+        add(&mut out, "http", Json::Bool(true));
+        add(&mut out, "staticWeb", Json::Bool(true));
+    }
     if it.sleepers > 0 {
         let mut sleep: Vec<(String, Json)> = Vec::new();
         add(&mut sleep, "hoursPerPaidHour", number(SLEEP_HOURS));
