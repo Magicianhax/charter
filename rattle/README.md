@@ -493,13 +493,13 @@ short numbers takes many times its length. 64 MiB of the line `1` took 1,600 MiB
 ## charter-host
 
 The host in Rattle. **Nothing runs it yet**: the host that runs is `src/host/main.ts`. It reads the same env file, so that one can take the place of the other, and
-the same `leases.json` and `homes.json`. It has every route that the door uses, takes the door's payments, and keeps leases, boxes and homes by itself. It has no web names for
-homes yet (`CHARTER_HOME_WEB_DOMAIN`), and does not collect what it charged: that is `charter-host collect`, in TypeScript, which has the claim key. Only one host may run on a data folder.
+the same `leases.json` and `homes.json`. It has every route that the door uses, takes the door's payments, and keeps leases, boxes and homes by itself. It answers the
+web names of homes. It does not collect what it charged: that is `charter-host collect`, in TypeScript, which has the claim key. Only one host may run on a data folder.
 
 | Command | What it does |
 |---|---|
 | `charter-host run` | Serves on 127.0.0.1 at `CHARTER_HOST_PORT`. It exits with 1 when a setting is wrong, and names it, or when the channel records can't be made ready |
-| `charter-host run` with `--test-door <address>`, `--test-docker <socket>`, `--test-times <wait> <held> <abandoned>`, `--test-gib <bytes>`, `--test-every <door> <sweep>` | For tests: the door's address is given, so the host neither asks for it nor registers; Docker is at another socket, whose name has to end with `.test.sock`; other times for the locks on channel records; a GiB of a disk has fewer bytes; and how often the door's address is read and old homes are removed, in milliseconds. **Each is refused unless the name in `CHARTER_HOST_URL` ends with `.example`**, which nobody can have, so no host that a door can reach runs like this |
+| `charter-host run` with `--test-door <address>`, `--test-docker <socket>`, `--test-times <wait> <held> <abandoned>`, `--test-gib <bytes>`, `--test-every <door> <sweep>`, `--test-web <answer> <request> <taken>` | For tests: the door's address is given, so the host neither asks for it nor registers; Docker is at another socket, whose name has to end with `.test.sock`; other times for the locks on channel records; a GiB of a disk has fewer bytes; how often the door's address is read and old homes are removed; and how long the web names wait, all in milliseconds. **Each is refused unless the name in `CHARTER_HOST_URL` ends with `.example`**, which nobody can have, so no host that a door can reach runs like this |
 | `charter-host ask --test-docker <socket>` | The same Docker for `ask` |
 | `charter-host ask [data folder [wait held abandoned]]` | Answers questions, below. Without `--test-docker` it opens no socket. The three are times of a lock in milliseconds, in place of 5000, 45000 and 60000 |
 
@@ -538,6 +538,7 @@ No contract says that the leases are counted rightly, when a lease is due, when 
 - `rounds.test.ts` and `rounds-slow.test.ts`: starts on what a stop of the host, of Docker or of the machine left, a Docker that is silent, a disk out of sight, sleeps and wakes, the hourly removal, and the door.
 - `killed.test.ts`, `killed-sleep.test.ts` and `killed-anytime.test.ts`: under "When a host is killed", below. `tries.test.ts`: under "Who takes an interval back".
 - `real-host.test.ts`: a guard that lets a whole host see only its own boxes on a real Docker, on a stand-in, and with `CHARTER_REAL_DOCKER=1` one life of a home on a real Docker through it.
+- `web.test.ts` and `site.test.ts`: under "Web names", below.
 - `soak.ts` is no test: it runs a host for an hour under a load that stays the same, and fails if an answer or a count is wrong. It fails too if the highest memory of the last third is over 10% above
   the highest of the middle third, or if it is ever above 32 MiB.
 - `inspect.test.ts` and `docker.test.ts`, only with `CHARTER_REAL_DOCKER=1`: boxes on a real Docker, below. And `disks.test.ts`: homes on real loop devices.
@@ -561,7 +562,6 @@ The TypeScript host takes these. The message starts with the name of the setting
 | `X402_FACILITATOR_URL` | Another than `https://facilitator.payai.network` | The way out has its address |
 | `CHARTER_HOME_ONION` | On | There are no onion homes |
 | `CHARTER_ANON_HS_DIR`, `CHARTER_ANON_PIDFILE` | Unless empty | Only onion homes use them. Homes with no `CHARTER_HOME_PUBLIC_HOST` are onion homes, so that is refused too |
-| `CHARTER_HOME_WEB_DOMAIN`, `CHARTER_HOME_WEB_LISTEN_PORT` | Unless empty | There are no web names yet |
 | `CHARTER_CORE_PAID` | `off` and `shadow` | The rule is always on. Not set is the same as `on` here, where it is `off` for the TypeScript host |
 | `CHARTER_CLAIM_ADDRESS` | If it is missing, or not in lower case or with its checksum | New: the TypeScript host does not read it |
 | `CHARTER_EGRESS_DOOR_PORT`, `CHARTER_EGRESS_FACILITATOR_PORT` | If it is no port | New |
@@ -862,6 +862,52 @@ or `charter-disk-<home>-<time>` for `mkfs.ext4`. Each has no network, a read-onl
 | `mkfs.ext4` and `losetup` | The machine's own, `losetup` with `sudo`, with no time limit | Those in `charter-disk`. Without that image the host says so at start and goes on, and no home can be made, opened or removed. Another version of `mkfs.ext4` may turn on other features of ext4: that of Debian trixie adds `orphan_file` and `metadata_csum_seed` to what Ubuntu 24.04 has. Linux 6.8 mounts both |
 | Onion addresses | Made if they are on | Never made, and the settings for them are refused, above. An `onion` that a lease's record has is kept |
 
+### Web names
+
+With `CHARTER_HOME_WEB_DOMAIN` each home has the name `h<its id>.<that domain>`. Caddy ends TLS, asks `GET /ask?domain=<name>` whether a name may have a certificate, and brings the requests to 127.0.0.1 at
+`CHARTER_HOME_WEB_LISTEN_PORT`, or 7402. `web.rt` finds the home, `relay.rt` of the base passes the request to the home's own port and its answer back, `site.rt` reads what a home publishes, and `copies.rt` keeps
+the copies of that. **No contract speaks of any of it.** Rattle checked that the code does not panic, and that a head which `relay.rt` starts from has no header with a line of its own in it, as under "HTTP heads and bodies". The rest is tested.
+
+- **A request goes to one home or to none.** `Host` names it, and the request goes to 127.0.0.1 at the port that the home's record has. Before a byte is sent, and with the connection there already, the records are read again: if the
+  lease, the port or what the address serves is another by then, nothing is sent. So a port that became another home's gets no request that was not for it.
+- **The records are asked again every 2 seconds** while anything is passed, also when neither side moves. A home that is closed, asleep, off, or down while it waits for its disk or for Docker is cut off, and a client can tell a cut answer from a whole one if it speaks HTTP/1.1.
+- **What is passed is written anew.** Heads are read by the rules under "HTTP heads and bodies" and written by their functions. Of a body only the bytes go on, in chunks of our own or with one length: no extension, no trailer, nothing after its end. Each request to a home has a connection
+  of its own, so nothing can be left on it for the next.
+- **Little memory.** One thread waits for both sides, and a side is read only when the other has taken what came before. 1 GiB each way, with a length and in chunks, took under 1 MiB more. The host with a flood of 256 connections took under 70 MiB.
+- **Published files** come from Docker's archive of `/home/tenant/charter-public`. It is read in memory and nothing in it is opened: only regular files, only below that folder, and no hidden name but `.well-known`. One read serves all who ask for 10 seconds. A folder that did not change keeps its copy.
+
+| Limit | |
+|---|---|
+| Connections | 256. Fewer if Linux lets the program open few files: a third of what is left after 400. **At the usual 1024 that is 208, so give the unit `LimitNOFILE=4096`.** One more gets 503 |
+| Requests at once to one home | 64. One more gets 503 |
+| The head of a request; between two requests; requests on a connection | 10 seconds; 125 seconds; 1000 |
+| Until a home's answer begins | 60 seconds, as in TypeScript. After that an answer may take any time, and may say nothing for as long as it likes |
+| A whole request; a client that takes nothing of what waits for it | 5 minutes each |
+| An archive; the files in it; how many | 24 MiB; 20 MiB; 1000, as in TypeScript |
+| Reads of folders at once; copies of one home; copies of all | 3; 72 MiB; 256 MiB. At a limit older copies are given up, and who still takes a file from one is cut off |
+
+They share the records and the processors with the rest of the host, and nothing else. With 500 slow clients and a flood beside them, a paid tick, a sleep and a wake each took under 0.2 seconds.
+
+`web.test.ts` sends one script of 83 requests to both hosts, with a home's own server behind them, and compares the answers and what the home saw. Then come the limits, the times, bytes that could be read in two ways, a takedown in each of three ways, a port that changes hands, a real Caddy with the
+site that `install-host.sh` writes, and the large bodies. `site.test.ts` compares 20,000 archives, three in four of them damaged, and 10,000 requests with `src/host/site.ts`.
+
+The TypeScript host takes these, and this one does not:
+
+| What | TypeScript | Here |
+|---|---|---|
+| A request, or a home's answer, that the rules of "HTTP heads and bodies" refuse: among them a header with a byte that is not printable ASCII, two lengths that are the same, a target that does not start with `/`, `CONNECT` | Passed on, some of it | 400, or 502 for an answer. **A home that sends a file's name in raw UTF-8 in `Content-Disposition` gets 502** |
+| `Connection` that names `Host`, `Content-Length` or `Transfer-Encoding` | That header is dropped, and the rest goes on | 400, or 502 for an answer |
+| An answer with 101 that nobody asked for | The request hangs or fails | 502 |
+| Trailers, and extensions of chunks | Trailers are dropped | Both are dropped |
+| `/ask` written in another way, such as `/./ask`, or with an escape in the name | Read as `URL` does | 404 |
+| A path with `//` or `/\` at its start, for no home | Read as `URL` does, where what follows is a host | 400 |
+| A request while another lease has begun in the same home | Goes on | Cut |
+| A client that ends its side and still waits for the answer | Answered | Cut. Caddy does not do that |
+| A home that is down while it waits for its disk or for Docker | Asked, and 502 | 503 |
+| A size in an archive with space around it that is not ASCII, a length of a pax record in another form than digits, or a name over 4096 bytes | Read | The files can't be read: 503 |
+| Any number of connections, requests to a home, and copies of folders | | The limits above |
+| A read of the folder that failed | Tried again by the next request | The same, but not for a second |
+
 ### Questions
 
 `charter-host ask` reads no setting. Only `l`, `t`, `O`, `d` and those about channel records open files, the last in the folder that it is given, and only `0` opens a socket. A question and an answer have the form that they have for
@@ -893,12 +939,14 @@ or `charter-disk-<home>-<time>` for `mkfs.ext4`. Each has no network, a read-onl
 | `X` | A proxy as a box reaches it, for `[proxy]`, or null if it is not taken | `shape` |
 | `O` | The output of a job in base64, for `[data folder, lease id]` | The codes |
 | `0` | What one call to Docker gives, for `[call, argument, ..]`: `{"ok": ..}`, or `{"bad": .., "why": ..}`. **It does what it says to the Docker of `--test-docker`** | `op` without that option, `shape` |
+| `w` | The files in the archive of a published folder, `[[name, base64], ..]` | `too_big`, `bad` |
+| `W` | The answer to a request for one, `[status, headers, base64]`. A line with `[method, target, state]` comes first, where `state` is `files`, `none` or `too_big`, and then the archive | Those of `w`, `shape` |
 | `u` | Whether each step of some tries of one tick says that the interval is to be taken back, for `[[what, index], ..]`. `what` is `added` or `found` when a try begins, and `charged` or `failed` when it ends | `shape` |
 | `d` | How many disks fit, for `["fit", free, pending, GiB of one]`, or what is free and what disks may still grow by, for `["room", folder]`. Bytes are written as strings | `shape` |
 | any other | | `op` |
 
 The call `homes` of `0`, for `[settings, MiB of a disk for each GiB of the settings, [[[step, argument, ..], ..], ..]]`, is one host with several requests at once, each a list of steps. **It writes in the folders of
-those settings.** `R`, `S`, `N`, `l` and `t` are in `host/src/ask_rules.rt`, `d` and `homes` in `host/src/ask_disks.rt`, `P`, `Q`, `X`, `O` and `0` in `host/src/ask_boxes.rt`, and those about payments, `p` to `g` and `A` to `J`, in `host/src/ask/paid.rt`. To add one, add a line to `answer` in `host/src/ask.rt` and to this table. A test asks it with `askHost()`. To add a setting, add its name to
+those settings.** `R`, `S`, `N`, `l` and `t` are in `host/src/ask_rules.rt`, `d` and `homes` in `host/src/ask_disks.rt`, `P`, `Q`, `X`, `O` and `0` in `host/src/ask_boxes.rt`, `w` and `W` in `host/src/ask_site.rt`, and those about payments, `p` to `g` and `A` to `J`, in `host/src/ask/paid.rt`. To add one, add a line to `answer` in `host/src/ask.rt` and to this table. A test asks it with `askHost()`. To add a setting, add its name to
 `KNOWN` and its line to `read` in `host/src/config.rt`, its values to `VALUES` in `config.test.ts`, and a row to `docs/env.md`. To add a
 route, see `host/src/routes.rt`.
 

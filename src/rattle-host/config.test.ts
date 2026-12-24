@@ -81,7 +81,6 @@ const DIFFERENT: Array<{ setting: RegExp; when: (env: Env, name: string) => bool
   { setting: /^X402_FACILITATOR_URL$/, when: (env, name) => trimmed(env, name) !== 'https://facilitator.payai.network', why: 'the way out says where the facilitator is' },
   { setting: /^CHARTER_HOME_ONION$/, when: isOn, why: 'no onion homes here' },
   { setting: /^CHARTER_ANON_(HS_DIR|PIDFILE)$/, when: (env, name) => trimmed(env, name) !== '', why: 'only onion homes use them, and a host whose homes have no public address needs them' },
-  { setting: /^CHARTER_HOME_WEB_(DOMAIN|LISTEN_PORT)$/, when: (env, name) => trimmed(env, name) !== '', why: 'no web names here yet' },
   { setting: /^CHARTER_CORE_PAID$/, when: (env, name) => ['off', 'shadow'].includes(trimmed(env, name)), why: 'the rule is always on here' },
   { setting: /^CHARTER_(DATA|HOME)_DIR$/, when: (env, name) => isOddFolder(trimmed(env, name)), why: 'path.join drops such parts, and after a link that can be another folder' },
   { setting: /^CHARTER_PROXY$/, when: (env, name) => !isPlainProxy(trimmed(env, name)), why: 'URL rewrites it for a proxy on the loopback, and only for these forms is it known here how' },
@@ -149,8 +148,9 @@ const VALUES: Record<string, [good: string[], bad: string[]]> = {
   CHARTER_HOME_ONION: [['0', 'off', 'x'], ['1', 'True', 'yes']],
   CHARTER_ANON_HS_DIR: [[], ['/hs.d']],
   CHARTER_ANON_PIDFILE: [[], ['/pid']],
-  CHARTER_HOME_WEB_DOMAIN: [[], ['homes.example.net', '*.x', 'a']],
-  CHARTER_HOME_WEB_LISTEN_PORT: [[], ['7402', '0', '65536']],
+  CHARTER_HOME_WEB_DOMAIN: [['homes.example.net', 'Homes.Example.NET', 'a.b', '1.2', `${'a'.repeat(63)}.b`, 'x-y.z', `${'a.'.repeat(99)}bc`],
+    ['*.x', 'a', 'https://a.b', 'a.b/x', 'a.b.', '.a.b', 'a..b', '-a.b', 'a-.b', 'a.b-', 'a_b.c', 'a b.c', `${'a'.repeat(64)}.b`, `${'a.'.repeat(99)}bcd`, 'a.b:80']],
+  CHARTER_HOME_WEB_LISTEN_PORT: [['7402', '1', '65535'], ['0', '65536', 'x']],
   CHARTER_HOME_DIR: [['/srv/homes', '/srv/homes/', 'homes', '/'], ODD_FOLDERS],
   CHARTER_HOME_NETWORK: [['net'], []],
   CHARTER_HOME_SOCKS_PORT: [['1', '9150', '65535'], ['0', '65536', 'x']],
@@ -255,11 +255,9 @@ test("each setting name in both servers' env files is known", { skip }, async ()
     assert.ok(SAMPLE[name], name);
     return [name, SAMPLE[name]!];
   }));
-  const [rattle, hel1, later] = await ours([RATTLE, HEL1, HEL1.filter((name) => name !== 'CHARTER_HOME_WEB_DOMAIN')].map((names) => ({ env: env(names), free: 1 })));
+  const [rattle, hel1] = await ours([RATTLE, HEL1].map((names) => ({ env: env(names), free: 1 })));
   assert.equal(compare(env(RATTLE), 1, rattle!), 'same');
-  // hel1 has web names, so it can't switch before Task 10. Nothing else there is refused.
-  assert.match((hel1 as { refusal: string }).refusal, /^CHARTER_HOME_WEB_DOMAIN is not supported/);
-  assert.equal(compare(env(HEL1.filter((name) => name !== 'CHARTER_HOME_WEB_DOMAIN')), 1, later!), 'same');
+  assert.equal(compare(env(HEL1), 1, hel1!), 'same');
 });
 
 // ---- The program itself
@@ -274,8 +272,8 @@ test('refused at start, by name', { skip }, async () => {
     ['CHARTER_CORE_PAID', { ...FULL, CHARTER_CORE_PAID: 'shadow' }],
     ['CHARTER_CLAIM_ADDRESS', without(FULL, 'CHARTER_CLAIM_ADDRESS')],
     ['CHARTER_CLAIM_KEY_FILE', without(FULL, 'CHARTER_CLAIM_KEY_FILE')],
-    ['CHARTER_HOME_WEB_DOMAIN', { ...HOMES, CHARTER_HOME_WEB_DOMAIN: 'homes.example.net' }],
-    ['CHARTER_HOME_WEB_DOMAIN', { ...FULL, CHARTER_HOME_WEB_DOMAIN: 'homes.example.net' }],
+    ['CHARTER_HOME_WEB_DOMAIN', { ...HOMES, CHARTER_HOME_WEB_DOMAIN: '*.homes.example.net' }],
+    ['CHARTER_HOME_PUBLIC_HOST', { ...without(HOMES, 'CHARTER_HOME_PUBLIC_HOST'), CHARTER_HOME_WEB_DOMAIN: 'homes.example.net' }],
     ['CHARTER_ANON_HS_DIR', { ...HOMES, CHARTER_ANON_HS_DIR: '/x' }],
     ...['/srv//data', './data', '.', '..', '/srv/x/../data'].flatMap((dir): Array<[string, Env]> => [
       ['CHARTER_DATA_DIR', { ...HOMES, CHARTER_DATA_DIR: dir }],

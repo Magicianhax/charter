@@ -1,0 +1,300 @@
+//! The host's copies of what homes publish: `siteReader` of src/host/site.ts, with limits on their memory.
+//!
+//! One read of a home's folder serves all who ask within 10 seconds. A folder that did not change keeps the copy that there is, also for those who are still
+//! taking a file from it. Of one that did, the older copy goes when the last of them is done. A renter can change the folder again and again while somebody takes files slowly, so
+//! the memory for all copies has a limit, and that of one home another. At the limit older copies are given up, and who still takes a file from one is cut off.
+//!
+//! No lock is held while Docker is asked. No contract speaks of it.
+
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use crate::boxes::container_name;
+use crate::docker::{self, Copied};
+use crate::host::{Host, about};
+use crate::site::{self, Published, Site, SiteBad};
+
+/// How long a copy is served before the folder is read again, and how long one is kept that nobody asks for.
+const FRESH_MS: u64 = 10000;
+const IDLE_MS: u64 = 600000;
+/// For how long a read that failed is not tried again.
+const FAILED_MS: u64 = 1000;
+/// How long Docker may take, and how long is waited for a read that another began, or for a place to begin one.
+const COPY_MS: u64 = 20000;
+const WAIT_MS: u64 = 25000;
+const LOOK_MS: u64 = 20;
+/// How many folders are read at once. One lease has one of them at most.
+const READS: usize = 3;
+/// The most bytes in the copies of all homes, and of one.
+const ALL_BYTES: usize = 268435456;
+const HOME_BYTES: usize = 75497472;
+
+/// An archive that was read, and the files in it.
+#[derive(Drop)]
+pub struct Copy {
+    tar: Vec<u8>,
+    site: Site,
+    /// Its memory is wanted for a newer one.
+    is_given_up: AtomicBool,
+    _in_all: Room,
+    _in_home: Room,
+}
+
+impl Copy {
+    pub fn is_given_up(&self) -> bool {
+        self.is_given_up.load(Ordering::Relaxed)
+    }
+}
+
+/// Bytes that count as taken until this is dropped.
+struct Room {
+    of: Arc<AtomicUsize>,
+    count: usize,
+}
+
+impl Room {
+    /// Keeps only as many of its bytes.
+    fn shrink(&mut self, count: usize) {
+        let less = self.count.saturating_sub(count);
+        self.count = self.count.saturating_sub(less);
+        self.of.fetch_sub(less, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.of.fetch_sub(self.count, Ordering::Relaxed);
+    }
+}
+
+/// Only called with the lock of `Copies` held, so no two take the last.
+fn take_room(of: &Arc<AtomicUsize>, count: usize, most: usize) -> Option<Room> {
+    if of.load(Ordering::Relaxed).saturating_add(count) > most {
+        return None;
+    }
+    of.fetch_add(count, Ordering::Relaxed);
+    Some(Room { of: of.clone(), count })
+}
+
+/// What there was in a home's folder.
+#[derive(Drop, Clone)]
+pub enum Read {
+    Files(Arc<Copy>),
+    Nothing,
+    TooBig,
+}
+
+impl Read {
+    pub fn published(&self) -> Published<'_> {
+        match self {
+            Read::Files(copy) => Published::Files(copy.tar.as_slice(), &copy.site),
+            Read::Nothing => Published::Nothing,
+            Read::TooBig => Published::TooBig,
+        }
+    }
+
+    pub fn is_given_up(&self) -> bool {
+        match self {
+            Read::Files(copy) => copy.is_given_up(),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Kept {
+    lease_id: String,
+    /// None before the first read has ended, and after one that failed.
+    last: Option<Read>,
+    /// When the last read began that has ended, and whether it failed.
+    at: u64,
+    has_failed: bool,
+    is_reading: bool,
+    /// The bytes in this lease's copies, and all of these copies that may still be there.
+    bytes: Arc<AtomicUsize>,
+    older: Vec<Arc<Copy>>,
+}
+
+#[derive(Drop)]
+pub struct Copies {
+    kept: Mutex<Vec<Kept>>,
+    bytes: Arc<AtomicUsize>,
+}
+
+/// What to do about a request.
+enum Next {
+    Take(Read),
+    Failed,
+    Wait,
+    Read(Room, Room),
+}
+
+impl Copies {
+    pub fn new() -> Copies {
+        Copies { kept: Mutex::new(Vec::new()), bytes: Arc::new(AtomicUsize::new(0)) }
+    }
+
+    /// What this lease's home publishes. None if it can't be read now.
+    #[unconfined]
+    pub fn read(&self, host: &Host, lease_id: &str) -> Option<Read> {
+        let until = crate::now()?.saturating_add(WAIT_MS);
+        loop {
+            let now = crate::now()?;
+            match self.next(lease_id, now) {
+                Next::Take(read) => return Some(read),
+                Next::Failed => return None,
+                Next::Read(in_all, in_home) => return self.renew(host, lease_id, now, in_all, in_home),
+                Next::Wait if now >= until => return None,
+                Next::Wait => {
+                    let _ = thread::try_sleep(Duration::from_millis(LOOK_MS));
+                }
+            }
+        }
+    }
+
+    /// Forgets the copies that nobody asked for in a while.
+    pub fn tidy(&self, now: u64) {
+        forget_idle(&mut self.kept.lock(), now);
+    }
+
+    fn next(&self, lease_id: &str, now: u64) -> Next {
+        let mut kept = self.kept.lock();
+        forget_idle(&mut kept, now);
+        let mut reads: usize = 0;
+        let mut is_known = false;
+        for it in kept.as_slice() {
+            if it.is_reading {
+                reads = reads.saturating_add(1);
+            }
+            is_known = is_known || it.lease_id.as_str() == lease_id;
+        }
+        if !is_known {
+            kept.push(Kept {
+                lease_id: lease_id.to_string(),
+                last: None,
+                at: 0,
+                has_failed: false,
+                is_reading: false,
+                bytes: Arc::new(AtomicUsize::new(0)),
+                older: Vec::new(),
+            });
+        }
+        for it in kept.as_mut_slice() {
+            if it.lease_id.as_str() != lease_id {
+                continue;
+            }
+            let age = now.saturating_sub(it.at);
+            if it.has_failed && age <= FAILED_MS {
+                return Next::Failed;
+            }
+            if let Some(last) = &it.last {
+                if age <= FRESH_MS {
+                    return Next::Take(last.clone());
+                }
+            }
+            if it.is_reading || reads >= READS {
+                return Next::Wait;
+            }
+            // Room for the longest there may be, before the first byte comes.
+            let Some(in_home) = take_room(&it.bytes, site::LONGEST, HOME_BYTES) else {
+                give_up(&mut it.older);
+                return Next::Wait;
+            };
+            let Some(in_all) = take_room(&self.bytes, site::LONGEST, ALL_BYTES) else {
+                drop(in_home);
+                break;
+            };
+            it.is_reading = true;
+            return Next::Read(in_all, in_home);
+        }
+        // Those that are not fresh make room, whosever they are.
+        for it in kept.as_mut_slice() {
+            give_up(&mut it.older);
+            if !it.is_reading && now.saturating_sub(it.at) > FRESH_MS {
+                if let Some(Read::Files(copy)) = std::mem::replace(&mut it.last, None) {
+                    copy.is_given_up.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        Next::Wait
+    }
+
+    /// Reads the folder, for all who wait.
+    #[unconfined]
+    fn renew(&self, host: &Host, lease_id: &str, began: u64, mut in_all: Room, mut in_home: Room) -> Option<Read> {
+        let got = match container_name(lease_id) {
+            Ok(name) => docker::copy_out(host.socket.as_str(), name.as_str(), site::FOLDER, site::LONGEST, COPY_MS).ok(),
+            Err(_) => None,
+        };
+        let read = match got {
+            Some(Copied::NoFile) => Some(Read::Nothing),
+            Some(Copied::TooBig) => Some(Read::TooBig),
+            Some(Copied::Tar(tar)) => match site::read(tar.as_slice()) {
+                Ok(site) => {
+                    // What grew as it came may have twice the room that it needs.
+                    let mut exact: Vec<u8> = Vec::with_capacity(tar.len());
+                    exact.extend_from_slice(tar.as_slice());
+                    in_all.shrink(exact.len());
+                    in_home.shrink(exact.len());
+                    Some(Read::Files(Arc::new(Copy { tar: exact, site, is_given_up: AtomicBool::new(false), _in_all: in_all, _in_home: in_home })))
+                }
+                Err(SiteBad::TooBig) => Some(Read::TooBig),
+                Err(SiteBad::Broken) => None,
+            },
+            None => None,
+        };
+        if read.is_none() {
+            about(lease_id, "the published files can't be read", "");
+        }
+        let mut kept = self.kept.lock();
+        for it in kept.as_mut_slice() {
+            if it.lease_id.as_str() != lease_id {
+                continue;
+            }
+            it.is_reading = false;
+            it.at = began;
+            it.has_failed = read.is_none();
+            if let (Some(Read::Files(old)), Some(Read::Files(new))) = (&it.last, &read) {
+                if old.tar == new.tar {
+                    return Some(Read::Files(old.clone()));
+                }
+            }
+            if let Some(Read::Files(old)) = std::mem::replace(&mut it.last, read.clone()) {
+                it.older.push(old);
+            }
+            forget_done(&mut it.older);
+        }
+        read
+    }
+}
+
+fn forget_idle(kept: &mut Vec<Kept>, now: u64) {
+    let mut rest: Vec<Kept> = Vec::new();
+    for mut it in std::mem::replace(kept, Vec::new()) {
+        forget_done(&mut it.older);
+        if it.is_reading || now.saturating_sub(it.at) <= IDLE_MS || it.at == 0 {
+            rest.push(it);
+        }
+    }
+    *kept = rest;
+}
+
+/// Drops the copies that nobody takes a file from any more.
+fn forget_done(older: &mut Vec<Arc<Copy>>) {
+    let mut rest: Vec<Arc<Copy>> = Vec::new();
+    for copy in std::mem::replace(older, Vec::new()) {
+        if Arc::strong_count(&copy) > 1 {
+            rest.push(copy);
+        }
+    }
+    *older = rest;
+}
+
+fn give_up(older: &mut Vec<Arc<Copy>>) {
+    for copy in older.as_slice() {
+        copy.is_given_up.store(true, Ordering::Relaxed);
+    }
+    forget_done(older);
+}
