@@ -1,0 +1,36 @@
+-- Counting a tick, and taking it back.
+--
+-- A lease's paid time is `paid_through`, the moment it runs out, or None before its first tick, whose time counts from `now`.
+-- `Lease`, `Sleep` and the rest are the types of src/lease.rt and src/sleep.rt.
+
+from RattleGenerated.Prelude use None, Ok, Option, Result, Some, ℕ, ◌*◌, ◌+◌, ◌≡◌
+from Rattle.job.types use
+    Added, Awake, lease-Lease as Lease, lease-Refused as Refused, lease-Tick as Tick, sleep-Phase as Phase,
+    sleep-Sleep as Sleep
+
+-- How many hours one paid hour lasts: what the lease says while it sleeps, falls asleep or wakes, and else 1.
+abbrev pub rate_in : Phase → ℕ → ℕ
+rate_in Awake _ = 1
+rate_in _ hours = hours
+
+abbrev pub rate : Option Sleep → ℕ
+rate None = 1
+rate (Some it) = rate_in it.phase it.hours_per_paid_hour
+
+abbrev pub time_of : (now : ℕ) → Option ℕ → ℕ
+time_of now None = now
+time_of _ (Some time) = time
+
+-- `after` is `before` with the tick `index` counted: it was the next one, the count is one more, the paid time is exactly one
+-- interval more, at the rate in force, and that rate is the same.
+abbrev pub Counted : (before after : Lease) (index now interval : ℕ) → Type 0
+Counted before after index now interval =
+    (index ≡ before.paid_intervals)
+      × (after.paid_intervals ≡ before.paid_intervals + 1)
+      × (after.paid_through ≡ Some (time_of now before.paid_through + interval * rate before.sleep))
+      × (rate after.sleep ≡ rate before.sleep)
+
+-- What `on_tick` may do: count the next tick, or leave the lease as it was.
+abbrev pub NextOnly : (before after : Lease) (index now interval : ℕ) → Result Tick Refused → Type 0
+NextOnly before after index now interval (Ok Added) = Counted before after index now interval
+NextOnly before after _ _ _ _ = after ≡ before

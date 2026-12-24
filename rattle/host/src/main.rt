@@ -20,6 +20,9 @@
 //!
 //! Answers questions about the rules, for tests (ask.rt). Those about channel records need the folder, and take such times too.
 //!
+//! `--test-docker <path>` right after `run` or `ask` gives another socket for Docker, for tests. The name of the socket has to end with `.test.sock`, which
+//! Docker's own does not, and for `run` the name of the host with `.example`, as above. `ask` speaks to no Docker without it.
+//!
 //! It exits with 2 for any other arguments. No contract speaks of any of this.
 
 #![targets("x86_64-linux")]
@@ -62,6 +65,24 @@ mod routes;
 
 /// Leases for tests.
 mod stand_in;
+/// Boxes: what each is given, and the way to Docker.
+mod ask_boxes;
+mod boxes;
+mod docker;
+
+/// Homes: their disks, and all else of them on the machine.
+mod ask_disks;
+mod disks;
+mod homes;
+
+/// Leases and homes: their rules, their records, and the questions of tests about them.
+mod ask_rules;
+mod kept;
+mod lease;
+mod records;
+mod shapes;
+mod sleep;
+mod slots;
 
 use base::framed::{ERRORS, OUTPUT, write_all};
 use base::http::head::Request;
@@ -71,6 +92,7 @@ use base::signer::{Address, checksummed, parse_address};
 use channels::{Place, Times};
 use config::Config;
 use stand_in::Leases;
+use docker::DockerBad;
 
 /// What `paid::decide` answers. It is here since that file and its specs look for it at the root, as in charter-core.
 #[derive(Clone, Copy)]
@@ -83,13 +105,25 @@ pub enum Credited {
     UntilBig,
 }
 
-const USAGE: &str = "usage: charter-host run [--test-door <address> [--test-lease <folder> [wait held abandoned]]] | ask [data folder [wait held abandoned]]\n";
+const USAGE: &str = "usage: charter-host run [--test-docker <socket>] [--test-door <address> [--test-lease <folder> [wait held abandoned]]] | ask [--test-docker <socket>] [data folder [wait held abandoned]]\n";
+
+/// How long the host waits at start for Docker to say its version.
+const VERSION_MS: u64 = 5000;
 
 /// What the arguments ask for.
 #[derive(Drop)]
 enum Command {
-    Run(Option<Address>, Option<StandIn>),
-    Ask(Option<Place>),
+    Run(Tests),
+    /// The data folder, and the socket.
+    Ask(Option<Place>, Option<String>),
+}
+
+/// What only tests give to `run`.
+#[derive(Drop)]
+struct Tests {
+    door: Option<Address>,
+    docker: Option<String>,
+    stand_in: Option<StandIn>,
 }
 
 /// What `--test-lease` gives.
@@ -104,28 +138,34 @@ fn read_arguments() -> Option<Command> {
     let mut arguments = env::args();
     let _ = arguments.next_bytes()?;
     let name = arguments.next_bytes()?;
-    let Some(option) = arguments.next_bytes() else {
-        return if name == b"run" { Some(Command::Run(None, None)) } else if name == b"ask" { Some(Command::Ask(None)) } else { None };
-    };
-    if name == b"ask" {
-        let Ok(folder) = str::from_utf8(option) else { return None; };
-        return match read_times(&mut arguments)? {
-            Some(times) => Some(Command::Ask(Some(Place::with_times(folder, times)))),
-            None => Some(Command::Ask(Some(Place::new(folder)))),
-        };
-    }
-    let Ok(address) = str::from_utf8(arguments.next_bytes()?) else { return None; };
-    let door = parse_address(address)?;
-    if name != b"run" || option != b"--test-door" {
+    let is_run = name == b"run";
+    if !is_run && name != b"ask" {
         return None;
     }
-    let Some(option) = arguments.next_bytes() else { return Some(Command::Run(Some(door), None)); };
-    let Ok(folder) = str::from_utf8(arguments.next_bytes()?) else { return None; };
-    if option != b"--test-lease" {
-        return None;
+    let mut tests = Tests { door: None, docker: None, stand_in: None };
+    while let Some(option) = arguments.next_bytes() {
+        if !is_run && !option.starts_with(b"--") {
+            let Ok(folder) = str::from_utf8(option) else { return None; };
+            let place = match read_times(&mut arguments)? {
+                Some(times) => Place::with_times(folder, times),
+                None => Place::new(folder),
+            };
+            return Some(Command::Ask(Some(place), tests.docker));
+        }
+        let Ok(value) = str::from_utf8(arguments.next_bytes()?) else { return None; };
+        if option == b"--test-door" && is_run && tests.door.is_none() {
+            tests.door = Some(parse_address(value)?);
+        } else if option == b"--test-docker" && tests.docker.is_none() && value.ends_with(".test.sock") {
+            tests.docker = Some(value.to_string());
+        } else if option == b"--test-lease" && is_run && tests.door.is_some() {
+            // The last option, since the times come after it.
+            tests.stand_in = Some(StandIn { leases: Leases(value.to_string()), times: read_times(&mut arguments)? });
+            return Some(Command::Run(tests));
+        } else {
+            return None;
+        }
     }
-    let times = read_times(&mut arguments)?;
-    Some(Command::Run(Some(door), Some(StandIn { leases: Leases(folder.to_string()), times })))
+    Some(if is_run { Command::Run(tests) } else { Command::Ask(None, tests.docker) })
 }
 
 /// The times that the last arguments give, or Some(None) if there are no more. None if they are not three.
@@ -158,7 +198,8 @@ fn now() -> Option<u64> {
 
 /// Serves until it is stopped. It returns only when it can't, with why.
 #[unconfined]
-fn run(test_door: Option<Address>, stand_in: Option<StandIn>) -> String {
+fn run(tests: Tests) -> String {
+    let Tests { door: test_door, docker: test_docker, stand_in } = tests;
     let c = match config::read(variables().as_slice()) {
         Ok(c) => c,
         Err(why) => return why,
@@ -166,6 +207,31 @@ fn run(test_door: Option<Address>, stand_in: Option<StandIn>) -> String {
     if test_door.is_some() && !is_for_tests(&c) {
         return "--test-door is for tests: the name in CHARTER_HOST_URL has to end with .example".to_string();
     }
+    if test_docker.is_some() && !is_for_tests(&c) {
+        return "--test-docker is for tests: the name in CHARTER_HOST_URL has to end with .example".to_string();
+    }
+    let socket = match &test_docker {
+        Some(path) => path.as_str(),
+        None => docker::SOCKET,
+    };
+    // Docker may start after this host, so only its own word that it is another version counts here. `docker::ready` asks again.
+    let is_up = match docker::speaks(socket, VERSION_MS) {
+        Err(DockerBad::Refused(why)) => return why,
+        said => said.is_ok(),
+    };
+    if is_up && c.home.is_some() {
+        if let Some(why) = disks::missing_image(socket) {
+            let mut line = "charter-host: ".to_string();
+            line.push_str(why.as_str());
+            line.push('\n');
+            let _ = write_all(ERRORS, line.as_bytes());
+        }
+    }
+    // Nothing uses them yet. A file that can't be read stops the host here, before it answers anyone.
+    let _records = match records::Records::open(c.data_dir.as_str(), c.home.is_some()) {
+        Ok(it) => it,
+        Err(why) => return why,
+    };
     let (leases, times) = match stand_in {
         Some(it) => (Some(it.leases), it.times),
         None => (None, None),
@@ -297,10 +363,13 @@ fn is_for_tests(c: &Config) -> bool {
 #[unconfined]
 fn main() -> u8 {
     match read_arguments() {
-        Some(Command::Ask(place)) => ask::serve(place),
-        Some(Command::Run(door, stand_in)) => {
+        Some(Command::Ask(place, socket)) => ask::serve(place, match &socket {
+            Some(path) => Some(path.as_str()),
+            None => None,
+        }),
+        Some(Command::Run(tests)) => {
             let mut line = "charter-host: ".to_string();
-            line.push_str(run(door, stand_in).as_str());
+            line.push_str(run(tests).as_str());
             line.push('\n');
             let _ = write_all(ERRORS, line.as_bytes());
             1

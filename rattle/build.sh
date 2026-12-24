@@ -166,6 +166,11 @@ as_many refused credits-half-the-time host "$(goals paid-decide)" src/paid.rt 'C
 as_many refused more-than-one-price host 'goal returns-then-signed-balance-clause-decides' src/payment.rt 'if signed != total {' 'if signed < total {'
 as_many refused no-look-at-the-balance host 'goal returns-then-signed-claimed-clause-decides' src/payment.rt 'if signed > balance {' 'if false {'
 as_many refused one-more-than-signed host 'goal returns-clause-decides' src/payment.rt 'Charge::To(signed)' 'Charge::To(signed.saturating_add(1))'
+# Leases. A tick that was counted before and is counted again; one lease over the limit; an interval taken back at the full rate
+# though the home sleeps.
+as_many refused a-tick-twice host "$(goals lease-on_tick)" src/lease.rt 'if index < l.paid_intervals {' 'if false {'
+as_many refused one-too-many host "$(goals slots-may_open)" src/slots.rt 'live < max &&' 'live <= max &&'
+as_many refused gives-back-at-rate-1 host "$(goals sleep-without_interval)" src/sleep.rt 'interval.checked_mul(hours_per_paid_hour(l))' 'interval.checked_mul(1)'
 finish
 
 rm -rf bin

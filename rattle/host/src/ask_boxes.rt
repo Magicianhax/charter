@@ -1,0 +1,143 @@
+//! The questions of `charter-host ask` about boxes: `P`, `Q`, `X`, `O` and `0` (rattle/README.md, "Questions"). Only `0` speaks to Docker,
+//! and only when the program was started with a socket for tests.
+
+use crate::ask::{count, home_flag, shape};
+use crate::base::base64::encode;
+use crate::base::json::{self, Json};
+use crate::boxes::{self, BoxBad, code_name};
+use crate::config::Config;
+use crate::docker::{self, Copied, DockerBad};
+use crate::kept::HomeRecord;
+use crate::lease::Lease;
+use crate::offer::{add, number};
+use crate::shapes::{read_home, read_lease};
+
+#[unconfined]
+pub fn answer(operation: u8, bytes: &[u8], socket: Option<&str>) -> Result<Json, String> {
+    let Ok(Json::Arr(items)) = json::read(bytes) else { return Err(shape()); };
+    match (operation, items.as_slice()) {
+        (b'P', [settings, has_web, lease, home]) => {
+            let (c, lease, home) = of_box(settings, has_web, lease, home)?;
+            coded(boxes::spec(&lease, home.as_ref(), &c))
+        }
+        (b'Q', [Json::Str(home_id), Json::Str(image)]) => coded(boxes::seed_spec(home_id.as_str(), image.as_str())),
+        (b'X', [Json::Str(proxy)]) => Ok(match boxes::proxy_in_box(proxy.as_str()) {
+            Some(it) => Json::Str(it),
+            None => Json::Null,
+        }),
+        (b'O', [Json::Str(data_dir), Json::Str(id)]) => match boxes::output(data_dir.as_str(), id.as_str()) {
+            Ok(it) => Ok(Json::Str(encode(it.as_slice()))),
+            Err(bad) => Err(code_name(bad.code).to_string()),
+        },
+        (b'0', [Json::Str(name), ..]) => {
+            let Some(socket) = socket else { return Err("op".to_string()); };
+            let Some((_, args)) = items.as_slice().split_first() else { return Err(shape()); };
+            step(socket, name.as_str(), args)
+        }
+        _ => Err(shape()),
+    }
+}
+
+fn of_box(settings: &Json, has_web: &Json, lease: &Json, home: &Json) -> Result<(Config, Lease, Option<HomeRecord>), String> {
+    let Json::Bool(has_web) = has_web else { return Err(shape()); };
+    let c = home_flag(settings, *has_web)?;
+    let home = match home {
+        Json::Null => None,
+        _ => Some(read_home(home.clone())?),
+    };
+    Ok((c, read_lease(lease.clone())?, home))
+}
+
+fn coded(it: Result<Json, BoxBad>) -> Result<Json, String> {
+    match it {
+        Ok(v) => Ok(v),
+        Err(bad) => Err(code_name(bad.code).to_string()),
+    }
+}
+
+/// One call. `{"ok": ..}` is what it gave, and `{"bad": .., "why": ..}` its error.
+#[unconfined]
+fn step(socket: &str, name: &str, args: &[Json]) -> Result<Json, String> {
+    Ok(match (name, args) {
+        ("create", [Json::Str(name), spec]) => done(docker::create(socket, name.as_str(), spec)),
+        ("start", [Json::Str(name)]) => done(docker::start(socket, name.as_str())),
+        ("wait", [Json::Str(name), ms]) => told(match docker::wait(socket, name.as_str(), count(ms)?) {
+            Ok(Some(code)) => Ok(Json::Int(code)),
+            Ok(None) => Ok(Json::Null),
+            Err(bad) => Err(bad),
+        }),
+        ("remove", [Json::Str(name)]) => done(docker::remove(socket, name.as_str())),
+        ("running", [Json::Str(name)]) => told(match docker::running(socket, name.as_str()) {
+            Ok(it) => Ok(Json::Bool(it)),
+            Err(bad) => Err(bad),
+        }),
+        ("ready", []) => done(docker::ready(socket)),
+        ("runOnce", [Json::Str(name), spec, ms]) => told(match docker::run_once(socket, name.as_str(), spec, count(ms)?) {
+            Ok(it) => {
+                let mut out: Vec<(String, Json)> = Vec::new();
+                add(&mut out, "code", Json::Int(it.code));
+                add(&mut out, "out", Json::Str(encode(it.out.as_slice())));
+                add(&mut out, "err", Json::Str(encode(it.err.as_slice())));
+                Ok(Json::Obj(out))
+            }
+            Err(bad) => Err(bad),
+        }),
+        ("copyOut", [Json::Str(name), Json::Str(path), limit, ms]) => {
+            let Ok(limit) = usize::try_from(count(limit)?) else { return Err(shape()); };
+            told(match docker::copy_out(socket, name.as_str(), path.as_str(), limit, count(ms)?) {
+                Ok(Copied::Tar(it)) => Ok(Json::Str(encode(it.as_slice()))),
+                Ok(Copied::NoFile) => Ok(number(404)),
+                Ok(Copied::TooBig) => Ok(number(413)),
+                Err(bad) => Err(bad),
+            })
+        }
+        ("volumeMake", [Json::Str(name), Json::Str(device)]) => done(docker::volume_make(socket, name.as_str(), device.as_str())),
+        ("volumeDevice", [Json::Str(name)]) => told(match docker::volume_device(socket, name.as_str()) {
+            Ok(it) => Ok(Json::Str(it)),
+            Err(bad) => Err(bad),
+        }),
+        ("volumeRemove", [Json::Str(name)]) => done(docker::volume_remove(socket, name.as_str())),
+        ("box", [settings, has_web, lease, home]) => {
+            let (c, lease, home) = of_box(settings, has_web, lease, home)?;
+            boxed(boxes::create(socket, &lease, home.as_ref(), &c))
+        }
+        ("homes", [settings, mib, lanes]) => return crate::ask_disks::lanes(socket, settings, mib, lanes),
+        ("seed", [Json::Str(home_id), Json::Str(image)]) => boxed(boxes::seed(socket, home_id.as_str(), image.as_str())),
+        _ => return Err(shape()),
+    })
+}
+
+fn done(it: Result<(), DockerBad>) -> Json {
+    told(match it {
+        Ok(()) => Ok(Json::Bool(true)),
+        Err(bad) => Err(bad),
+    })
+}
+
+fn told(it: Result<Json, DockerBad>) -> Json {
+    let (bad, why) = match it {
+        Ok(v) => {
+            let mut out: Vec<(String, Json)> = Vec::new();
+            add(&mut out, "ok", v);
+            return Json::Obj(out);
+        }
+        Err(DockerBad::Unavailable(why)) => ("Unavailable", why),
+        Err(DockerBad::Refused(why)) => ("Refused", why),
+        Err(DockerBad::Missing) => ("Missing", String::new()),
+    };
+    failed(bad, why)
+}
+
+fn boxed(it: Result<(), BoxBad>) -> Json {
+    match it {
+        Ok(()) => done(Ok(())),
+        Err(bad) => failed(code_name(bad.code), bad.why.as_str().to_string()),
+    }
+}
+
+pub fn failed(bad: &str, why: String) -> Json {
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "bad", Json::Str(bad.to_string()));
+    add(&mut out, "why", Json::Str(why));
+    Json::Obj(out)
+}

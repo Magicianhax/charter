@@ -66,6 +66,13 @@ function isPlainUrl(text: string): boolean {
 /** Whether a folder has a part `.` or `..`, or an empty one. Slashes at its end are no part. */
 const isOddFolder = (path: string): boolean => /[^/]/.test(path) && path.replace(/\/+$/, '').replace(/^\//, '').split('/').some((part) => ['', '.', '..'].includes(part));
 
+/** A proxy that `boxes::proxy_in_box` takes. */
+function isPlainProxy(text: string): boolean {
+  const [, host, port] = /^(?:https?|socks5h?):\/\/([a-z0-9._-]+)(?::([1-9]\d{0,4}))?\/?$/.exec(text) ?? [];
+  if (host === undefined || Number(port ?? 1) > 65535 || host.split('.').some((label) => !/^[a-z0-9_-]{1,63}$/.test(label))) return false;
+  return !/^(\d+|0x.*)$/.test(host.split('.').at(-1)!) || /^(0|[1-9]\d*)(\.(0|[1-9]\d*)){3}$/.test(host) && host.split('.').every((n) => Number(n) <= 255);
+}
+
 /** What the Rattle host refuses and the TypeScript host takes: the setting that it names, when, and why. rattle/README.md lists them too. */
 const DIFFERENT: Array<{ setting: RegExp; when: (env: Env, name: string) => boolean; why: string }> = [
   { setting: /./, when: (env, name) => /[^ -~]/.test((env[name] ?? '').replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '')), why: 'JavaScript and Rattle trim, lower and match such characters in other ways' },
@@ -77,6 +84,7 @@ const DIFFERENT: Array<{ setting: RegExp; when: (env: Env, name: string) => bool
   { setting: /^CHARTER_HOME_WEB_(DOMAIN|LISTEN_PORT)$/, when: (env, name) => trimmed(env, name) !== '', why: 'no web names here yet' },
   { setting: /^CHARTER_CORE_PAID$/, when: (env, name) => ['off', 'shadow'].includes(trimmed(env, name)), why: 'the rule is always on here' },
   { setting: /^CHARTER_(DATA|HOME)_DIR$/, when: (env, name) => isOddFolder(trimmed(env, name)), why: 'path.join drops such parts, and after a link that can be another folder' },
+  { setting: /^CHARTER_PROXY$/, when: (env, name) => !isPlainProxy(trimmed(env, name)), why: 'URL rewrites it for a proxy on the loopback, and only for these forms is it known here how' },
   { setting: /^CHARTER_CLAIM_ADDRESS$/, when: (env, name) => !/^0x[0-9a-f]{40}$/.test(trimmed(env, name)), why: 'new: this host never sees the key' },
   { setting: /^CHARTER_EGRESS_(DOOR|FACILITATOR)_PORT$/, when: (env, name) => !(/^\d+$/.test(trimmed(env, name)) && Number(trimmed(env, name)) >= 1 && Number(trimmed(env, name)) <= 65535), why: 'new' },
 ];
@@ -124,7 +132,7 @@ const VALUES: Record<string, [good: string[], bad: string[]]> = {
   X402_FACILITATOR_URL: [['https://facilitator.payai.network'], ['https://other.example']],
   CHARTER_DATA_DIR: [['/srv/data', '/srv/data/', '/srv/data//', 'data', 'a/b', '/', '//', '/srv/.data', '/srv/..data'], ODD_FOLDERS],
   CHARTER_ALLOW_IMAGES: [['charter-job-python', ' charter-job-python , charter-job-fetch,', 'a,a', 'charter-job-python,charter-home', 'charter-hermes', 'charter-rattle-home,x', 'charter-job-rattle'], [',', ' , ,']],
-  CHARTER_PROXY: [['socks5://172.17.0.1:9150', 'x'], []],
+  CHARTER_PROXY: [['socks5://172.17.0.1:9150', 'socks5://127.0.0.1:9150', 'socks5h://localhost', 'http://a.example:8080/', 'https://a_b-c'], ['x', 'SOCKS5://172.17.0.1:9150', 'http://u:p@a.example', 'http://A.example', 'http://a.example:080', 'http://a.example:65536', 'http://a.example/x', 'http://127.1:80', 'http://0x7f.1', 'http://[::1]:1', 'ftp://a.example', 'http://']],
   CHARTER_JOB_DNS: [['172.17.0.1', '010.0.0.255'], ['172.17.0', '1.2.3.4.5', '1.2.3.256', '1.2.3.0001', '1..2.3', 'a.b.c.d']],
   CHARTER_RUNTIME: [['runsc', 'io.x_y-z', 'a', 'a'.repeat(64)], ['-runsc', '.x', 'a b', 'a/b', 'a'.repeat(65)]],
   CHARTER_MAX_LEASES: [['1', '2', '3', '10', '9007199254740991'], ['0', '9007199254740992', 'x', '-1']],
@@ -209,7 +217,7 @@ test('10,000 random env files: both refuse, or both give the same offer', { skip
 test('each value alone: both take it, both refuse it, or the difference is listed', { skip }, async () => {
   const cases = [FULL, HOMES].flatMap((base) => Object.entries(VALUES).flatMap(([name, [good, bad]]) => [...good, ...bad].map((value) => ({ env: { ...base, [name]: value }, free: 1 }))));
   // Those that are read only beside another.
-  cases.push(...VALUES.CHARTER_JOB_DNS!.flat().map((v) => ({ env: { ...FULL, CHARTER_PROXY: 'x', CHARTER_JOB_DNS: v }, free: 1 })));
+  cases.push(...VALUES.CHARTER_JOB_DNS!.flat().map((v) => ({ env: { ...FULL, CHARTER_PROXY: 'http://a', CHARTER_JOB_DNS: v }, free: 1 })));
   cases.push({ env: { ...HOMES, CHARTER_RUNTIME: 'runsc', CHARTER_HOME_ROOT: '1', CHARTER_HOME_SLEEP_MAX: '3', CHARTER_RATTLE: 'run' }, free: 1 });
   cases.push({ env: { ...FULL, CHARTER_ALLOW_IMAGES: 'charter-job-rattle', CHARTER_RATTLE: 'prove', CHARTER_JOB_MEMORY_MIB: '4096' }, free: 1 });
   const got = await ours(cases);
