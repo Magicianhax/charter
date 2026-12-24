@@ -8,7 +8,7 @@ import { closeAndStop, homesFree } from '../host/loop.js';
 import { paidVerdict } from '../host/paid-rule.js';
 import type { Runner } from '../host/runner.js';
 import { openHandler } from '../host/server.js';
-import { fixTickPrices, LeaseStore } from '../host/store.js';
+import { LeaseStore } from '../host/store.js';
 import * as lease from '../lease.js';
 import * as sleep from '../sleep.js';
 import type { Lease, Offer } from '../types.js';
@@ -215,7 +215,7 @@ async function closed(leases: Lease[], homes: HomeRecord[], l: Lease, intervalMs
 test('300,000 random leases through each rule match TypeScript: 80,000 on the rules of many leases, of homes and of new leases', { skip }, async () => {
   const random = seeded(66);
   const tally = new Tally();
-  const KINDS = ['refusal', 'homesFree', 'close', 'allocatePort', 'retentionMsOf', 'isSweepDue', 'fixTickPrices', 'newLease'];
+  const KINDS = ['refusal', 'homesFree', 'close', 'allocatePort', 'retentionMsOf', 'isSweepDue', 'newLease'];
   for (let round = 0; round < 8; round++) {
     const cases = await Promise.all(Array.from({ length: 10_000 }, async (_, i): Promise<{ name: string; args: unknown[]; want: unknown }> => {
       const name = KINDS[i % KINDS.length]!;
@@ -261,12 +261,6 @@ test('300,000 random leases through each rule match TypeScript: 80,000 on the ru
           const end = (home.lastClosedAt ?? NOW) + pick(random, [24 * HOUR, 7 * 24 * HOUR, retentionMsOf(home)]) + random(3) - 1;
           return { name, args: [home, isHeld, end], want: isSweepDue(home, new Set(isHeld ? [home.homeId] : []), end) };
         }
-        case 'fixTickPrices': {
-          const store = new LeaseStore();
-          leases.forEach((l) => store.put(l));
-          fixTickPrices(store, 18_446_744_073_709_551_615n);
-          return { name, args: [leases, '18446744073709551615'], want: store.all() };
-        }
         default: {
           const like = randomLease(random);
           const homeId = random(3) ? pick(random, HOME_IDS) : null;
@@ -300,13 +294,12 @@ test('300,000 random leases through each rule match TypeScript: 80,000 on the ru
       const theirs = json(want);
       if (!isDeepStrictEqual(ours, theirs)) assert.deepEqual(ours, theirs, `${name} ${JSON.stringify(args)}`);
       if (name === 'refusal') tally.add(`refusal ${want} ${'SSH_KEYS' in (args[1] as Lease).job.args ? 'home' : 'job'}`);
-      else if (name === 'fixTickPrices') tally.add(`fixTickPrices ${isDeepStrictEqual(theirs, args[0]) ? 'same' : 'changed'}`);
       else tally.add(`${name} ${name === 'newLease' ? (want === null ? 'null' : lease.isHome(want as Lease) ? 'home' : 'job') : want}`);
     }
   }
   tally.least(200, 'refusal null home', 'refusal null job', 'refusal busy home', 'refusal busy job', 'refusal home_in_use home', 'homesFree 0', 'homesFree 1', 'homesFree 3',
     'close held true', 'close held false', 'close known true', 'close known false', 'allocatePort 22000', 'allocatePort 22005', 'allocatePort 22099', 'allocatePort null',
-    'retentionMsOf 86400000', 'retentionMsOf 604800000', 'isSweepDue true', 'isSweepDue false', 'fixTickPrices same', 'fixTickPrices changed', 'newLease null', 'newLease home', 'newLease job');
+    'retentionMsOf 86400000', 'retentionMsOf 604800000', 'isSweepDue true', 'isSweepDue false', 'newLease null', 'newLease home', 'newLease job');
 });
 
 test('2,000 random chains of 50 steps match', { skip }, async () => {

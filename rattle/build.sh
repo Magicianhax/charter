@@ -170,6 +170,8 @@ as_many refused one-more-than-signed host 'goal returns-clause-decides' src/paym
 # though the home sleeps.
 as_many refused a-tick-twice host "$(goals lease-on_tick)" src/lease.rt 'if index < l.paid_intervals {' 'if false {'
 as_many refused one-too-many host "$(goals slots-may_open)" src/slots.rt 'live < max &&' 'live <= max &&'
+# The records: a change of the leases that `Contents` does not know of, so that it would not be undone.
+as_many refused a-change-that-nobody-notes host 'error: a field here is private' src/rounds.rt 'r.each_lease(has_no_price, |l| fix_tick_price(l, price));' 'for l in r.leases.as_mut_slice() { if has_no_price(l) { fix_tick_price(l, price); } }'
 as_many refused gives-back-at-rate-1 host "$(goals sleep-without_interval)" src/sleep.rt 'interval.checked_mul(hours_per_paid_hour(l))' 'interval.checked_mul(1)'
 finish
 

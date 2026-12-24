@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { coreRunsHere, seeded } from '../door/test-core.js';
 import { HomeStore, type HomeRecord } from '../host/homes.js';
-import { LeaseStore } from '../host/store.js';
+import { fixTickPrices, LeaseStore } from '../host/store.js';
 import { freePort } from '../rattle-base/serve.js';
 import type { Lease } from '../types.js';
 import { askHost } from './ask.js';
@@ -129,6 +129,60 @@ test('a full disk: the change is not visible, and the next one that fits is save
   assert.deepEqual(await records(dir, [['putBoth', LEASE, HOME], ['putLease', large], ['read'], ['putLease', OTHER], ['read']]),
     ['ok', 'StorageFull', json([[LEASE], [HOME]]), 'ok', json([[LEASE, OTHER], [HOME]])]);
   assert.deepEqual(held(dir, 'leases.json'), json([LEASE, OTHER]));
+});
+
+test('a change of many steps of which one file can not be written: memory and both files are as before', { skip }, async (t) => {
+  const more = { ...HOME, homeId: HOME_IDS[1]!, port: 22_001 };
+  const all = [['putLease', { ...LEASE, paidIntervals: 4 }], ['restart', LEASE.id], ['putLease', OTHER], ['restart', OTHER.id], ['putHome', more], ['markHome', HOME.homeId], ['removeHome', HOME.homeId], ['restartAll']];
+  for (const blocked of ['leases.json', 'homes.json']) {
+    const dir = folder(t);
+    assert.deepEqual(await records(dir, [['putBoth', LEASE, HOME]]), ['ok']);
+    const files = ['leases.json', 'homes.json'].map((name) => readFileSync(join(dir, name), 'utf8'));
+    const was = json([[LEASE], [HOME]]);
+    mkdirSync(join(dir, `${blocked}.tmp-rt`, 'x'), { recursive: true });
+    // Twice, so that the second starts from what the first put back.
+    assert.deepEqual(await records(dir, [['many', all, 'ok'], ['read'], ['files'], ['many', all, 'ok'], ['read'], ['files']]), Array(2).fill(['IsADirectory', was, files]).flat(), blocked);
+    rmSync(join(dir, `${blocked}.tmp-rt`), { recursive: true });
+    const [a, b] = [{ ...LEASE, paidIntervals: 4, restarts: 3 }, { ...OTHER, restarts: 3 }];
+    assert.deepEqual(await records(dir, [['read'], ['many', all, 'ok'], ['read']]), [was, 'ok', json([[a, b], [more]])]);
+  }
+});
+
+test('each file has the very bytes that all of its records give when they are written as one value', { skip }, async (t) => {
+  const random = seeded(18);
+  const dir = folder(t);
+  const odd = { ...LEASE, id: '03'.repeat(16), job: { image: 'é"\\\n\u0001\u2028😀', args: {} }, later: [1.5, 1e21, null, {}] } as Lease;
+  const [leases, homes] = [[LEASE, odd, ...Array.from({ length: 300 }, () => randomLease(random))], HOME_IDS.map((id) => randomHome(random, id))];
+  const steps = [...leases.map((l) => ['putLease', l]), ...homes.map((it) => ['putHome', it])];
+  const looks = [['files'], ['asOne']];
+  // One record, all of them, and none.
+  const said = await records(dir, [...steps.slice(0, 1), ['putHome', HOME], ...looks, ...steps, ...looks, ...[HOME, ...homes].map((it) => ['removeHome', it.homeId]), ...looks]) as any[];
+  const pairs = said.filter((it) => Array.isArray(it));
+  assert.equal(pairs.length, 6);
+  for (const n of [0, 2, 4]) assert.deepEqual(pairs[n], pairs[n + 1]);
+  assert.deepEqual([JSON.parse(pairs[2][0]), pairs[4][1]], [json(leases), '[]']);
+  // No lease is ever removed, so a file with none is one that was there at the start. It is not written while nothing changes.
+  writeFileSync(join(dir, 'leases.json'), '[]');
+  const [files, asOne] = (await records(dir, [['putHome', HOME], ...looks]) as any[]).slice(1);
+  assert.deepEqual(files, asOne);
+  assert.equal(files[0], '[]');
+});
+
+test('the start fixes the price of 10,000 random leases as in TypeScript, in memory and in the file', { skip }, async (t) => {
+  const random = seeded(19);
+  const dir = folder(t);
+  const store = new LeaseStore(join(dir, 'leases.json'));
+  const leases = [...new Map(Array.from({ length: 10_000 }, () => randomLease(random)).map((l) => [l.id, l])).values()];
+  const text = JSON.stringify(leases);
+  writeFileSync(join(dir, 'leases.json'), text);
+  const mine = new LeaseStore();
+  leases.forEach((l) => mine.put(l));
+  fixTickPrices(mine, 18_446_744_073_709_551_615n);
+  const want = json(mine.all()) as Lease[];
+  const changed = want.filter((l, i) => l.tickPrice !== leases[i]!.tickPrice).length;
+  assert.ok(changed > 500 && changed < 9_000, `${changed} changed`);
+  assert.deepEqual(await records(dir, [['fixTickPrices', '18446744073709551615'], ['read']]), ['ok', [want, []]]);
+  assert.deepEqual(store.all(), want);
 });
 
 test('many threads: a reader never sees a change that was not saved, and no change is lost', { skip }, async (t) => {
@@ -277,12 +331,18 @@ test('3,000 random changes of many steps: each is there whole once it is saved, 
     if (isSaved) {
       for (const [to, from] of [[leases, nextLeases], [homes, nextHomes]] as Array<[Map<string, unknown>, Map<string, unknown>]>) { to.clear(); for (const [id, it] of from) to.set(id, it); }
     }
-    steps.push(['read']);
-    want.push(json([[...leases.values()], [...homes.values()]]));
+    // What it has in memory, and what is on the disk.
+    const both = json([[...leases.values()], [...homes.values()]]);
+    steps.push(['read'], ['files']);
+    want.push(both, both);
   }
   assert.ok(Math.min(...Object.values(ends)) > 500, JSON.stringify(ends));
   const said = await records(dir, steps) as unknown[];
-  want.forEach((it, i) => assert.deepEqual(said[i], it, `step ${i}: ${JSON.stringify(steps[i - (i % 2)])}`));
+  want.forEach((it, i) => {
+    // A file is not made before it has a record.
+    const got = i % 3 === 2 ? (said[i] as Array<string | null>).map((text) => JSON.parse(text ?? '[]') as unknown) : said[i];
+    assert.deepEqual(got, it, `step ${i}: ${JSON.stringify(steps[i - (i % 3)])}`);
+  });
   assert.deepEqual([held(dir, 'leases.json'), held(dir, 'homes.json')], json([[...leases.values()], [...homes.values()]]));
 });
 

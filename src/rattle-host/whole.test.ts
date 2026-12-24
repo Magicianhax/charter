@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { HostQueue } from '../door/host-queue.js';
 import { coreRunsHere } from '../door/test-core.js';
 import { homeJob } from '../jobs.js';
+import type { Lease } from '../types.js';
 import { KEYS } from './leases.js';
 import { ID, PRICE, offerOf, recordFile } from './tills.js';
 import { KINDS, World, type Got, type Kind } from './world.js';
@@ -248,6 +249,29 @@ test('a lease is charged its own price, also after the host\'s has gone up', { s
   await w.start('ours');
   assert.equal((await w.tick(id, 1)).status, 200);
   assert.equal(w.charged(), 2);
+});
+
+test('leases from before prices were fixed: a start leaves leases.json as the TypeScript host does', { skip, timeout: 60_000 }, async (t) => {
+  const w = await World.make(t, { ...HOUR, CHARTER_MAX_LEASES: '3', CHARTER_MAX_HOMES: '3' });
+  await w.start('ours');
+  const [a, b] = [await withHome(w, 0), await withHome(w, 1)];
+  await w.until('both homes have their address', () => w.lease(a).access && w.lease(b).access);
+  await w.kill();
+  w.env.CHARTER_TICK_PRICE = '99000';
+  const { tickPrice: _, ...old } = w.lease(a);
+  const closed = { ...old, id: 'c'.repeat(32), state: 'closed', closedReason: 'missed_tick' };
+  const text = JSON.stringify([closed, old, w.lease(b)]);
+  const after = [];
+  for (const kind of KINDS) {
+    writeFileSync(join(w.dataDir, 'leases.json'), text);
+    await w.start(kind);
+    await w.until('each lease has its address', () => w.leases().filter((l) => l.access).length === 3);
+    after.push(w.leases());
+    await w.kill();
+  }
+  const [theirs, ours] = after as [Lease[], Lease[]];
+  assert.deepEqual(ours, theirs);
+  assert.deepEqual(ours, [closed, { ...old, tickPrice: '99000' }, (JSON.parse(text) as Lease[])[2]]);
 });
 
 /** Changes the record of the door's channel by hand, as only time does it. */

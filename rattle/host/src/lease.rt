@@ -173,16 +173,7 @@ pub fn lease_tick_price(l: &Lease, current: u64) -> u64 {
     }
 }
 
-/// Fixes the price of each live lease that has none, from before prices were fixed. The host does this when it starts, before
-/// it takes a tick.
-pub fn fix_tick_prices(leases: &mut Vec<Lease>, current: u64) {
-    for l in leases.as_mut_slice() {
-        if has_no_price(l) {
-            fix_tick_price(l, current);
-        }
-    }
-}
-
+/// A live lease from before prices were fixed. The host fixes the price of each when it starts, before it takes a tick.
 pub fn has_no_price(l: &Lease) -> bool {
     is_live(l) && l.tick_price.is_none()
 }
