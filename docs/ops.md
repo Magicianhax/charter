@@ -1870,10 +1870,12 @@ A home that was closed meanwhile is not opened again by that: then it exits with
 **A host that answers is never given up for one that has just failed to**, whichever way it goes. If the way back leads to a host that does not come up, the one that answered is started again and stays, also with a home down, and
 the script ends with 4 and says why.
 
-**If no host answers**, run either command, at any time: `switch-host.sh ts` or `switch-host.sh rattle`. It does not refuse then and compares nothing. It starts the host that you ask for, again if it hangs, and if that does not answer in 3 minutes, the other one. If neither does,
-it leaves the one that you asked for, which systemd goes on starting, and says `NO HOST ANSWERS` with the reasons.
+**If no host answers**, run either command, at any time: `switch-host.sh ts` or `switch-host.sh rattle`. It does not refuse then and compares nothing. A host counts as not there once it gave no answer for 20 seconds, which is longer than the pause after which systemd starts it again. It starts the host that you ask for, again if it hangs, and if that does not answer in 3 minutes, the other one. If neither does,
+it leaves the one that you asked for, and says `NO HOST ANSWERS` with the reasons, and whether systemd goes on starting that host. If `ts` ends with the Rattle host this way, it has not checked that host's settings, images, claim address and records, and says so.
 
-On a server where the switch to the Rattle host was finished, `rattle` only looks, and changes nothing: it exits with 0, or with 4 and what is wrong. If the switch was cut off, the next run finishes it, and goes back only at a quiet moment.
+**The host that runs is the one that a boot starts, and it alone**, however `rattle` or `ts` ends, a refusal too. If a host was started or enabled by hand, either command puts that right, and `check` only says it. With both enabled, a boot was seen to start neither.
+
+On a server where the switch to the Rattle host was finished, `rattle` only looks, and touches no host: it exits with 0, or with 4 and what is wrong. If the switch was cut off, the next run finishes it, and goes back only at a quiet moment.
 It exits with 0 when it is done, 1 when it refused and stopped nothing, 3 when it went back, and 4 when a person has to look now. If it was killed or the connection dropped, run it again, to either side.
 What it said is in `~/.local/state/charter-switch/log`.
 

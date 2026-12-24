@@ -13,6 +13,7 @@
 # Then it compares what the new host shows with what it saw before, at once and again after a while: the offer, the box of each running home, and that each
 # sleeping one is still there. And it looks at the services beside the host, and at what the host says of itself in its log: that it knows its door, and that no
 # lease is down. If anything is wrong it goes back by itself. On a server where a switch to the Rattle host was finished, `rattle` only looks.
+# However `rattle` or `ts` ends, a refusal too, the host that runs is the one that a boot starts, and it alone.
 #
 # It exits with 0 when it is done, 1 when it refused and the host was never stopped, 2 for wrong arguments, 3 when it went back, and 4 when a person is needed.
 # It may be killed, or lose its connection, at any point: run it again, to either side. It names settings and shows no value and no address, and of an id only 8 characters.
@@ -31,6 +32,7 @@ STATE="$HOME/.local/state/charter-switch"
 SEEN="$STATE/seen"               # what the last host showed, while a switch is under way
 WAIT="${SWITCH_WAIT:-180}"       # seconds for a host to answer. The unit itself waits up to 120 for Docker, and a lock left behind holds a start up for 60
 POLL="${SWITCH_POLL:-2}"
+PAUSE="${SWITCH_PAUSE:-20}"      # seconds until a host that gives no answer is taken for one that is not there. systemd starts one that ended again after 5
 SETTLE="${SWITCH_SETTLE:-20}"    # seconds after the first look until all is looked at again: the rounds of a host start after its first answer
 QUIET_MS=300000                  # no tick may be due this soon
 
@@ -54,7 +56,10 @@ exec 9> "$STATE/switch.lock" || exit 1
 flock -n 9 || refuse "another switch is under way"
 
 ctl() { systemctl --user "$@" 9>&-; }
+state_now() { ctl is-active "$1" 2>/dev/null; }
 is_on() { [ "$(ctl is-active "$1" 2>/dev/null)" = active ]; }
+# In the pause before systemd starts it again too, and while it is being started.
+is_kept_on() { case "$(state_now "$1")" in active|activating|reloading|deactivating) ;; *) return 1 ;; esac; }
 is_enabled() { [ "$(ctl is-enabled "$1" 2>/dev/null)" = enabled ]; }
 pid_of() { ctl show -p MainPID --value "$1" 2>/dev/null; }
 
@@ -230,6 +235,23 @@ only() { # <the unit that a boot is to start> <the other>
   ctl disable "$2" >/dev/null 2>&1 || say "WARNING: $2 may still be enabled. With both enabled a boot may start neither: systemctl --user disable $2"
 }
 
+# **However this ends, the host that runs is enabled, and it alone.** It is the last thing at every end of the script, so no way through it can miss it.
+one_enabled() {
+  local code=$? it other
+  for it in "$TS" "$RATTLE"; do
+    is_kept_on "$it" || continue
+    if [ "$it" = "$TS" ]; then other="$RATTLE"; else other="$TS"; fi
+    if is_enabled "$it" && ! is_enabled "$other"; then return; fi
+    if [ "$want" = check ]; then say "WARNING: $it runs, and a boot may start the other host, or neither. switch-host.sh ts, or rattle, puts that right"; return; fi
+    only "$it" "$other"
+    if is_enabled "$it" && ! is_enabled "$other"; then say "a boot now starts $it, the host that runs, and not the other one. That was not so before"; return; fi
+    say "WARNING: $it runs, and a boot may not start it, or start neither host. Look at: systemctl --user is-enabled $it $other"
+    [ "$code" != 0 ] || exit 4
+    return
+  done
+}
+trap one_enabled EXIT
+
 # ---- The services beside the hosts
 
 # charter-core's watch reads what the TypeScript host writes, and would call for help about the Rattle host.
@@ -308,21 +330,36 @@ trap 'told=1' TERM INT
 
 name_of() { if [ "$1" = "$RATTLE" ]; then echo "the Rattle host"; else echo "the TypeScript host"; fi; }
 other_of() { if [ "$1" = "$RATTLE" ]; then echo "$TS"; else echo "$RATTLE"; fi; }
-is_up() { is_on "$1" && answers; }
-bring() { # <unit> [restart]: a boot starts it too. A start stops the other host first
+# Whether this host runs and answers. It is given longer than the pause after which systemd starts it again, unless systemd does not mean to.
+is_up() {
+  local until=$(( $(date +%s) + PAUSE ))
+  while is_kept_on "$1"; do
+    ! { is_on "$1" && is_well; } || return 0
+    [ "$(date +%s)" -le "$until" ] || return 1
+    sleep "$POLL"
+  done
+  return 1
+}
+bring() { # <unit> [restart]: a boot starts it too, from before it is started. A start stops the other host first
   only "$1" "$(other_of "$1")" || say "WARNING: $1 can't be enabled, so a boot does not start it"
   ctl "${2:-start}" "$1" >/dev/null 2>&1
 }
 settle() { if [ "$1" = "$RATTLE" ]; then rest_core_watch; else settle_ts; fi; forget; }
 
 # The last words, for a person. Never return.
+unchecked=""
 stays() { # <unit> <what is wrong with it, or nothing> <why the other one is not on>
   settle "$1"
-  say "$(name_of "$1") answers, and stays${2:+, but $2}. The other one is not on: $3. Look at both: journalctl --user -u $1, and -u $(other_of "$1")"; exit 4
+  say "$(name_of "$1") answers, and stays${2:+, but $2}. The other one is not on: $3. $unchecked""Look at both: journalctl --user -u $1, and -u $(other_of "$1")"; exit 4
 }
 none_answers() { # <the unit that is left on> <why>
+  local how="$1 is not on, and systemd does not start it by itself"
   settle "$1"
-  say "NO HOST ANSWERS: $2. systemd goes on starting $1. Look at it now: journalctl --user -u $1. switch-host.sh ts, or rattle, tries both hosts again"; exit 4
+  case "$(state_now "$1")" in
+    active|reloading) how="$1 is on, and hangs or is not done with its start" ;;
+    activating|deactivating) how="systemd goes on starting $1" ;;
+  esac
+  say "NO HOST ANSWERS: $2. $how. Look at it now: journalctl --user -u $1. switch-host.sh ts, or rattle, tries both hosts again"; exit 4
 }
 
 # Starts a host again that answered before the other one failed. Returns only if it does not answer any more, with `why`.
@@ -356,15 +393,17 @@ repair() { # <unit>
   trap '' TERM INT; told=""
   say "NO HOST ANSWERS. Bringing $(name_of "$want")"
   forget
-  if is_on "$want"; then
-    # It may be about to answer: a start waits for Docker.
+  if is_kept_on "$want"; then
+    # It may be about to answer: a start waits for Docker, and for a lock that was left behind.
+    only "$want" "$(other_of "$want")"
     comes_up "$want" || bring "$want" restart
   else
-    [ "$want" = "$TS" ] || stands_in_the_way
+    # The copy of the records was only to be read.
+    [ "$want" = "$TS" ] || { stands_in_the_way; drop_copy; }
     if [ -n "$why" ]; then
       first="$why"
       say "$first. So it is the TypeScript host"
-      if is_on "$TS"; then bring "$TS" restart; else bring "$TS"; fi
+      if is_kept_on "$TS"; then bring "$TS" restart; else bring "$TS"; fi
       wrong "$TS"
       ! is_up "$TS" || stays "$TS" "$why" "$first"
       none_answers "$TS" "$first; $why"
@@ -376,6 +415,7 @@ repair() { # <unit>
   if is_up "$want"; then settle "$want"; say "$(name_of "$want") answers, but $why. Look at it: journalctl --user -u $want"; exit 4; fi
   first="$why"
   say "$first. Trying $(name_of "$(other_of "$want")")"
+  [ "$want" = "$RATTLE" ] || unchecked="Its settings, its images, the claim address and the records were not checked before it was started. "
   if bring "$(other_of "$want")"; then
     wrong "$(other_of "$want")"
     ! is_up "$(other_of "$want")" || stays "$(other_of "$want")" "$why" "$first"
@@ -390,19 +430,19 @@ DATA="${E[CHARTER_DATA_DIR]%/}"
 no_host() { [ "$want" != check ] || refuse "NO HOST ANSWERS: switch-host.sh ts, or rattle, starts one, whatever the time"; repair "$1"; }
 
 to_rattle() {
-  local why compared untold="" busy="" had_egress=1
-  if is_on "$RATTLE"; then
-    if [ "$want" = check ] && answers; then say "the Rattle host is on already"; exit 0; fi
-    # A switch that was cut off goes on below, and its way back leads to a host that answered a moment ago.
-    [ "$want" != check ] && { [ -e "$SEEN" ] || answers; } || no_host "$RATTLE"
+  local why compared untold="" busy="" had_egress=1 is_here=""
+  # A switch that was cut off goes on below also if the Rattle host does not answer, as its way back leads to a host that answered a moment ago.
+  if [ "$want" != check ] && [ -e "$SEEN" ] && is_kept_on "$RATTLE"; then is_here=1
+  elif is_up "$RATTLE"; then is_here=1
   elif ! is_up "$TS"; then no_host "$RATTLE"; fi
-  if is_on "$RATTLE" && [ ! -e "$SEEN" ]; then
+  if [ -n "$is_here" ] && [ "$want" = check ]; then say "the Rattle host is on already"; exit 0; fi
+  if [ -n "$is_here" ] && [ ! -e "$SEEN" ]; then
     # The switch was finished. So this only looks, and the way back is for a person to choose.
     say "the Rattle host is on already: looking at it"
     wrong "$RATTLE" finished
-    [ -z "$why" ] || { say "the Rattle host is on, but $why. Nothing was changed. Back: switch-host.sh ts"; exit 4; }
+    [ -z "$why" ] || { say "the Rattle host is on, but $why. No host was touched. Back: switch-host.sh ts"; exit 4; }
     [ -z "$untold" ] || say "its log does not say any more whether it knows its door and has all homes up, so this can't tell. It says so again within an hour"
-  elif is_on "$RATTLE"; then
+  elif [ -n "$is_here" ]; then
     # An earlier run ended before its checks did. What it saw is of use for a quarter of an hour.
     [ -z "$(find "$SEEN" -mmin +15 2>/dev/null)" ] || forget
     say "the Rattle host is on already, and the switch to it was not finished: looking at it"
@@ -413,8 +453,7 @@ to_rattle() {
       go_back "$why"
     fi
   fi
-  if is_on "$RATTLE"; then
-    if ! is_enabled "$RATTLE" || is_enabled "$TS"; then only "$RATTLE" "$TS" || say "WARNING: $RATTLE can't be enabled, so a boot does not start it"; fi
+  if [ -n "$is_here" ]; then
     rest_core_watch; forget
     say "done: the Rattle host runs. Compared with before: $compared"; exit 0
   fi
@@ -448,7 +487,6 @@ to_ts() {
   local why compared first ts_answered=""
   if is_up "$TS"; then
     forget; wrong "$TS"
-    only "$TS" "$RATTLE" || say "WARNING: $TS can't be enabled, so a boot does not start it"
     settle "$TS"
     [ -z "$why" ] || { say "the TypeScript host is on, but $why. Look at it: journalctl --user -u $TS"; exit 4; }
     say "done: the TypeScript host runs"; exit 0
@@ -462,7 +500,8 @@ to_ts() {
     look || refuse "the Rattle host gives no offer. --now goes on without"
     say "the records are copied to $BACKUP"
   fi
-  [ -z "$told" ] || refuse "the script was told to stop"
+  # What it saw must not stay: the next `rattle` would take a finished switch for one that was cut off.
+  [ -z "$told" ] || { forget; refuse "the script was told to stop"; }
   say "starting the TypeScript host, which stops the Rattle host"
   why=""
   bring "$TS" || why="$TS did not start"
