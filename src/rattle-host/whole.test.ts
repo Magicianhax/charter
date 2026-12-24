@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, statfsSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { HostQueue } from '../door/host-queue.js';
 import { coreRunsHere } from '../door/test-core.js';
 import { homeJob } from '../jobs.js';
 import { KEYS } from './leases.js';
@@ -46,28 +47,36 @@ function alike(ours: unknown, theirs: unknown, ms: number, at: string): void {
 async function life(w: World, kind: Kind) {
   await w.start(kind);
   const plain = new Plain(Date.now());
+  /** The leases that `paying` pays, by their next tick, and how often it has paid. */
+  const paid = new Map<string, number>();
+  let ticked = 0;
   const steps: Array<[string, unknown]> = [];
   const note = async (about: string, got: Promise<Got>): Promise<Got> => {
     const it = await got;
     const { receipt: _, ...rest } = it;
-    steps.push([about, plain.of(rest)]);
+    // Whether `paying` has paid once more by now depends on the clock. What a tick of this script itself is answered does not, and is compared.
+    const { lease } = it.json ?? {};
+    steps.push([about, plain.of(lease && paid.size + ticked > 0 ? { ...rest, json: { ...it.json, lease: { ...lease, paidIntervals: null } } } : rest)]);
     return it;
   };
+  // As the door does it: one payment after another for a host, since each voucher has the running total.
+  const queue = new HostQueue();
+  const tick = (id: string, index: number) => queue.run('', undefined, () => w.tick(id, index));
   const see = (about: string, path: string) => note(about, w.ask('GET', path));
   const post = (about: string, path: string, body: unknown) => note(about, w.ask('POST', path, body));
   const on = (id: string, name = '') => `/v1/leases/${id}${name && `/${name}`}`;
   const open = async (about: string, job: unknown): Promise<string> => String((await note(about, w.open(job))).json.leaseId);
   /** Keeps a lease paid from here on, a tick each second at most, until it is let go. */
-  const paid = new Map<string, number>();
   let isOver = false;
   const paying = (async () => {
     while (!isOver) {
       for (const [id, next] of paid) {
         const { json } = await w.ask('GET', on(id));
         if (json.lease.paidThrough - Date.now() > 3_000 || !paid.has(id)) continue;
-        const got = await w.tick(id, next);
+        const got = await tick(id, next);
         if (got.status !== 200) throw new Error(`${kind}: ${JSON.stringify(got)}\n${w.errors}`);
         paid.set(id, next + 1);
+        ticked++;
       }
       await sleep(200);
     }
@@ -97,14 +106,14 @@ async function life(w: World, kind: Kind) {
   await post('A: web, not one of the three', on(a, 'web'), { web: 'on' });
   await post('A: sleep, not running', on(a, 'sleep'), {});
   await post('A: wake, not running', on(a, 'wake'), {});
-  await note('A: tick 0', w.tick(a, 0));
-  await note('A: tick 0 again', w.tick(a, 0));
+  await note('A: tick 0', tick(a, 0));
+  await note('A: tick 0 again', tick(a, 0));
   // Not before the first: a deposit that a host does not charge is one that the door waits for.
   for (const [about, body] of Object.entries({ 'no index': {}, 'a text': { index: '0' }, 'a part': { index: 0.5 }, 'below 0': { index: -1 } })) {
-    await note(`A: a tick with ${about}`, w.ask('POST', on(a, 'ticks'), body, w.payer.paidFetch(offerOf(), 11_000n)));
+    await note(`A: a tick with ${about}`, queue.run('', undefined, () => w.ask('POST', on(a, 'ticks'), body, w.payer.paidFetch(offerOf(), 11_000n))));
   }
-  await note('A: a tick out of order', w.tick(a, 2));
-  await note('A: tick 1', w.tick(a, 1));
+  await note('A: a tick out of order', tick(a, 2));
+  await note('A: tick 1', tick(a, 1));
   paid.set(a, 2);
   await see('A: output of a home', on(a, 'output/0'));
   await w.until('A has its address', () => w.lease(a).access);
@@ -118,16 +127,16 @@ async function life(w: World, kind: Kind) {
   const j = await open('a job', python());
   await see('the job has no output yet', on(j, 'output/0'));
   await post('the job can\'t sleep', on(j, 'sleep'), {});
-  await note('the job: tick 0', w.tick(j, 0));
+  await note('the job: tick 0', tick(j, 0));
   await w.until('the job is done', () => w.lease(j).state === 'done');
   for (const part of ['0', '1', '2', '3', 'x', '-1', '01']) await see(`the job: part ${part}`, on(j, `output/${part}`));
-  await note('the job is done, and is ticked', w.tick(j, 1));
+  await note('the job is done, and is ticked', tick(j, 1));
   await post('the job is done: web', on(j, 'web'), { web: true });
 
   // Full
   const b = await open('home B', homeJob(KEYS[1]!));
   await open('home C, and there is no place', homeJob(KEYS[2]!));
-  await note('B: tick 0', w.tick(b, 0));
+  await note('B: tick 0', tick(b, 0));
   paid.set(b, 1);
   await offer('the offer of a full host');
 
@@ -152,10 +161,10 @@ async function life(w: World, kind: Kind) {
   await w.until('B is closed', () => w.lease(b).state === 'closed');
   await post('B is closed: web', on(b, 'web'), { web: true });
   await post('B is closed: wake', on(b, 'wake'), {});
-  await note('B is closed, and is ticked', w.tick(b, 9));
+  await note('B is closed, and is ticked', tick(b, 9));
   await w.until('B\'s box is gone', () => !w.town.boxes.has(`charter-${b}`));
   const again = await open('B once more', homeJob(KEYS[1]!));
-  await note('B once more: tick 0', w.tick(again, 0));
+  await note('B once more: tick 0', tick(again, 0));
   await w.until('B has its address', () => w.lease(again).access);
   isOver = true;
   await paying;
