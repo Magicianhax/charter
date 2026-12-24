@@ -82,6 +82,8 @@ case "$url" in
     if [ -e "$T/lossy" ]; then if [ -e "$T/lost" ]; then rm "$T/lost"; else touch "$T/lost"; exit 28; fi; fi; if [ -e "$T/offer-$who" ]; then cat "$T/offer-$who"; else jq -c ".expiresAt=$RANDOM" "$T/offer"; fi ;;
   http://127.0.0.1:3781/v1/door) { [ -e "$T/on/charter-egress" ] && [ ! -e "$T/broken/door" ]; } || exit 22; echo '{"payer":"0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A"}' ;;
   http://127.0.0.1:3782/supported) [ -e "$T/on/charter-egress" ] || exit 22; echo '{}' ;;
+  # What Caddy says of its own settings, on its admin port.
+  http://127.0.0.1:2019/config/) cat "$T/caddy" 2>/dev/null || exit 7 ;;
   # What a host tells Caddy about a home's web name: 200, or what the test says.
   'http://127.0.0.1:7402/ask?domain='*) echo "${url#*=}" >> "$T/asked-web"; [ -n "$who" ] && [ ! -e "$T/broken/web-$who" ] || exit 7; it="${url#*=}"; cat "$T/web-$who-${it%%.*}" 2>/dev/null || cat "$T/web-$who" 2>/dev/null || printf 200 ;;
   *) echo "curl to $url" >> "$T/strange"; exit 7 ;;
@@ -135,7 +137,7 @@ fresh() {
   echo 11 > "$T/on/charter-host"; long charter-host; touch "$T/enabled/charter-host"
   echo 12 > "$T/on/charter-host-core-watch"; touch "$T/enabled/charter-host-core-watch"
   unit charter-host 'shutdown.target charter-host-rattle.service charter-collector.service'; unit charter-host-rattle 'charter-host.service'
-  unit charter-collector 'charter-host.service'; unit charter-egress ''; unit charter-host-watch 'charter-host.service'
+  unit charter-collector 'charter-host.service'; unit charter-egress ''; unit charter-host-watch ''
   touch "$T/images"/{charter-disk,charter-home,charter-job-python}
   cat > "$ENVF" <<X
 CHARTER_DATA_DIR=$DATA
@@ -165,7 +167,16 @@ if [ -n "${2:-}" ]; then jq -e 'type == "array"' "$2/leases.json" >/dev/null 2>&
 echo "charter-host check: fine"
 X
   printf '#!/bin/bash\n[ "$1" = claim-address ] && echo 0xABCD\n' > "$H/.local/bin/charter-host"
+  printf '#!/bin/bash\n' | tee "$H/.local/bin/charter-host-watch.sh" > "$H/.local/bin/charter-alert.sh"; echo NTFY_URL=x > "$H/.config/charter/ops.env"
   chmod +x "$H/.local/bin"/*
+  site 163840 167936 > "$T/caddy"
+}
+# As `caddy adapt` 2.10.2 makes it of what install-host.sh writes, with the site of the web names before it.
+site() { # <max_size> <request_buffers> [port]
+  local limit="" buffers=""; [ -z "$1" ] || limit='{"handler":"request_body","max_size":'$1'},'; [ -z "$2" ] || buffers=',"request_buffers":'$2
+  echo '{"apps":{"http":{"servers":{"srv0":{"listen":[":443"],"routes":[
+    {"match":[{"host":["*.homes.example"]}],"handle":[{"handler":"subroute","routes":[{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"127.0.0.1:7402"}]}]}]}]},
+    {"match":[{"host":["host.example"]}],"handle":[{"handler":"subroute","routes":[{"handle":[{"handler":"headers"},'"$limit"'{"handler":"reverse_proxy"'"$buffers"',"upstreams":[{"dial":"127.0.0.1:'"${3:-7401}"'"}]}]}]}]}]}}}}}'
 }
 run() {
   local was; was="$(enabled)"
@@ -212,6 +223,8 @@ untouched() { if [ "$(starts)" = 0 ] && ! grep -q '^stop charter-host\.service' 
 # And of a host that is on at the start:  h  as H, and once it is started again as W.
 # Left out, since they can't be: both hosts on (Conflicts=); a Rattle host that is starting (L K P) with a setting that it refuses, as it ends at once (C). It
 # may run on (W Xh Xd H h) if the setting came later. The same of a TypeScript host whose key can't be read (`key`), which breaks `charter-host claim-address` too. A host that was on with "another offer" is W: only two offers can differ.
+# The settings: all fine, or one thing that the Rattle host lacks (image refused key). Two change nothing of which host is on in the end: `watch`, with which the
+# Rattle host's watch never runs, and `caddy`, with which Caddy passes requests on before they are whole. That one is a reason not to begin, and nothing else.
 # A switch that was finished and none before look the same to the script, so there are two: cut off half way, or not.
 
 TB="$SCRATCH/table"; mkdir "$TB"
@@ -251,7 +264,8 @@ systemctl() {
     is-active) case "$u" in
       "charter-host ") [ "$w_on" = ts ] || w_is=inactive ;;
       "charter-egress ") [ "$w_on" = rattle ] || [ ! -s "$T/egress" ] || w_on=rattle; [ "$w_on" = rattle ] && w_is=active || w_is=inactive ;;
-      *) [ "$w_on" = rattle ] || w_is=inactive; case "$u" in charter-collector*|charter-host-watch*) [ "$w_on" != rattle ] || w_is=active ;; esac ;;
+      *) [ "$w_on" = rattle ] || w_is=inactive; case "$u" in charter-collector*|charter-host-watch*) [ "$w_on" != rattle ] || w_is=active ;; esac
+         [ "$SETTINGS$u" != "watchcharter-host-watch " ] || w_is=activating ;;
       esac; echo "$w_is"; [ "$w_is" = active ] || return 3 ;;
     is-enabled) case "$u" in "charter-host ") it=ts ;; "charter-host-rattle ") it=rattle ;; *) echo enabled; return ;; esac
       if [ -s "$T/enabled-$it" ]; then echo enabled; else echo disabled; return 1; fi ;;
@@ -280,7 +294,9 @@ curl() {
     */ask\?domain=hh1.example.org) if [ "$w_does" = Xw ]; then printf 404; else printf 200; fi ;;
     */health) echo '{"ok":true}' ;;
     */offer) if [ "$w_does" = Xo ]; then echo '{"id":"main","price":"12000"}'; else echo '{"id":"main","price":"11000"}'; fi ;;
-    */door) echo '{"payer":"0x1"}' ;; *) echo '{}' ;;
+    */door) echo '{"payer":"0x1"}' ;;
+    *:2019/config/) [ "$SETTINGS" != caddy ] || echo '{"apps":{"http":{"servers":{"srv0":{"routes":[{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"127.0.0.1:7401"}]}]}]}}}}}' ;;
+    *) echo '{}' ;;
   esac
 }
 jq() { local line=""; case "$*" in "-e .ok == true") read -r line; [ "$line" = '{"ok":true}' ] ;; *) command jq "$@" ;; esac; }
@@ -308,7 +324,7 @@ cases() {
   }
   again() { if [ $1 = h ]; then echo W; else echo $1; fi; }
   local i=0
-  for settings in fine image refused key; do
+  for settings in fine image refused key watch caddy; do
     [ -n "$all" ] || ts_next="W ${differ[$((i % 2))]} L P C H"
     i=$((i + 1)); [ $settings != key ] || ts_next=C
     for t in $ts_next; do
@@ -334,12 +350,14 @@ cases() {
 }
 
 one_case() { # <a line of cases>
-  local id on ts0 ts1 rt0 rt1 settings cut en cmd now flag want out rc none sec name last can0 can1 bad="" kind bound it starts up
+  local id on ts0 ts1 rt0 rt1 settings cut en cmd now flag want out rc none sec name last can0 can1 bad="" kind bound it starts up extra=""
   read -r id on ts0 ts1 rt0 rt1 settings cut en cmd flag <<<"$1"
   want=$cmd; now=$ts0; [ "$on" != rattle ] || now=$rt0
   # A new server.
   rm -rf "${STATE:?}"; mkdir -p "$STATE"
   export NEXT_ts=$ts1 NEXT_rattle=$rt1 SETTINGS=$settings
+  # These two are fine by every rule below, and have some of their own.
+  case $settings in watch|caddy) extra=$settings; settings=fine ;; esac
   echo 0 > "$T/clk"; echo 0 > "$T/none"; : > "$T/starts"; : > "$T/lock"; : > "$T/egress"; : > "$T/enabled-ts"; : > "$T/enabled-rattle"; [ ! -e "$LOCK" ] || rm -f "$LOCK"
   case "$now" in W|X?|H|h) it=-100000 ;; C) it=-602 ;; P) it=-1 ;; *) it=-10 ;; esac
   [ "$now" != K ] || { echo $it > "$T/lock"; : > "$LOCK"; }
@@ -374,9 +392,19 @@ one_case() { # <a line of cases>
     *) miss "exit $rc" ;;
   esac
   # 0 if all is well at the end. With a missing image it is not, and not if a switch that was cut off could not go back.
-  if [ "$rc" != 0 ] && [ "$w_on" = $want ] && [ -n "$w_ans" ] && [ "$settings" = fine ] && [ $cut$on != cutrattle ]; then case "$w_does" in Xh|Xd|Xo|Xw) ;; *) miss "$rc, and all is well" ;; esac; fi
+  if [ "$rc" != 0 ] && [ "$w_on" = $want ] && [ -n "$w_ans" ] && [ "$settings" = fine ] && [ $cut$on != cutrattle ] && [ "$extra$w_on" != watchrattle ]; then case "$w_does" in Xh|Xd|Xo|Xw) ;; *) miss "$rc, and all is well" ;; esac; fi
   # A switch from a host that is well, which can't be done since this can be known, is refused.
   [ "$want $on $now $settings" != "rattle ts W refused" ] && [ "$want $on $now $settings" != "rattle ts W image" ] && [ "$want $on $now $settings" != "rattle ts W key" ] || [ "$rc" = 1 ] || miss "$rc, and not refused"
+  if [ "$extra" = caddy ]; then
+    # Before a switch from a host that answers in its 20 seconds, and at no other time.
+    if [ $want$on = rattlets ] && { [ -n "$up" ] || [ "$now" = P ]; }; then [ "$rc" = 1 ] && grep -q 'can keep the door out' <<<"$last" || miss "$rc, and not refused for Caddy"
+    elif grep -qi caddy <<<"$out"; then miss "Caddy is no matter here"; fi
+  fi
+  if [ "$extra" = watch ]; then
+    # Said whenever the Rattle host was brought or looked at, and never a reason to go back.
+    [ "$w_on" != rattle ] || [ -z "$w_ans" ] || [ "$rc" = 1 ] || [ "$rc" = 4 ] || miss "$rc, and the watch does not run"
+    if [ $want = rattle ] && [ "$rt0$rt1" = -W ] || [ $want$on$now = rattlerattleW ]; then [ "$w_on$rc" = rattle4 ] && grep -q 'charter-host-watch.service does not' <<<"$last" || miss "$rc on $w_on, and only the watch does not run"; fi
+  fi
   if [ "$w_on" = ts ]; then name="the TypeScript host\|charter-host.service"; else name="the Rattle host\|charter-host-rattle.service"; fi
   [ "$rc" = 1 ] || grep -qi "$name" <<<"$last" || miss "the last words do not name the host that is on"
   [ -n "$w_ans" ] || grep -q 'NO HOST ANSWERS' <<<"$last" || miss "none answers, and the last words do not say so"
@@ -412,6 +440,7 @@ true_reason() {
     C) re+="|ended [0-9]+ times" ;; H|h) re+="|does not answer after" ;;
   esac; done
   if [ $settings != fine ] && { [ $want = rattle ] || [ "$w_on" = rattle ]; } && [ "$starts" != 0 ]; then re+="|$(lack)"; fi
+  [ "$extra$w_on" != watchrattle ] || re+="|charter-host-watch.service does not"
   [ $cut$on$settings$want != cutrattlerefusedrattle ] || re+="|$(lack)"
   echo "$re"
 }
@@ -442,12 +471,12 @@ worker() { # <which> <of how many>: its own server, for each case anew
   . "$TB/world.sh"; unset -f sleep date systemctl curl jq journalctl docker systemd-run
   printf 'CHARTER_DATA_DIR=%s\nCHARTER_HOST_PORT=7401\nCHARTER_ALLOW_IMAGES=charter-job-python,charter-home\nCHARTER_MAX_HOMES=2\nCHARTER_CLAIM_ADDRESS=0xAbCd\nCHARTER_HOME_WEB_DOMAIN=Example.org\n' "$HOME/data" > "$T/env"
   echo "[{\"id\":\"$A\",\"state\":\"running\",\"homeId\":\"h1\",\"paidThrough\":$(( (T0 + 100000) * 1000 ))}]" > "$HOME/data/leases.json"
-  cp "$TB/charter-host-rattle" "$HOME/.local/bin/"; printf '#!/bin/bash\n[ "$SETTINGS" != key ] || exit 1\necho 0xABCD\n' > "$HOME/.local/bin/charter-host"; chmod +x "$HOME/.local/bin/charter-host"
+  cp "$TB"/charter-{host-rattle,host-watch.sh,alert.sh} "$HOME/.local/bin/"; cp "$TB/ops.env" "$HOME/.config/charter/"; printf '#!/bin/bash\n[ "$SETTINGS" != key ] || exit 1\necho 0xABCD\n' > "$HOME/.local/bin/charter-host"; chmod +x "$HOME/.local/bin/charter-host"
   while read -r line; do n=$((n + 1)); [ $((n % $2)) = "$1" ] || continue; one_case "$line"; done < "$TB/cases"
 }
 table() {
   local jobs i; jobs="$(nproc)"; [ "$jobs" -le 4 ] || jobs=4; [ "$jobs" -ge 2 ] || jobs=2
-  SCRIPT="$here/switch-host.sh"; fresh; cp "$H/.local/bin"/charter-host* "$TB/"; cases "$1" > "$TB/cases"
+  SCRIPT="$here/switch-host.sh"; fresh; cp "$H/.local/bin"/charter-* "$H/.config/charter/ops.env" "$TB/"; cases "$1" > "$TB/cases"
   [ "$1" != third ] || { awk 'int((NR - 1) / 3) % 3 == (NR - 1) % 3' "$TB/cases" > "$TB/x"; mv "$TB/x" "$TB/cases"; }
   [ -z "${ONLY:-}" ] || { grep -E -- "$ONLY" "$TB/cases" > "$TB/x"; mv "$TB/x" "$TB/cases"; }
   LOOKS=5 LOOKS_LATE=12; [ "$1" != all ] || LOOKS=2 LOOKS_LATE=0
@@ -472,6 +501,9 @@ has() { if grep -qE -- "$2" "$here/$1"; then pass "$1: $3"; else fail "$1: $3"; 
 has charter-host-rattle.service '^LimitNOFILE=4096$' 'it may have as many connections as the TypeScript host'
 has charter-host-watch.service '^PartOf=charter-host-rattle\.service$' 'it goes when its host does'
 if grep -q '^Conflicts=' "$here/charter-host-watch.service"; then fail 'the watch stops no host' 'Conflicts= works both ways'; else pass 'the watch stops no host'; fi
+# With -v Docker makes a folder of root's where the file is missing, and then the file can't be put there.
+has charter-egress.service '^ExecStart=.* --mount type=bind,src=%h/\.config/charter/egress\.Caddyfile,dst=/etc/caddy/Caddyfile,ro ' 'a missing Caddyfile is an error, and nothing is made in its place'
+if grep -qE '^Exec.* (-v|--volume)' "$here/charter-egress.service"; then fail 'the way out: nothing is mounted with -v'; else pass 'the way out: nothing is mounted with -v'; fi
 # The way out counts as started once its port answers. The command of the unit, on a curl that says so after a while, or never.
 fresh; post="$(sed -n "s/^ExecStartPost=\/bin\/sh -c '\(.*\)'$/\1/p" "$here/charter-egress.service" | sed 's/\$\$/$/g')"
 mkdir "$T/bin"; printf '#!/bin/bash\necho "$*" >> "$T/asked"\n[ $(wc -l < "$T/asked") -ge "$READY" ] || exit 7\nexit 28\n' > "$T/bin/curl"; printf '#!/bin/bash\n' > "$T/bin/sleep"; chmod +x "$T/bin"/*
@@ -492,6 +524,7 @@ again 'all is well' 0 'the Rattle host runs'
 echo 5 > "$T/pause/charter-collector"; again 'the collector is in its pause' 0 'the Rattle host runs'; rm "$T/pause/charter-collector"
 echo 'charter-host: state: the door is known, leases not up: 1' > "$T/states"; again 'a home is down' 4 'not up.*[Nn]o host was touched'
 echo 'charter-host: state: no door is known, leases not up: 0' > "$T/states"; again 'the door is not known' 4 'does not know its door.*[Nn]o host was touched'; rm "$T/states"
+rm "$T/on/charter-host-watch"; again_on="$RT_ON"; RT_ON='charter-host-rattle charter-collector charter-egress'; again 'the watch is off' 4 'the Rattle host runs, but charter-host-watch.service does not'; RT_ON="$again_on"; echo 9 > "$T/on/charter-host-watch"
 rm "$T/on/charter-collector"; again_on="$RT_ON"; RT_ON='charter-host-rattle charter-egress charter-host-watch'; again 'the collector is off' 4 'charter-collector.service does not run.*[Nn]o host was touched'; RT_ON="$again_on"; echo 9 > "$T/on/charter-collector"
 run ts; expect 'and back to the TypeScript host' 0 'the TypeScript host runs' "$TS_ON" "$TS_EN"
 run ts; expect 'to the TypeScript host, which runs already' 0 'the TypeScript host runs' "$TS_ON" "$TS_EN"
@@ -518,6 +551,10 @@ fresh; rm "$H/.local/bin/charter-host-rattle"; refuse 'no program' 'charter-host
 fresh; touch "$T/broken/door"; refuse 'the way out does not reach the door' 'way out'
 fresh; touch "$T/broken/charter-egress"; refuse 'the way out does not start' 'charter-egress'
 fresh; rm "$T/show/charter-collector"; refuse 'a unit is not installed' 'charter-collector.service'
+fresh; rm "$T/show/charter-host-watch"; refuse 'the watch is not installed' 'charter-host-watch.service'
+fresh; rm "$H/.local/bin/charter-host-watch.sh"; refuse 'the program of the watch is not there' 'charter-host-watch.sh'
+fresh; chmod -x "$H/.local/bin/charter-alert.sh"; refuse 'the program that calls somebody can not run' 'charter-alert.sh'
+fresh; rm "$H/.config/charter/ops.env"; refuse 'nobody is named whom the watch can call' 'ops.env'
 fresh; unit charter-host-rattle ''; refuse 'a unit without Conflicts=' 'Conflicts='
 fresh; sed -i 's/host.lock//' "$T/show/charter-host-rattle"; refuse 'a unit without the lock' 'host.lock'
 fresh; sed -i 's/Reload=no/Reload=yes/' "$T/show/charter-host"; refuse 'systemd has not read the units again' 'daemon-reload'
@@ -529,6 +566,32 @@ fresh; run check; expect 'check changes nothing' 0 'nothing stands in the way' "
 if [ -z "$(ls -d "$STATE"/backup-* 2>/dev/null)" ]; then pass 'and leaves no copy of the records'; else fail 'and leaves no copy of the records'; fi
 fresh; run rattle; run check; expect 'check while the Rattle host runs' 0 'on already' "$RT_ON" "$RT_EN"
 fresh; echo 'CHARTER_HOME_ONION=s3cret-value' >> "$ENVF"; run check; expect 'check says what stands in the way' 1 'CHARTER_HOME_ONION' "$TS_ON" "$TS_EN"
+
+# What Caddy does with the requests for the host. Only a sure no is one.
+slow='a stranger can keep the door out'
+fresh; site '' '' > "$T/caddy"; refuse 'Caddy passes requests on before they are whole' "$slow"
+fresh; site '' '' > "$T/caddy"; run check; expect 'check says that too' 1 "$slow" "$TS_ON" "$TS_EN"; untouched 'check, and Caddy'
+fresh; site 163840 '' > "$T/caddy"; refuse 'Caddy has only the limit' "$slow"
+fresh; site '' 167936 > "$T/caddy"; refuse 'Caddy has only the buffer' "$slow"
+fresh; site 163840 163840 > "$T/caddy"; refuse 'the buffer of Caddy is no larger than the limit' "$slow"
+fresh; site 160000 167936 > "$T/caddy"; refuse 'Caddy takes less than the host does' 'less than 160KiB'
+fresh; site 163840 -1 > "$T/caddy"; goes 'a buffer of Caddy without an end'
+for it in 'rm "$T/caddy"' 'echo x > "$T/caddy"' 'echo "{}" > "$T/caddy"' 'site "" "" 7999 > "$T/caddy"'; do
+  fresh; eval "$it"; run check; expect "check can't tell what Caddy does: $it" 0 'not checked: what Caddy does' "$TS_ON" "$TS_EN"; goes "and rattle goes on: $it"
+done
+fresh; site 163840 167936 > "$T/caddy"; run check; if grep -q Caddy <<<"$out"; then fail 'nothing is said of a Caddy that is right' "$out"; else pass 'nothing is said of a Caddy that is right'; fi
+fresh; site '' '' > "$T/caddy"; rm "$T/on/charter-host"; run rattle; expect 'nothing answers: rattle does not look at Caddy' 0 'the Rattle host runs' "$RT_ON" "$RT_EN"
+site '' '' > "$T/caddy"; run rattle; expect 'nor once it is on' 0 'the Rattle host runs' "$RT_ON" "$RT_EN"
+run ts; expect 'nor does ts' 0 'the TypeScript host runs' "$TS_ON" "$TS_EN"
+
+# A watch that does not run calls nobody. That is said, and is no reason to go back.
+unwatched='charter-host-rattle charter-collector charter-egress'
+fresh; touch "$T/broken/charter-host-watch"; run rattle; expect 'the watch does not run after the switch: the host stays' 4 'the Rattle host runs, but charter-host-watch.service does not' "$unwatched" "$RT_EN"
+run rattle; expect 'and a second run says it again' 4 'the Rattle host runs, but charter-host-watch.service does not' "$unwatched" "$RT_EN"
+if [ "$(starts)" = 1 ]; then pass 'with one start'; else fail 'with one start' "$(cat "$T/calls")"; fi
+fresh; touch "$T/broken/charter-host-watch" "$T/broken/charter-host"; rm "$T/on/charter-host"; run rattle; expect 'nothing answered, and the watch does not run' 4 'the Rattle host runs, but charter-host-watch.service does not' "$unwatched" "$RT_EN"
+fresh; run rattle; touch "$T/broken/charter-host-watch" "$T/broken/health-ts"; run ts; expect 'back at the Rattle host, and the watch does not run' 4 'charter-host-watch.service does not run' "$unwatched" "$RT_EN"
+fresh; echo 3 > "$T/pause/charter-host-watch"; goes 'the watch is in its pause'
 
 # It goes back by itself.
 back() { run rattle; expect "goes back: $1" 3 "$2" "$TS_ON" "$TS_EN"; grep -q 'the TypeScript host runs again' <<<"$out" || fail "goes back: $1" 'it does not say so'; }

@@ -2,7 +2,7 @@
 // answers, can't keep the door out.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, type ClientHttp2Session, type IncomingHttpHeaders } from 'node:http2';
@@ -21,6 +21,16 @@ const skip = coreRunsHere() || (caddy() ? false : 'there is no caddy in PATH or 
 /** The most bytes that either host reads of a body. */
 const MOST = 160 * 1024;
 
+const read = (name: string): string => readFileSync(new URL(`../../deploy/host/${name}`, import.meta.url), 'utf8');
+
+/** The site that install-host.sh writes for the host, with its variables. */
+function siteOf(): string {
+  const script = read('install-host.sh');
+  const site = script.slice(script.indexOf('\n$HOST_NAME {') + 1).split('\nCADDY\n')[0]!;
+  assert.match(site, /^\$HOST_NAME \{[^]*reverse_proxy 127\.0\.0\.1:\$HOST_PORT/);
+  return site;
+}
+
 /** A host with a paid home, and Caddy before it. The door goes through Caddy from then on. `change` is made in the site. */
 async function behindCaddy(t: TestContext, change: (site: string) => string = (it) => it): Promise<{ w: World; id: string; session: ClientHttp2Session }> {
   const w = await World.make(t, { CHARTER_INTERVAL_SECONDS: '3600', CHARTER_MAX_LEASES: '4' });
@@ -30,10 +40,7 @@ async function behindCaddy(t: TestContext, change: (site: string) => string = (i
 
   const [port, dir] = [await freePort(), mkdtempSync(join(tmpdir(), 'host-caddy-'))];
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  // The site as it is there, but for its address, and with no TLS, so that no certificate is made.
-  const script = readFileSync(new URL('../../deploy/host/install-host.sh', import.meta.url), 'utf8');
-  const site = script.slice(script.indexOf('\n$HOST_NAME {') + 1).split('\nCADDY\n')[0]!;
-  assert.match(site, /^\$HOST_NAME \{[^]*reverse_proxy 127\.0\.0\.1:\$HOST_PORT/);
+  // With no TLS, so that no certificate is made.
   writeFileSync(join(dir, 'Caddyfile'), `{
   admin off
   auto_https off
@@ -42,7 +49,7 @@ async function behindCaddy(t: TestContext, change: (site: string) => string = (i
     protocols h1 h2c
   }
 }
-${change(site).replace('$HOST_NAME {', `http://127.0.0.1:${port} {\n\tbind 127.0.0.1`).replace('$HOST_PORT', String(w.port))}
+${change(siteOf()).replace('$HOST_NAME {', `http://127.0.0.1:${port} {\n\tbind 127.0.0.1`).replace('$HOST_PORT', String(w.port))}
 `);
   const child = spawn(caddy()!, ['run', '--config', join(dir, 'Caddyfile'), '--adapter', 'caddyfile'], { stdio: 'ignore', env: { ...process.env, HOME: dir, XDG_DATA_HOME: dir, XDG_CONFIG_HOME: dir } });
   t.after(() => child.kill('SIGKILL'));
@@ -155,5 +162,30 @@ test('the largest requests that the door sends pass, and one of the most bytes t
     const auth = await signDoorRequest(DOOR, ORIGIN, 'POST', path, body, Date.now());
     const got = await fetch(`http://127.0.0.1:${w.port}${path}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body });
     assert.equal(got.status, want, `${size} bytes`);
+  }
+});
+
+const hasJq = spawnSync('jq', ['--version']).status === 0;
+test('switch-host.sh reads from a Caddy that runs what it does with slow requests', { skip: skip || (hasJq ? false : 'there is no jq'), timeout: 60_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'host-caddy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = read('switch-host.sh');
+  const [asks, looks] = ['get() {', 'caddy_wrong() {'].map((it) => script.slice(script.indexOf(`\n${it}`) + 1));
+  const ask = `declare -A E=([CHARTER_HOST_PORT]=7401); say() { echo "said: $1"; }; ${asks!.split('\n')[0]}\n${looks!.split('\n}\n')[0]}\n}\ncaddy_wrong 9>/dev/null; echo "why: $why"`;
+  const env = { ...process.env, HOME: dir, XDG_DATA_HOME: dir, XDG_CONFIG_HOME: dir };
+  const today = siteOf();
+  const before = '$HOST_NAME {\n\treverse_proxy 127.0.0.1:$HOST_PORT\n}';
+  for (const [site, want] of [[today, /^why: \n$/], [before, /^why: Caddy passes a request on /], [before.replace('$HOST_PORT', '7999'), /^said: not checked: .*\nwhy: \n$/]] as const) {
+    // Another site before it, as that of the web names is.
+    writeFileSync(join(dir, 'Caddyfile'), `{\n auto_https off\n persist_config off\n}\nhttp://web.example:8099 {\n reverse_proxy 127.0.0.1:7402\n}\n${site.replace('$HOST_NAME', 'http://host.example:8099').replace('$HOST_PORT', '7401')}\n`);
+    execFileSync(caddy()!, ['validate', '--config', join(dir, 'Caddyfile'), '--adapter', 'caddyfile'], { stdio: 'ignore', env });
+    const child = spawn(caddy()!, ['run', '--config', join(dir, 'Caddyfile'), '--adapter', 'caddyfile'], { stdio: 'ignore', env });
+    try {
+      for (let n = 0; n < 100 && !(await fetch('http://127.0.0.1:2019/config/').then((r) => r.ok, () => false)); n++) await new Promise((resolve) => { setTimeout(resolve, 50); });
+      assert.match(execFileSync('bash', ['-c', ask], { encoding: 'utf8' }), want);
+    } finally {
+      child.kill('SIGKILL');
+      await once(child, 'exit');
+    }
   }
 });

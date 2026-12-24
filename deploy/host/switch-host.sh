@@ -374,6 +374,9 @@ lacks_something() {
     ! grep -q '^NeedDaemonReload=yes$' <<<"$(ctl show -p NeedDaemonReload "$it" 2>/dev/null)" || { why="$it was changed since systemd read it: systemctl --user daemon-reload"; return; }
   done
   for it in "$(unit_wrong "$RATTLE" host.lock "$TS")" "$(unit_wrong "$TS" host.lock)" "$(unit_wrong "$COLLECTOR" . "$TS")" "$(unit_wrong "$EGRESS" .)" "$(unit_wrong "$WATCH" .)"; do [ -z "$it" ] || { why="$it"; return; }; done
+  # The unit of the watch says nothing of these, and without one of them it calls nobody.
+  for it in "$BIN/charter-host-watch.sh" "$BIN/charter-alert.sh"; do [ -x "$it" ] || { why="there is no program $it, which $WATCH needs"; return; }; done
+  [ -r "$HOME/.config/charter/ops.env" ] || { why="$HOME/.config/charter/ops.env can't be read, and $WATCH needs it to call somebody (deploy/host/ops.env.example)"; return; }
   # The TypeScript host's program and its key. The Rattle host only looks whether the setting is there, but its collector needs both.
   it="$(with_env "$BIN/charter-host" claim-address 2>/dev/null)"
   [ -n "$it" ] || { why="charter-host claim-address gives no address: is this release's charter-host installed, and can the key be read?"; return; }
@@ -401,6 +404,25 @@ way_out_wrong() {
     sleep "$POLL"
   done
   why="the way out ($EGRESS) does not reach the door and the facilitator"
+}
+
+# Caddy has to have the whole of a request before it passes it on to the host, or a stranger who sends slowly can hold all the connections that the Rattle host takes
+# (docs/ops.md, "Before a switch: Caddy"). Its admin port tells every user of this machine the settings that it runs with. Looked at before a planned switch only.
+# Sets `why` if it is surely not so. If this can't tell, as with another server in front, it says that.
+caddy_wrong() {
+  local it
+  why=""
+  it="$(get 2019 /config/ | jq -r --arg port ":${E[CHARTER_HOST_PORT]:-7401}" '
+    [.apps.http.servers[]?.routes[]? | [.. | objects | select(.handler? == "reverse_proxy" and any(.upstreams[]?; .dial | tostring | endswith($port)))] as $ours | select($ours != [])
+      | ([.. | objects | select(.handler? == "request_body") | .max_size // 0] | min // 0) as $most | ([$ours[] | .request_buffers // 0] | min) as $buffer
+      | if $most <= 0 or ($buffer >= 0 and $buffer <= $most) then "slow" elif $most < 163840 then "small" else "fine" end]
+    | if . == [] then "unknown" else (map(select(. != "fine"))[0] // "fine") end' 2>/dev/null)"
+  case "$it" in
+    fine) ;;
+    slow) why="Caddy passes a request on to the host before it has all of it, so a stranger can keep the door out: docs/ops.md, \"Before a switch: Caddy\"" ;;
+    small) why="Caddy takes less than 160KiB of a request, and the host takes that: docs/ops.md, \"Before a switch: Caddy\"" ;;
+    *) say "not checked: what Caddy does with a slow request. See docs/ops.md, \"Before a switch: Caddy\"" ;;
+  esac
 }
 
 # ---- From here on something may be changed
@@ -439,6 +461,14 @@ bring() { # <unit>: a boot starts it too, from before it is started. A start sto
 }
 settle() { if [ "$1" = "$RATTLE" ]; then rest_core_watch; else settle_ts; fi; forget; }
 
+# The Rattle host's watch only calls somebody, so without it the host stays, and the next fault is one that nobody hears of. It may be in its pause of 5 s.
+is_watched() { local n; for n in 1 2 3 4 5; do is_on "$WATCH" && return 0; [ "$n" = 5 ] || sleep "$POLL"; done; return 1; }
+no_watch="$WATCH does not run, so nobody is told if something is wrong. Start it: systemctl --user start $WATCH, and see journalctl --user -u $WATCH"
+done_rattle() { # <what else there is to say>
+  if is_watched; then say "done: the Rattle host runs. $1"; exit 0; fi
+  say "the Rattle host runs, but $no_watch. $1"; exit 4
+}
+
 # **The one place where it is decided what runs, once a host has failed.** The hosts are tried in this order, and the first that answers stays, whatever else is
 # wrong with it: a home that is down is one home, and no host is all of them. So a host that answers is never given up for one that has just failed to. Never returns.
 land() { # <unit> <exit code if nothing is wrong with it>, for each
@@ -461,9 +491,13 @@ try() { # <unit> <exit code>: returns only if it does not answer
   if bring "$1"; then wrong "$1"; else up=""; why="$1 did not start"; fi
   if [ -z "$up" ]; then gone+="$why. "; hung[$1]=""; return; fi
   settle "$1"
-  [ -n "$why" ] || [ "$1" = "$TS" ] || why="$lacks"
+  if [ -z "$why" ] && [ "$1" = "$RATTLE" ]; then
+    why="$lacks"
+    [ "$2" = 0 ] || [ -n "$why" ] || is_watched || why="$no_watch"
+  fi
   case "$2$why" in
-    0) say "done: $(name_of "$1") runs. Nothing was compared, as no host answered before"; exit 0 ;;
+    0) [ "$1" = "$TS" ] || done_rattle "Nothing was compared, as no host answered before"
+       say "done: $(name_of "$1") runs. Nothing was compared, as no host answered before"; exit 0 ;;
     3*) say "went back: $(name_of "$1") runs again${why:+, but $why}. Compared with before: $compared. ${gone:+The other one is not on: $gone}Look at both: journalctl --user -u $1, and -u $(other_of "$1")"; [ -n "$why" ] || exit 3 ;;
     *) say "$(name_of "$1") answers, and stays${why:+, but $why}. ${gone:+The other one is not on: $gone}Look at both: journalctl --user -u $1, and -u $(other_of "$1")" ;;
   esac
@@ -520,9 +554,9 @@ to_rattle() {
   fi
   if [ -n "$is_here" ]; then
     rest_core_watch; forget
-    say "done: the Rattle host runs. Compared with before: $compared"; exit 0
+    done_rattle "Compared with before: $compared"
   fi
-  stands_in_the_way; [ -z "$why" ] || refuse "$why"
+  stands_in_the_way; [ -n "$why" ] || caddy_wrong; [ -z "$why" ] || refuse "$why"
   if [ "$want" = check ]; then
     if is_on "$EGRESS"; then way_out_wrong; [ -z "$why" ] || refuse "$why"; else say "$EGRESS does not run, so the way out was not tried: \`rattle\` starts it first"; fi
     drop_copy
@@ -545,7 +579,7 @@ to_rattle() {
   if ctl start "$RATTLE" >/dev/null 2>&1; then wrong "$RATTLE"; else up=""; why="$RATTLE did not start"; fi
   [ -z "$why" ] || go_back
   forget
-  say "done: the Rattle host runs. Compared with before: $compared. Back: switch-host.sh ts"
+  done_rattle "Compared with before: $compared. Back: switch-host.sh ts"
 }
 
 to_ts() {
