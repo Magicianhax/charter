@@ -369,12 +369,11 @@ fn start_web(host: &Arc<Host>, (waits, times): (Waits, copies::Times)) -> Result
     if web::start(Arc::new(Web::new(host.clone(), names.domain.as_str(), waits, times)), listener).is_err() {
         return Err("can't start a thread".to_string());
     }
-    let mut line = "charter-host web router on ".to_string();
+    let mut line = "web names on ".to_string();
     line.push_str(at.as_str());
     line.push_str(" for *.");
     line.push_str(names.domain.as_str());
-    line.push('\n');
-    let _ = write_all(OUTPUT, line.as_bytes());
+    host::log(line.as_str());
     Ok(())
 }
 

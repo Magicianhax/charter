@@ -7,6 +7,7 @@ import { connect } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { coreRunsHere } from '../door/test-core.js';
 import { homeJob } from '../jobs.js';
+import { short } from './world.js';
 import { archive, call, keyOf, memory, times, up, webHost, type Up, type WebHost } from './webs.js';
 
 const skip = coreRunsHere();
@@ -197,6 +198,27 @@ test('a read that takes longer than a copy is fresh is one read for all who wait
   await sleep(1_050);
   assert.equal((await call(port, a!.name)).body, 'two');
   assert.equal(town.copies.length, 3);
+});
+
+test('what is logged: a folder that can\'t be read once, however often it is asked for, with 8 characters of the lease and nothing of the visitor', { skip, timeout: 60_000 }, async (t) => {
+  const { port, all: [a], publish, w } = await homes(t, 1, times({ fresh: 100 }));
+  assert.match(w.errors, new RegExp(`^charter-host: web names on 127\\.0\\.0\\.1:${port} for \\*\\.homes\\.example\\.net$`, 'm'));
+  const lines = (): string[] => w.errors.split('\n').filter((line) => line.includes('published files'));
+  publish(a!, 500);
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await call(port, a!.name, { path: '/s3cret-name?s3cret-query', headers: { 'x-forwarded-for': '9.9.9.9', cookie: 's3cret-cookie' } })).status, 503);
+    await sleep(1_050);
+  }
+  assert.equal(w.town.copies.length, 3);
+  assert.deepEqual(lines(), [`charter-host: lease ${short(a!.id)}: the published files can't be read`]);
+  // Once it could be read again, the next failure is another.
+  publish(a!, { 'index.html': 'ok' });
+  assert.equal((await call(port, a!.name)).status, 200);
+  await sleep(150);
+  publish(a!, 500);
+  assert.equal((await call(port, a!.name)).status, 503);
+  await w.until('it is logged', () => lines().length === 2);
+  assert.doesNotMatch(w.wrote, /s3cret|9\.9\.9\.9|index\.html/);
 });
 
 test('who waited for a read gets what it gave, also when a copy is fresh for no time', { skip, timeout: 60_000 }, async (t) => {
