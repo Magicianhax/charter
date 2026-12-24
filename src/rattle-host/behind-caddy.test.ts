@@ -6,6 +6,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, type ClientHttp2Session, type IncomingHttpHeaders } from 'node:http2';
+import { connect as connectTcp } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { signDoorRequest } from '../door-auth.js';
@@ -32,12 +33,13 @@ function siteOf(): string {
 }
 
 /** A host with a paid home, and Caddy before it. The door goes through Caddy from then on. `change` is made in the site. */
-async function behindCaddy(t: TestContext, change: (site: string) => string = (it) => it): Promise<{ w: World; id: string; session: ClientHttp2Session }> {
+async function behindCaddy(t: TestContext, change: (site: string) => string = (it) => it): Promise<{ w: World; id: string; session: ClientHttp2Session; hostPort: number }> {
   const w = await World.make(t, { CHARTER_INTERVAL_SECONDS: '3600', CHARTER_MAX_LEASES: '4' });
   await w.start('ours');
   const { json } = await w.open(homeJob(KEYS[0]!));
   assert.equal((await w.tick(json.leaseId, 0)).status, 200, w.errors);
 
+  const hostPort = w.port;
   const [port, dir] = [await freePort(), mkdtempSync(join(tmpdir(), 'host-caddy-'))];
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   // With no TLS, so that no certificate is made.
@@ -53,13 +55,13 @@ ${change(siteOf()).replace('$HOST_NAME {', `http://127.0.0.1:${port} {\n\tbind 1
 `);
   const child = spawn(caddy()!, ['run', '--config', join(dir, 'Caddyfile'), '--adapter', 'caddyfile'], { stdio: 'ignore', env: { ...process.env, HOME: dir, XDG_DATA_HOME: dir, XDG_CONFIG_HOME: dir } });
   t.after(() => child.kill('SIGKILL'));
-  // `World` calls the port that this names.
+  // `World` calls the port that this names, so from here on `w.port` is Caddy's.
   w.env.CHARTER_HOST_PORT = String(port);
   await w.until('Caddy answers', () => fetch(`http://127.0.0.1:${port}/v1/health`).then((r) => r.ok, () => false));
   const session = connect(`http://127.0.0.1:${port}`, { settings: { initialWindowSize: 0 } });
   t.after(() => session.destroy());
   await once(session, 'connect');
-  return { w, id: json.leaseId as string, session };
+  return { w, id: json.leaseId as string, session, hostPort };
 }
 
 /** Headers in the form of the door's, which anybody can make. */
@@ -109,6 +111,45 @@ test('strangers with 200 requests that do not end keep no tick of the door out',
     assert.ok(held.every((it) => it.status === 0 || it.status === 413));
     for (const { stream } of held) stream.destroy();
   }
+});
+
+/** The connections that a server on this port of 127.0.0.1 has open, from its own side. */
+const openAt = (port: number): number => {
+  const mine = `:${port.toString(16).toUpperCase().padStart(4, '0')}`;
+  return readFileSync('/proc/net/tcp', 'utf8').split('\n').map((line) => line.trim().split(/\s+/)).filter((it) => it[1]?.endsWith(mine) && it[3] === '01').length;
+};
+
+test('strangers with 200 connections of HTTP/1.1 whose bodies do not end for over a minute keep no tick of the door out', { skip, timeout: 150_000 }, async (t) => {
+  const { w, id, hostPort } = await behindCaddy(t);
+  const from = performance.now();
+  const now = (): number => (performance.now() - from) / 1_000;
+  const headers = Object.entries(FORM).map(([name, value]) => `${name}: ${value}\r\n`).join('');
+  const held = Array.from({ length: 200 }, () => {
+    const socket = connectTcp(Number(w.env.CHARTER_HOST_PORT), '127.0.0.1');
+    const it = { socket, isOpen: false, answer: '', answeredAt: 0, closedAt: 0 };
+    socket.on('error', () => {});
+    socket.on('connect', () => { it.isOpen = true; socket.write(`POST /v1/leases HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n${headers}Content-Length: 1000\r\n\r\n${' '.repeat(999)}`); });
+    socket.on('data', (bytes) => { it.answeredAt ||= now(); it.answer += bytes.toString('latin1'); });
+    socket.on('close', () => { it.closedAt = now(); });
+    return it;
+  });
+  t.after(() => { for (const { socket } of held) socket.destroy(); });
+  await w.until('all are connected', () => held.every((it) => it.isOpen));
+
+  let most = 0;
+  const looks = setInterval(() => { most = Math.max(most, openAt(hostPort)); }, 100);
+  t.after(() => clearInterval(looks));
+  for (const [i, at] of [2, 20, 29, 31, 40, 65].entries()) {
+    await new Promise((resolve) => { setTimeout(resolve, at * 1_000 - now() * 1_000); });
+    const [open, before] = [openAt(hostPort), performance.now()];
+    await paidTick(w, id, i + 1, `after ${at} s`);
+    t.diagnostic(`after ${at} s: a paid tick in ${Math.round(performance.now() - before)} ms; the host has ${open} connections; of the 200, answered ${held.filter((it) => it.answer !== '').length}, closed ${held.filter((it) => it.closedAt !== 0).length}`);
+  }
+  clearInterval(looks);
+  const times = (of: number[]): string => (of.length === 0 ? 'none' : `${Math.min(...of).toFixed(1)} to ${Math.max(...of).toFixed(1)} s`);
+  t.diagnostic(`the host's connections, at most: ${most}. Answered: ${times(held.map((it) => it.answeredAt).filter(Boolean))}, closed: ${times(held.map((it) => it.closedAt).filter(Boolean))}, with ${JSON.stringify([...new Set(held.map((it) => it.answer.replace(/Date: [^\r]*/, 'Date: ..')))])}`);
+  // The looks see the ones of the ticks, so this count is one that works. 128 is the most that the host has.
+  assert.ok(most >= 1 && most < 32, `${most} connections`);
 });
 
 test('strangers who do not read their answers hold no place', { skip, timeout: 120_000 }, async (t) => {
