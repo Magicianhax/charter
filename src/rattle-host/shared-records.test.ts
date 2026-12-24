@@ -14,7 +14,9 @@ import { freePort } from '../rattle-base/serve.js';
 import { startFacilitator } from './facilitator.js';
 import { headerOf, idOf, library, payment, type Config } from './payments.js';
 import { DOOR, ORIGIN, startProgram } from './programs.js';
-import { CHANNEL, Leases, PAID_ENV, PRICE, recordFile, testArguments } from './tills.js';
+import type { Lease } from '../types.js';
+import { CHANNEL, PAID_ENV, PRICE, plantLeases, recordFile, runningJob, testArguments } from './tills.js';
+import { Town } from './town.js';
 
 const skip = coreRunsHere();
 const TICKS = 5_000;
@@ -42,9 +44,11 @@ test(`the host and the collector share the records: ${TICKS} ticks on ${CHANNELS
   mkdirSync(records, { recursive: true });
   const facilitator = await startFacilitator(t);
   facilitator.settleMs = SETTLE_MS;
-  const leases = new Leases(join(data, 'stand-in'));
+  const town = await Town.start(t);
+  const leaseOf = (n: number): string => n.toString(16).repeat(32);
+  plantLeases(data, town, Array.from({ length: CHANNELS }, (_, n) => runningJob(leaseOf(n))));
   const port = await freePort();
-  const env = { ...PAID_ENV, CHARTER_DATA_DIR: data, CHARTER_HOST_PORT: String(port), CHARTER_EGRESS_FACILITATOR_PORT: String(facilitator.port) };
+  const env = { ...PAID_ENV, CHARTER_DATA_DIR: data, CHARTER_HOST_PORT: String(port), CHARTER_EGRESS_FACILITATOR_PORT: String(facilitator.port), CHARTER_MAX_LEASES: String(CHANNELS) };
   const accepted = await (await library()).requirements(PRICE);
 
   // ---- The two programs. Each is started again until it runs, as systemd does it.
@@ -53,7 +57,7 @@ test(`the host and the collector share the records: ${TICKS} ticks on ${CHANNELS
   let failedStarts = 0;
   const keep = async (name: 'host' | 'collector'): Promise<void> => {
     while (!isOver) {
-      const child = name === 'host' ? startProgram(testArguments(leases.folder, [WAIT, HELD, ABANDONED]), env).child
+      const child = name === 'host' ? startProgram(testArguments(town.socket, [WAIT, HELD, ABANDONED]), env).child
         : spawn(process.execPath, ['--import', 'tsx', fileURLToPath(new URL('./collecting.ts', import.meta.url)), data, facilitator.url, String(COLLECT_MS), String(ABANDONED)], { stdio: ['ignore', 'pipe', 'inherit'] });
       const closed = once(child, 'close');
       const isUp = await Promise.race([once(child.stdout!, 'data').then(() => true), closed.then(() => false)]);
@@ -82,10 +86,8 @@ test(`the host and the collector share the records: ${TICKS} ticks on ${CHANNELS
   const pay = async (n: number): Promise<{ id: string; total: bigint; lease: string }> => {
     const config: Config = { ...CHANNEL, salt: `0x${(n + 1).toString(16).padStart(64, '0')}` };
     const id = idOf(config);
-    const lease = n.toString(16).repeat(32);
+    const lease = leaseOf(n);
     const path = `/v1/leases/${lease}/ticks`;
-    // A real lease is written to the disk meanwhile, so the channel is reserved for longer than the two writes of its record take.
-    leases.set(lease, 200, 5);
     const balance = (): bigint => facilitator.chain.get(id.toLowerCase())?.balance ?? 0n;
     if (n > 0) facilitator.chain.set(id.toLowerCase(), { balance: 10n ** 12n, claimed: 0n });
     let total = 0n;
@@ -184,7 +186,8 @@ test(`the host and the collector share the records: ${TICKS} ticks on ${CHANNELS
   };
   const kill = async (): Promise<void> => {
     for (let n = 0; n < KILLS && !isOver; n++) {
-      const name = below(2) === 0 ? 'host' : 'collector';
+      // The aimed ones take turns, so that each program dies in both ways several times, whatever the seed.
+      const name = (n % 3 === 2 ? below(2) : Math.floor(n / 3) % 2) === 0 ? 'host' : 'collector';
       const goal = ((n + 1) * TICKS * 0.95) / (KILLS + 1);
       while (accepts < goal || !running[name]) {
         if (isOver) return;
@@ -237,9 +240,11 @@ test(`the host and the collector share the records: ${TICKS} ticks on ${CHANNELS
     assert.equal(total, BigInt(TICKS / CHANNELS) * PRICE);
     assert.equal(record.chargedCumulativeAmount, total.toString(), `${at}: each tick adds one price`);
     assert.equal(facilitator.chain.get(id.toLowerCase())!.claimed, total, `${at}: all is collected`);
-    // What is charged was credited: no tick was paid for nothing.
-    const last = new Map(leases.log(lease).map((line) => line.split(' ').reverse() as [index: string, what: string]));
-    for (let n = 1; n <= TICKS / CHANNELS; n++) assert.equal(last.get(String(n)), 'credit', `${at}: tick ${n} was charged, and its time was not given or was taken back`);
+    // What is charged was credited, once: no tick was paid for nothing, and none gave its hour twice.
+    const now = (JSON.parse(readFileSync(join(data, 'leases.json'), 'utf8')) as Lease[]).find((l) => l.id === lease)!;
+    const before = runningJob(lease);
+    assert.deepEqual([now.state, now.paidIntervals], ['running', 1 + TICKS / CHANNELS], at);
+    assert.equal((now.paidThrough! - now.startedAt!) / 3_600_000, (before.paidThrough! - before.startedAt!) / 3_600_000 + TICKS / CHANNELS, at);
   }
   // Else this tested little.
   assert.ok(inside.host >= 1 && inside.collector >= 1, `${at}: kills that left a lock: ${JSON.stringify(inside)}`);
