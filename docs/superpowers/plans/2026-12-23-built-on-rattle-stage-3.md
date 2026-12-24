@@ -156,7 +156,7 @@ Ships alone: branch `fix/collect-daily` from `origin/main`, its own pull request
 **Files:** Create `facilitator.rt`, `src/rattle-host/{facilitator,paid-tick.test,shared-records.test}.ts`. Modify `routes.rt`, `src/host/main.ts`, `docs/env.md`.
 
 **Interfaces:**
-- `facilitator::verify(payment: &Payment, price: u64) -> Result<OnChain, PayBad>` and `settle` the same; `struct OnChain { balance: u64, claimed: u64, withdraw_requested_at: u64, refund_nonce: u64 }`. 30 seconds each. Bodies are those of the library's `HTTPFacilitatorClient`.
+- `facilitator::verify(payment: &Payment, price: u64) -> Result<OnChain, PayBad>` and `settle` the same; `struct OnChain { balance: u64, claimed: u64, withdraw_requested_at: u64, refund_nonce: u64 }`. 90 seconds each. Bodies are those of the library's `HTTPFacilitatorClient`.
 - `routes::paid(..., credit: impl FnOnce() -> Answer, take_back: impl FnOnce()) -> Answer`, the order of the spec's "A paid tick".
 - `charter-host collect`: `startClaims` with `COLLECT_AT_LEAST_MS`, and the minute sweep of old locks. Stops at start if `CHARTER_CLAIM_ADDRESS` is not its key's.
 - `charter-host claim-address`: prints that address.
