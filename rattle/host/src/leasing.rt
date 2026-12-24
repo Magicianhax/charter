@@ -105,7 +105,7 @@ pub fn open(host: &Host, said: &Json, now: u64) -> Answer {
     let Some(mut lease) = new_lease(id.to_string(), c.offer_id.as_str(), c.tick_price, job, now, home_id) else { return internal(); };
     let max_homes = host.max_homes();
     let placed: Result<Option<CloseReason>, Unsaved<Answer>> = host.records.change(|r| {
-        let refused = refusal(r.leases.as_slice(), &lease, now, c.max_leases, max_homes);
+        let refused = refusal(r.leases(), &lease, now, c.max_leases, max_homes);
         if let Some(reason) = refused {
             lease.state = State::Closed;
             lease.closed_reason = Some(reason);
@@ -448,7 +448,7 @@ pub fn sleep(host: &Host, id: &str, said: &Json) -> Answer {
     let no = |why: &str| Err(Answer::error(409, why));
     let done: Result<Lease, Unsaved<Answer>> = host.records.change(|r| {
         let mut sleepers: u64 = 0;
-        for l in r.leases.as_slice() {
+        for l in r.leases() {
             if is_live(l) && l.sleep.is_some() {
                 sleepers = sleepers.saturating_add(1);
             }

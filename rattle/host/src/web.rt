@@ -99,7 +99,7 @@ impl Web {
         let host = &self.host;
         host.records.with(|r| {
             let Some(home) = r.home(home_id) else { return Look::Nobody; };
-            for l in r.leases.as_slice() {
+            for l in r.leases() {
                 let Some(id) = &l.home_id else { continue; };
                 if id.as_str() != home_id || !matches!(l.state, State::Running) {
                     continue;

@@ -82,7 +82,7 @@ fn read_folder(folder: &str) -> Result<String, String> {
 
 fn count(out: &mut String, r: &Contents) {
     let (mut booting, mut waiting, mut running, mut done, mut closed, mut asleep_now): (usize, usize, usize, usize, usize, usize) = (0, 0, 0, 0, 0, 0);
-    for l in r.leases.as_slice() {
+    for l in r.leases() {
         let one = match l.state {
             State::Booting => &mut booting,
             State::AwaitingFirstTick => &mut waiting,
@@ -96,26 +96,26 @@ fn count(out: &mut String, r: &Contents) {
         }
     }
     let mut paid: usize = 0;
-    for home in r.homes.as_slice() {
+    for home in r.homes() {
         // The record of a home says so only once a lease that was paid has ended. Until then its lease does.
         if home.paid_once || has_paid_lease(r, home.home_id.as_str()) {
             paid = paid.saturating_add(1);
         }
     }
-    say(out, "leases: ", r.leases.len());
+    say(out, "leases: ", r.leases().len());
     say(out, ", of them ", booting);
     say(out, " booting, ", waiting);
     say(out, " waiting for a first tick, ", running);
     say(out, " running, ", done);
     say(out, " done, ", closed);
     say(out, " closed; ", asleep_now);
-    say(out, " asleep\nhomes: ", r.homes.len());
+    say(out, " asleep\nhomes: ", r.homes().len());
     say(out, ", of them ", paid);
     out.push_str(" paid\n");
 }
 
 fn has_paid_lease(r: &Contents, home_id: &str) -> bool {
-    for l in r.leases.as_slice() {
+    for l in r.leases() {
         if l.paid_intervals > 0 {
             if let Some(id) = &l.home_id {
                 if id.as_str() == home_id {

@@ -173,7 +173,7 @@ impl Homes {
             if !may_go(r) {
                 return Err(());
             }
-            let is_paid = was_paid(r.home(home_id), r.leases.as_slice(), home_id);
+            let is_paid = was_paid(r.home(home_id), r.leases(), home_id);
             if let Some(home) = r.home_mut(home_id) {
                 if is_paid {
                     home.removing = Some(home.last_closed_at.unwrap_or(0));
@@ -217,13 +217,13 @@ impl Known {
         let home = r.home(home_id);
         Known {
             is_root: home.map(|it| it.is_root),
-            is_paid: was_paid(home, r.leases.as_slice(), home_id),
+            is_paid: was_paid(home, r.leases(), home_id),
             is_removal_begun: match home {
                 Some(it) => is_removal_begun(it),
                 None => false,
             },
-            is_any_paid: is_any_paid(r.homes.as_slice(), r.leases.as_slice()),
-            has_port: allocate_port(r.homes.as_slice()).is_some(),
+            is_any_paid: is_any_paid(r.homes(), r.leases()),
+            has_port: allocate_port(r.homes()).is_some(),
         }
     }
 }
@@ -377,7 +377,7 @@ fn saved(records: &Records, home_id: &str, is_root: bool, now: u64) -> Result<Ho
             home.removing = None;
             return Ok(home.clone());
         }
-        let Some(port) = allocate_port(r.homes.as_slice()) else { return Err(()); };
+        let Some(port) = allocate_port(r.homes()) else { return Err(()); };
         let home = HomeRecord {
             home_id: home_id.to_string(),
             port,

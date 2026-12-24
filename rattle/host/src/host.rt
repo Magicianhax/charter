@@ -160,7 +160,7 @@ impl Host {
     pub fn free_homes(&self, now: u64) -> Option<u64> {
         let it = self.c.home.as_ref()?;
         let fit = *self.fit.lock();
-        Some(self.records.with(|r| homes_free(r.leases.as_slice(), it.places, fit, now)))
+        Some(self.records.with(|r| homes_free(r.leases(), it.places, fit, now)))
     }
 
     /// Looks at how many new disks fit. If that can't be told, the last number stays, as in TypeScript. While the folder of the homes is not there and
@@ -170,7 +170,7 @@ impl Host {
         let Some(it) = &self.c.home else { return; };
         let seen = match homes::has_folder(it) {
             Some(false) => {
-                if self.records.with(|r| crate::kept::is_any_paid(r.homes.as_slice(), r.leases.as_slice())) {
+                if self.records.with(|r| crate::kept::is_any_paid(r.homes(), r.leases())) {
                     Some(0)
                 } else {
                     // The first run of a host.
@@ -239,7 +239,7 @@ impl Host {
     /// How this host is, in a line of the log each time that it changes and each hour, and nowhere else: whether anybody is let in, and how many leases are not up. `/v1/health` is for everybody and says
     /// neither. **deploy/host/switch-host.sh reads the last of these lines**, so the words are not to change alone.
     pub fn state(&self) -> String {
-        let down = self.records.with(|r| r.leases.as_slice().iter().filter(|l| self.is_down(l)).count());
+        let down = self.records.with(|r| r.leases().iter().filter(|l| self.is_down(l)).count());
         let mut line = if self.door().is_some() { "state: the door is known, leases not up: " } else { "state: no door is known, leases not up: " }.to_string();
         line.push_str(down.to_string().as_str());
         line
@@ -579,9 +579,9 @@ impl Host {
             l.closed_reason = Some(reason);
             let closed = l.clone();
             if let Some(home_id) = &closed.home_id {
-                if closed.paid_intervals > 0 && !is_home_held(r.leases.as_slice(), home_id.as_str(), Some(lease_id)) {
-                    let Contents { leases, homes } = r;
-                    mark_paid_closed(homes, leases.as_slice(), home_id.as_str(), interval, now);
+                if closed.paid_intervals > 0 && !is_home_held(r.leases(), home_id.as_str(), Some(lease_id)) {
+                    let (homes, leases) = r.homes_mut();
+                    mark_paid_closed(homes, leases, home_id.as_str(), interval, now);
                 }
             }
             Ok(closed)
@@ -630,7 +630,7 @@ impl Host {
             return;
         }
         let may_go = |r: &Contents| match r.home(home_id) {
-            Some(home) => !home.paid_once && !is_home_held(r.leases.as_slice(), home_id, None),
+            Some(home) => !home.paid_once && !is_home_held(r.leases(), home_id, None),
             None => false,
         };
         if let Err(why) = self.homes.remove(self.socket.as_str(), &self.records, &self.c, home_id, may_go) {

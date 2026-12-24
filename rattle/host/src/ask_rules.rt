@@ -260,7 +260,7 @@ fn record_step(records: &Records, step: &[Json]) -> Result<Json, String> {
     let Some((Json::Str(name), args)) = step.split_first() else { return Err(shape()); };
     Ok(match (name.as_str(), args) {
         ("read", []) => {
-            records.with(|r| pair(all_json(r.leases.as_slice()), all_json(r.homes.as_slice())))
+            records.with(|r| pair(all_json(r.leases()), all_json(r.homes())))
         }
         ("putLease", [l]) => {
             let l = read_lease(l.clone())?;
@@ -287,6 +287,37 @@ fn record_step(records: &Records, step: &[Json]) -> Result<Json, String> {
                 Err(())
             }))
         }
+        // One change of many steps, which is then saved, refused, or given a number that can't be saved.
+        ("many", [Json::Arr(steps), Json::Str(end)]) => {
+            let mut all: Vec<Step> = Vec::new();
+            for it in steps {
+                all.push(step_of(it)?);
+            }
+            changed(records.change(move |r| {
+                for it in all {
+                    match it {
+                        Step::PutLease(l) => r.put_lease(l),
+                        Step::Restart(id) => {
+                            if let Some(l) = r.lease_mut(id.as_str()) {
+                                lease::on_home_restarted(l);
+                            }
+                        }
+                        Step::RestartAll => r.each_lease(lease::is_live, |l| lease::on_home_restarted(l)),
+                        Step::PutHome(home) => r.put_home(home),
+                        Step::MarkHome(id) => {
+                            if let Some(home) = r.home_mut(id.as_str()) {
+                                home.paid_ms = Some(7);
+                            }
+                        }
+                        Step::RemoveHome(id) => r.remove_home(id.as_str()),
+                    }
+                }
+                if end.as_str() == "tooLate" {
+                    r.each_lease(|_| true, |l| l.paid_through = Some(crate::config::LARGEST.saturating_add(1)));
+                }
+                if end.as_str() == "refuse" { Err(()) } else { done(()) }
+            }))
+        }
         // The first number that no record may have.
         ("tooLate", [Json::Str(id)]) => changed(records.change(|r| {
             if let Some(l) = r.lease_mut(id.as_str()) {
@@ -298,6 +329,30 @@ fn record_step(records: &Records, step: &[Json]) -> Result<Json, String> {
             Some(line) => Json::Str(line),
             None => Json::Null,
         },
+        _ => return Err(shape()),
+    })
+}
+
+#[derive(Drop)]
+enum Step {
+    PutLease(Lease),
+    Restart(String),
+    RestartAll,
+    PutHome(HomeRecord),
+    MarkHome(String),
+    RemoveHome(String),
+}
+
+fn step_of(v: &Json) -> Result<Step, String> {
+    let Json::Arr(it) = v else { return Err(shape()); };
+    let Some((Json::Str(name), args)) = it.split_first() else { return Err(shape()); };
+    Ok(match (name.as_str(), args) {
+        ("putLease", [l]) => Step::PutLease(read_lease(l.clone())?),
+        ("restart", [Json::Str(id)]) => Step::Restart(id.clone()),
+        ("restartAll", []) => Step::RestartAll,
+        ("putHome", [home]) => Step::PutHome(read_home(home.clone())?),
+        ("markHome", [Json::Str(id)]) => Step::MarkHome(id.clone()),
+        ("removeHome", [Json::Str(id)]) => Step::RemoveHome(id.clone()),
         _ => return Err(shape()),
     })
 }
@@ -361,7 +416,8 @@ fn write_often(records: &Records, changes: u64) -> u64 {
     while n < changes {
         let is_bad = n % 3 == 2;
         let it = records.change(|r| {
-            if let Some(l) = r.leases.as_mut_slice().first_mut() {
+            let first = r.leases().first().map(|l| l.id.clone());
+            if let Some(l) = first.and_then(|id| r.lease_mut(id.as_str())) {
                 lease::on_home_restarted(l);
                 if is_bad {
                     l.paid_through = Some(u64::MAX);
@@ -396,6 +452,6 @@ fn is_as_saved(r: &Contents, path: &str) -> bool {
     let Ok(Some(saved)) = store::load(path) else { return false; };
     let (mut a, mut b): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
     json::write(&saved, &mut a);
-    json::write(&all_json(r.leases.as_slice()), &mut b);
+    json::write(&all_json(r.leases()), &mut b);
     a.as_slice() == b.as_slice()
 }

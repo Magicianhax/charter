@@ -17,7 +17,7 @@ use crate::docker::{self, DockerBad};
 use crate::homes;
 use crate::host::{Host, Needs, Pending, STOP_AGAIN_MS, about, about_home, log};
 use crate::kept::is_sweep_due;
-use crate::lease::{Access, CloseReason, Lease, State, due, fix_tick_prices, is_home, is_live, on_home_restarted, on_job_exit, web_off, web_static};
+use crate::lease::{Access, CloseReason, Lease, State, due, fix_tick_price, has_no_price, is_home, is_live, on_home_restarted, on_job_exit, web_off, web_static};
 use crate::leasing::PART;
 use crate::records::Unsaved;
 use crate::shapes::{is_hex, reason_name};
@@ -85,7 +85,7 @@ impl Rounds {
 pub fn at_start(host: &Arc<Host>, rounds: &mut Rounds) -> Result<(), String> {
     let price = host.c.tick_price;
     let fixed: Result<(), Unsaved<()>> = host.records.change(|r| {
-        fix_tick_prices(&mut r.leases, price);
+        r.each_lease(has_no_price, |l| fix_tick_price(l, price));
         Ok(())
     });
     if fixed.is_err() {
@@ -160,11 +160,17 @@ fn judge(host: &Arc<Host>) {
     };
     let Some(now) = crate::now() else { return; };
     let mut dead: Vec<Pending> = Vec::new();
-    for l in host.records.with(|r| r.leases.clone()) {
-        // The rounds see to what is left of a home that sleeps.
-        if !is_live(&l) || asleep(&l) {
-            continue;
+    // The rounds see to what is left of a home that sleeps.
+    let up = host.records.with(|r| {
+        let mut up: Vec<Lease> = Vec::new();
+        for l in r.leases() {
+            if is_live(l) && !asleep(l) {
+                up.push(l.clone());
+            }
         }
+        up
+    });
+    for l in up {
         let Ok(name) = container_name(l.id.as_str()) else { continue; };
         let pending = |needs: Needs, at: u64| Pending { lease_id: l.id.clone(), home_id: l.home_id.clone(), needs, at };
         match docker::running(host.socket.as_str(), name.as_str()) {
@@ -454,7 +460,7 @@ pub fn every_second(host: &Arc<Host>, rounds: &mut Rounds) {
     }
     let ids = host.records.with(|r| {
         let mut out: Vec<String> = Vec::new();
-        for l in r.leases.as_slice() {
+        for l in r.leases() {
             if is_live(l) || box_left(l) {
                 out.push(l.id.clone());
             }
@@ -481,15 +487,13 @@ pub fn every_second(host: &Arc<Host>, rounds: &mut Rounds) {
 fn end_windows(host: &Host) {
     let Some(now) = crate::now() else { return; };
     let is_ended = |l: &Lease| is_home(l) && l.started_at.is_some() && window_ended(&mut l.clone(), now);
-    if !host.records.with(|r| r.leases.as_slice().iter().any(is_ended)) {
+    if !host.records.with(|r| r.leases().iter().any(is_ended)) {
         return;
     }
     let done: Result<(), Unsaved<()>> = host.records.change(|r| {
-        for l in r.leases.as_mut_slice() {
-            if is_home(l) && l.started_at.is_some() {
-                let _ = window_ended(l, now);
-            }
-        }
+        r.each_lease(is_ended, |l| {
+            let _ = window_ended(l, now);
+        });
         Ok(())
     });
     if done.is_err() {
@@ -762,7 +766,7 @@ fn start_wakes(host: &Arc<Host>) {
             let mut held: u64 = 0;
             let mut held_homes: u64 = 0;
             let mut first: Option<(u64, String)> = None;
-            for l in r.leases.as_slice() {
+            for l in r.leases() {
                 if !is_live(l) {
                     continue;
                 }
@@ -892,7 +896,7 @@ fn watch_jobs(host: &Arc<Host>, rounds: &Rounds) {
     let Some(now) = crate::now() else { return; };
     let running = host.records.with(|r| {
         let mut out: Vec<String> = Vec::new();
-        for l in r.leases.as_slice() {
+        for l in r.leases() {
             if !is_home(l) && matches!(l.state, State::Running) && l.started_at.is_some() {
                 out.push(l.id.clone());
             }
@@ -1015,12 +1019,12 @@ pub fn sweep_homes(host: &Host) {
     let Some(now) = crate::now() else { return; };
     let is_due = |home: &crate::kept::HomeRecord, r: &crate::records::Contents| {
         let id = home.home_id.as_str();
-        is_sweep_due(home, is_home_held(r.leases.as_slice(), id, None), crate::now().unwrap_or(0))
+        is_sweep_due(home, is_home_held(r.leases(), id, None), crate::now().unwrap_or(0))
     };
     let due = host.records.with(|r| {
         let mut out: Vec<String> = Vec::new();
-        for home in r.homes.as_slice() {
-            if is_sweep_due(home, is_home_held(r.leases.as_slice(), home.home_id.as_str(), None), now) {
+        for home in r.homes() {
+            if is_sweep_due(home, is_home_held(r.leases(), home.home_id.as_str(), None), now) {
                 out.push(home.home_id.clone());
             }
         }

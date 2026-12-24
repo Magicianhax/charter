@@ -244,6 +244,48 @@ test('a change that refuses after it changed something saves nothing, and is not
   assert.deepEqual(['leases.json', 'homes.json'].map((name) => [readFileSync(join(dir, name), 'utf8'), statSync(join(dir, name)).ino]), before);
 });
 
+test('3,000 random changes of many steps: each is there whole once it is saved, and one that is refused or can not be saved leaves nothing', { skip }, async (t) => {
+  const random = seeded(17);
+  const dir = folder(t);
+  const some = Array.from({ length: 12 }, () => randomLease(random));
+  // What the host says of them: `on_home_restarted` adds one to the restarts of a lease.
+  const [leases, homes] = [new Map<string, Lease>(), new Map<string, HomeRecord>()];
+  const restarted = (l: Lease): Lease => ({ ...l, restarts: (l.restarts ?? 0) + 1 });
+  const isLive = (l: Lease): boolean => ['booting', 'awaiting_first_tick', 'running'].includes(l.state);
+  const [steps, want]: unknown[][] = [[], []];
+  const ends = { ok: 0, refuse: 0, tooLate: 0 };
+  for (let n = 0; n < 3_000; n++) {
+    const [nextLeases, nextHomes] = [new Map(leases), new Map(homes)];
+    const all = Array.from({ length: random(6) }, () => {
+      const l = pick(random, some);
+      const id = pick(random, HOME_IDS);
+      const kind = random(6);
+      if (kind === 0) { const it = { ...l, paidIntervals: n }; nextLeases.set(l.id, it); return ['putLease', it]; }
+      if (kind === 1) { const it = nextLeases.get(l.id); if (it) nextLeases.set(l.id, restarted(it)); return ['restart', l.id]; }
+      if (kind === 2) { for (const it of nextLeases.values()) if (isLive(it)) nextLeases.set(it.id, restarted(it)); return ['restartAll']; }
+      if (kind === 3) { const it = { ...HOME, homeId: id, createdAt: NOW + n }; nextHomes.set(id, it); return ['putHome', it]; }
+      if (kind === 4) { const it = nextHomes.get(id); if (it) nextHomes.set(id, { ...it, paidMs: 7 }); return ['markHome', id]; }
+      nextHomes.delete(id);
+      return ['removeHome', id];
+    });
+    const end = pick(random, ['ok', 'ok', 'refuse', 'tooLate'] as const);
+    steps.push(['many', all, end]);
+    // With no lease there is no number that can't be saved.
+    const isSaved = end === 'ok' || (end === 'tooLate' && nextLeases.size === 0);
+    want.push(isSaved ? 'ok' : end === 'refuse' ? 'refused' : 'InvalidInput');
+    ends[end]++;
+    if (isSaved) {
+      for (const [to, from] of [[leases, nextLeases], [homes, nextHomes]] as Array<[Map<string, unknown>, Map<string, unknown>]>) { to.clear(); for (const [id, it] of from) to.set(id, it); }
+    }
+    steps.push(['read']);
+    want.push(json([[...leases.values()], [...homes.values()]]));
+  }
+  assert.ok(Math.min(...Object.values(ends)) > 500, JSON.stringify(ends));
+  const said = await records(dir, steps) as unknown[];
+  want.forEach((it, i) => assert.deepEqual(said[i], it, `step ${i}: ${JSON.stringify(steps[i - (i % 2)])}`));
+  assert.deepEqual([held(dir, 'leases.json'), held(dir, 'homes.json')], json([[...leases.values()], [...homes.values()]]));
+});
+
 test('a change of the leases alone does not write homes.json, and one of the homes alone not leases.json', { skip }, async (t) => {
   const dir = folder(t);
   const files = (): number[] => ['leases.json', 'homes.json'].map((name) => statSync(join(dir, name)).ino);
