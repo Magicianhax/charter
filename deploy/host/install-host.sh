@@ -73,6 +73,7 @@ die() { echo "install-host: $*" >&2; exit 1; }
 # images <env file>: builds or pulls each image that the env names and is not there. An image named charter-* is ours and is never pulled.
 images() {
   local list name repo missing=0
+  [ -r "$1" ] || die "there is no env file $1 that can be read, so which images it allows is not known. CHARTER_ENV_FILE names another"
   repo=$(cd "$here/../.." && pwd)
   list=$(sed -n 's/^CHARTER_ALLOW_IMAGES=//p' "$1" 2>/dev/null | tail -1 | tr -d "\"'" | tr ',' ' ')
   for name in charter-disk $list; do

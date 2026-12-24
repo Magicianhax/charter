@@ -14,6 +14,7 @@ fail() { echo "FAIL $1: ${2:-}"; fails=1; }
 cat > "$SCRATCH/bin/systemctl" <<'X'
 #!/bin/bash
 for last; do :; done
+[ "$2" = show ] && { cat "$SCRATCH/restarts"; exit 0; }
 if [ -e "$SCRATCH/on/${last%.service}" ]; then echo active; else echo activating; exit 3; fi
 X
 cat > "$SCRATCH/bin/journalctl" <<'X'
@@ -29,6 +30,9 @@ cat > "$SCRATCH/bin/docker" <<'X'
 [ "$1" = image ] || { echo 29; exit 0; }
 [ -e "$SCRATCH/images/${!#}" ]
 X
+# A channel record that goes right before it is read.
+printf '#!/bin/bash\nif [ -e "$SCRATCH/vanish" ]; then case "${!#}" in *x402-channels*) rm -f "${!#}" ;; esac; fi\nexec %s "$@"\n' "$(command -v jq)" > "$SCRATCH/bin/jq"
+echo 0 > "$SCRATCH/restarts"
 chmod +x "$SCRATCH/bin"/*
 touch "$SCRATCH/on"/{charter-host-rattle,charter-collector,charter-egress} "$SCRATCH/images"/{charter-disk,charter-home} "$SCRATCH/log"
 DATA="$SCRATCH/data"; CH="$DATA/x402-channels/server/0x$(printf 'ab%.0s' {1..32}).json"
@@ -68,17 +72,33 @@ touch "$SCRATCH/on/charter-collector"; well 'and it runs again'
 rm "$SCRATCH/on/charter-egress"; alerts 'the way out does not run' egress 3 'charter-egress.service does not run'
 touch "$SCRATCH/on/charter-egress"; well 'and it runs again'
 
-id=0x$(printf 'cd%.0s' {1..32})
-for line in "charter-host: a paid tick failed on channel $id: its answer is an error" 'charter-host: lease ab: a tick is refused: it is not up' "charter-host: lease ab: the records can't be written" \
-  "charter-host: lease ab: a tick was not charged, and can't be taken back: the records can't be written" "charter-host: can't read the record of channel $id, so no payment on it is taken" 'charter-host: door https://d.example gave no answer; keeping none'; do
+id=0x$(printf 'cd%.0s' {1..32}); lease=$(printf 'e7%.0s' {1..16})
+for line in "charter-host: a paid tick failed on channel $id: its answer is an error" "charter-host: lease $lease: a tick is refused: it is not up" "charter-host: lease $lease: the records can't be written" \
+  "charter-host: lease $lease: a tick was not charged, and can't be taken back: the records can't be written" "charter-host: can't read the record of channel $id, so no payment on it is taken" 'charter-host: door https://d.example gave no answer; keeping none'; do
   printf 'charter-host: door https://d.example is 0xaa\n%s\n' "$line" > "$SCRATCH/log"
-  alerts "a tick refused for a reason of our own: ${line:14:60}" ticks 1 "$(sed 's|[].*^$[]|.|g' <<<"${line:14:60}")"
+  alerts "a tick refused for a reason of our own: ${line:14:60}" ticks 1 "$(sed -E 's/(cd|e7){16,32}/\1\1\1\1/; s|[].*^$[]|.|g' <<<"${line:14}" | cut -c1-60)"
   echo 'charter-host: register with https://d.example answered 429; trying again in 60 s' > "$SCRATCH/log"; well 'and that is over; a 429 of the door is none'
 done
 for line in "charter-host: removed an abandoned lock of channel $id" "charter-host: can't remove an abandoned lock of channel $id" "removed an abandoned lock of channel $id"; do
   echo "$line" > "$SCRATCH/log"; alerts "a lock removed: ${line:0:44}" locks 1 'abandoned lock'
   : > "$SCRATCH/log"; well 'and that is over'
 done
+echo "charter-host: lease $lease: its home is not brought back: home ${lease:0:16} in /x: its disk is not there" > "$SCRATCH/log"
+alerts 'a home is not brought back' homes 1 'lease e7e7e7e7: its home is not brought back: home e7e7e7e7 in'; : > "$SCRATCH/log"; well 'and it is back'
+# An id is the only key to a lease.
+if grep -rqE '[0-9a-fA-F]{13}' "$SCRATCH/state/alerts.log"; then fail 'no whole id in an alert' "$(grep -E '[0-9a-fA-F]{13}' "$SCRATCH/state/alerts.log" | head -2)"; elif grep -q 'lease e7e7e7e7' "$SCRATCH/state/alerts.log" && grep -q 'channel 0xcdcdcdcd' "$SCRATCH/state/alerts.log"; then pass 'no whole id in an alert'; else fail 'no whole id in an alert' 'nor a short one'; fi
+
+# It answers each time that it is asked, and crashes between.
+t=$(date +%s); minutes() { NOW=$(( t + $1 * 60 )); }
+rm "$SCRATCH/state/host-rattle-restarts.seen"; minutes 0; echo 4 > "$SCRATCH/restarts"; well 'restarts from before this watch looked'
+minutes 1; echo 5 > "$SCRATCH/restarts"; well 'one restart'
+minutes 2; echo 6 > "$SCRATCH/restarts"; well 'two'
+minutes 3; echo 7 > "$SCRATCH/restarts"; alerts 'three in half an hour' restarts 1 '3 times in 30 minutes'
+minutes 32; well 'the first is longer ago'
+minutes 40; echo 1 > "$SCRATCH/restarts"; well 'systemd counts from the start again'
+minutes 41; echo 3 > "$SCRATCH/restarts"; alerts 'and three since' restarts 1 '3 times in 30 minutes'
+minutes 80; well 'all of them are longer ago'; NOW=""
+
 touch "$SCRATCH/no-log"; alerts 'the log cannot be read' log 3 "can't be read"; rm "$SCRATCH/no-log"; well 'and it can again'
 
 # Vouchers. The time that one waits starts when this watch first sees that something is owed, and again with each collection.
@@ -95,6 +115,7 @@ hours 86; well 'its own 25 hours'
 hours 87; alerts 'and its own 26' vouchers 1 'uncollected for 26 hours'
 owed 7000 7000; well 'collected'; NOW=""
 echo '{' > "$CH"; alerts 'a channel record that is damaged' vouchers 1 "can't be read"; owed 1 1; well 'and that is over'
+touch "$SCRATCH/vanish"; well 'a channel record that is removed while it is read is not a damaged one'; rm "$SCRATCH/vanish"
 
 truncate -s 16777217 "$DATA/leases.json"; alerts 'over 16 MiB of leases' records 1 'leases.json has 16 MiB'
 truncate -s 16777216 "$DATA/leases.json"; well '16 MiB is not over it'

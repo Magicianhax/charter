@@ -29,4 +29,6 @@ expect 'it builds ours and pulls others' 0 'build -q --network host -t charter-d
 run 'charter-job-python,charter-home'; expect 'what is there is left as it is' 0 '' 'all there'
 run 'charter-job-python,charter-rattle-home'; expect 'one that needs more says how, and nothing of ours is pulled' 1 '' 'charter-rattle-home.*docs/ops.md'
 touch "$SCRATCH/no-charter-job-fetch"; run 'charter-job-fetch'; expect 'a build that fails' 1 'build -q --network host -t charter-job-fetch ./jobs/fetch;' 'charter-job-fetch'
+out="$(PATH="$SCRATCH/bin:$PATH" CHARTER_ENV_FILE="$SCRATCH/none" bash "$here/install-host.sh" images 2>&1)"; rc=$?; : > "$SCRATCH/calls"
+expect 'no env file: it says which' 1 '' "no env file $SCRATCH/none.*CHARTER_ENV_FILE"
 exit "$fails"

@@ -1852,7 +1852,12 @@ switch-host.sh ts          # at any time. --now: do not wait for a quiet moment,
 ```
 
 It refuses while a lease waits for its first tick, a tick is due within 5 minutes, or a payment is under way, and says so: try again in some minutes. Then it starts the other unit, and systemd stops the one that ran
-first. It waits up to 3 minutes for an answer, and compares the offer (without `expiresAt` and the free homes), and that each running home is still in the same box. If anything differs **it goes back by itself**.
+first. It waits up to 3 minutes for an answer, and compares the offer (without `expiresAt` and the free homes), that each running home is still in the same box, and that each sleeping one is still there. After 20 seconds it compares
+all of that again, since the rounds of a host start after its first answer. Then it looks at the collector and the way out, and at the last line `state:` in the Rattle host's log: `the door is known, leases not up: 0`. The
+host writes one each time that this changes, and says it nowhere else. While it knows no door it lets nobody in, and it has 3 minutes to learn it. If anything is wrong **the script goes back by itself**, and says what it compared.
+A home that was closed meanwhile is not opened again by that: then it exits with 4.
+
+On a server where the switch to the Rattle host was finished, `rattle` only looks, and changes nothing: it exits with 0, or with 4 and what is wrong. If the switch was cut off, the next run finishes it, and goes back only at a quiet moment.
 It exits with 0 when it is done, 1 when it refused and stopped nothing, 3 when it went back, and 4 when a person has to look now. If it was killed or the connection dropped, run it again, to either side.
 What it said is in `~/.local/state/charter-switch/log`.
 
@@ -1860,7 +1865,14 @@ What it said is in `~/.local/state/charter-switch/log`.
 The live files are newer, and both hosts read them. An old `x402-channels` in the place of the live one would lose vouchers.
 
 **The collectors of two servers must not start within a minute of each other.** The facilitator limits how often claims come, and each collector has its rounds counted from its own start. So
-switch, or restart, one server, and wait a minute or more before the next. After a reboot of both, `systemctl --user restart charter-collector` on one of them.
+switch, or restart, one server, and wait a minute or more before the next. After a reboot of both, start the collector of one of them again, **but look first which host runs there. On a server that has gone
+back, a start of the collector stops the TypeScript host**, which collects by itself:
+
+```sh
+systemctl --user is-active charter-host-rattle && systemctl --user restart charter-collector
+```
+
+The same goes for `start` and `restart` of `charter-host-rattle` and of `charter-host` by hand: each stops the other host, with no look at what is due. `switch-host.sh` is for that. `charter-egress` and `charter-host-watch` stop nothing.
 
 **What is different while the Rattle host runs:**
 
@@ -1868,21 +1880,24 @@ switch, or restart, one server, and wait a minute or more before the next. After
   or removed. Never use it on a host. If it happened: `bash deploy/host/install-host.sh images`. The watch alerts on it.
 - **A home that was paid for and whose disk is missing is refused.** The TypeScript host made a new, empty disk there, so its renter lost the files for good, even if the disk was only out of sight. Now the log says `disk_missing`
   and somebody has to look: "Home disks of the host in Rattle", above, has the steps in their order. The renter's paid time runs on meanwhile, so do it at once, and tell the renter.
-- `charter-host x402 claim` still collects by hand, and `systemctl --user stop charter-host-rattle` stops the host alone: the collector goes on.
+- `charter-host x402 claim` still collects by hand, and `systemctl --user stop charter-host-rattle` stops the host and its watch: the collector goes on. `systemctl --user start charter-host-rattle` starts all of them again.
 - A lock on a channel record that a killed program left holds a start up for about a minute. systemd tries again every 5 seconds and does not give up.
 
 ### The watch on the Rattle host
 
 `charter-host-watch.sh` looks every 15 seconds and alerts through `charter-alert.sh`, as `~/.config/charter/ops.env` says. Each line has its own key, so each is said once and recovers on its own.
+It names leases, homes and channels by 8 characters, since the whole id is the only key to a lease. The log on the server has them whole: `journalctl --user -u charter-host-rattle | grep <the 8 characters>`.
 
 | key | what it means | what to do |
 |---|---|---|
 | `host-rattle-up` | The host does not run, or does not answer | `journalctl --user -u charter-host-rattle -n 50`. If it is not understood in some minutes: `switch-host.sh ts --now` |
-| `host-rattle-collector` | The collector does not run. Ticks go on, and nothing is collected | `journalctl --user -u charter-collector -n 50`. There is a week before the door may take its deposit back |
+| `host-rattle-restarts` | The host ended and systemd started it again, 3 times in 30 minutes. Between two crashes it may answer each time | As above. The log has the last words of each: `journalctl --user -u charter-host-rattle --since -1h` |
+| `host-rattle-collector` | The collector does not run. Ticks go on, and nothing is collected | `journalctl --user -u charter-collector -n 50`. Start it only where `charter-host-rattle` runs. There is a week before the door may take its deposit back |
 | `host-rattle-egress` | The way out does not run, so no tick with a deposit is taken | `journalctl --user -u charter-egress -n 50` |
 | `host-rattle-ticks` | A tick was refused for a reason of our own, in the last 10 minutes. The message has the line of the log | A home that is not up: the lines about its lease. Records that can't be written: is the disk full, and are the files `charter`'s? |
+| `host-rattle-homes` | A paid home is down and could not be brought back. It is tried again each minute, and its paid time runs on | The line says why. `disk_missing`: "Home disks of the host in Rattle", above, at once |
 | `host-rattle-locks` | A lock of a channel record was removed, so a program died while it had it | Nothing, if it comes once after a crash or a kill. Otherwise the log of both |
-| `host-rattle-log` | The log can't be read, so the last two are not known | `journalctl --user -u charter-host-rattle` as `charter` |
+| `host-rattle-log` | The log can't be read, so the last three are not known | `journalctl --user -u charter-host-rattle` as `charter` |
 | `host-rattle-vouchers` | A voucher was not collected for 26 hours, where the collector takes one after a day; or a channel record can't be read | `charter-host x402 status` with the env, then `charter-host x402 claim` |
 | `host-rattle-records` | `leases.json` or `homes.json` is over 16 MiB. Over 64 MiB nothing can be opened or paid | With the host stopped, take old closed leases out of a copy, as in "Home disks of the host in Rattle" |
 | `host-rattle-images` | `charter-disk` or an allowed image is gone, or Docker does not answer | `bash deploy/host/install-host.sh images` |

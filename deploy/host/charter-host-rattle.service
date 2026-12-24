@@ -22,6 +22,8 @@ ExecStartPre=/bin/mkdir -p -m 0700 ${CHARTER_DATA_DIR}
 # The same lock as charter-host.service, on the data folder, before the program does anything: at its start a host removes boxes and ends
 # reservations. A second host there ends at once with 75, and systemd tries it again. `flock` becomes the host (-F), so the lock goes with it.
 ExecStart=/usr/bin/flock --verbose --no-fork --nonblock --conflict-exit-code 75 ${CHARTER_DATA_DIR}/host.lock %h/.local/bin/charter-host-rattle run
+# A connection is a file, and so is each call to Docker. Node raises its own limit from the usual 1024, and this program can't.
+LimitNOFILE=4096
 Restart=always
 RestartSec=5
 
