@@ -411,6 +411,21 @@ test('requests one after another on a connection, each to its own home', { skip,
   assert.ok(isClosed);
 });
 
+test('a body that nobody read is not taken for the next request', { skip, timeout: 60_000 }, async (t) => {
+  const { w, port } = await webHost(t, 'ours');
+  const [a, b, c] = [await up(w, 0), await up(w, 1, '0'), await up(w, 2, 'static')];
+  const home = await rawHome(t, a.port, (socket) => socket.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'));
+  const inner = `GET /inner HTTP/1.1\r\nHost: ${a.name}\r\n\r\n`;
+  // No home, one that is off, files only, and the question of Caddy.
+  for (const [host, path] of [[NOBODY, '/'], [b.name, '/'], [c.name, '/'], ['127.0.0.1', `/ask?domain=${a.name}`]] as const) {
+    for (const [length, body] of [[`Content-Length: ${inner.length}`, inner], ['Transfer-Encoding: chunked', `${inner.length.toString(16)}\r\n${inner}\r\n0\r\n\r\n`]] as const) {
+      const { text, isClosed } = await raw(port, `POST ${path} HTTP/1.1\r\nHost: ${host}\r\n${length}\r\n\r\n${body}`);
+      assert.deepEqual([text.match(/HTTP\/1\.1/g)?.length, isClosed], [1, true], `${host} ${length}`);
+    }
+  }
+  assert.deepEqual(home.got, []);
+});
+
 test('an answer that could be read in two ways, or that is none, is not passed on', { skip, timeout: 60_000 }, async (t) => {
   const { w, port } = await webHost(t, 'ours');
   const a = await up(w, 0);
@@ -426,7 +441,7 @@ test('an answer that could be read in two ways, or that is none, is not passed o
     'line feeds alone': 'HTTP/1.1 200 OK\nContent-Length: 2\n\nab\r\n\r\n',
     'a byte over 0x7e in a header': 'HTTP/1.1 200 OK\r\nX: \u00e9\r\nContent-Length: 2\r\n\r\nab',
     'a header in two lines': 'HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 2\r\n\r\nab',
-    '101': 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\nsecret',
+    '101': 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab',
     'a status of 99': 'HTTP/1.1 099 x\r\n\r\n',
     'no HTTP': 'SSH-2.0-x\r\n\r\n',
     'nothing': '',
