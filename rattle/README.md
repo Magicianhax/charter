@@ -492,21 +492,18 @@ short numbers takes many times its length. 64 MiB of the line `1` took 1,600 MiB
 
 ## charter-host
 
-The host in Rattle, being built. **Nothing runs it yet**: the host that runs is `src/host/main.ts`. It reads the same env file, so
-that one can take the place of the other, and the same `leases.json` and `homes.json`. So far it answers `GET /v1/offer` and `GET /v1/health`, and judges whether a request to a route of
-a lease came from the door. It can take the door's payment for an interval, reads the records when it starts, and has the rules of leases and homes and the way to make their boxes and disks, all below. But no
-route joins these yet, so the door gets 404 `not_found` there. `POST /v1/leases`, which opens one, is not there yet
-and is 404 for everybody. The offer has no `home.free`, since how many homes are free is not known before there are leases and disks.
+The host in Rattle. **Nothing runs it yet**: the host that runs is `src/host/main.ts`. It reads the same env file, so that one can take the place of the other, and
+the same `leases.json` and `homes.json`. It has every route that the door uses, takes the door's payments, and keeps leases, boxes and homes by itself. It has no web names for
+homes yet (`CHARTER_HOME_WEB_DOMAIN`), and does not collect what it charged: that is `charter-host collect`, in TypeScript, which has the claim key. Only one host may run on a data folder.
 
 | Command | What it does |
 |---|---|
 | `charter-host run` | Serves on 127.0.0.1 at `CHARTER_HOST_PORT`. It exits with 1 when a setting is wrong, and names it, or when the channel records can't be made ready |
-| `charter-host run --test-door <address>` | The same, with the door's address given, for tests. Refused unless the name in `CHARTER_HOST_URL` ends with `.example`, which nobody can have, so no host that a door can reach runs like this |
-| `charter-host run --test-door <address> --test-lease <folder> [wait held abandoned]` | The same, with stand-ins for leases in that folder (`host/src/stand_in.rt`), for tests of paid ticks. Refused without `--test-door`, so also where that is. The three are as for `ask` |
-| `charter-host run --test-docker <socket>`, `charter-host ask --test-docker <socket>` | Speaks to Docker at another socket, for tests. The name of the socket has to end with `.test.sock`, which `/var/run/docker.sock` does not, and `run` asks for `.example` as above. The two options of `run` go together too |
+| `charter-host run` with `--test-door <address>`, `--test-docker <socket>`, `--test-times <wait> <held> <abandoned>`, `--test-gib <bytes>`, `--test-every <door> <sweep>` | For tests: the door's address is given, so the host neither asks for it nor registers; Docker is at another socket, whose name has to end with `.test.sock`; other times for the locks on channel records; a GiB of a disk has fewer bytes; and how often the door's address is read and old homes are removed, in milliseconds. **Each is refused unless the name in `CHARTER_HOST_URL` ends with `.example`**, which nobody can have, so no host that a door can reach runs like this |
+| `charter-host ask --test-docker <socket>` | The same Docker for `ask` |
 | `charter-host ask [data folder [wait held abandoned]]` | Answers questions, below. Without `--test-docker` it opens no socket. The three are times of a lock in milliseconds, in place of 5000, 45000 and 60000 |
 
-Without `--test-door` the door is not known yet, and every route that needs it answers 401 to everybody.
+Until the door has said its address, every route that needs it answers 401 to everybody.
 
 **What Rattle checked:** the code does not panic. Of `paid.rt`, which `build.sh` copies from `core/`, the contract that it has there, and of `payment::charge` what `host/specs/Charge.antt` says, under "Payments", below.
 **No contract says who is let in**, or that a setting is read rightly. Of leases, `specs/Lease.antt` says what the names mean:
@@ -536,6 +533,12 @@ No contract says that the leases are counted rightly, when a lease is due, when 
   call to Docker against a stand-in that is gone, slow, cuts its answers, or fails in every way that is known here.
 - `homes.test.ts`: homes and their disks against `src/host/homes.ts` and `src/host/runner.ts`, on a stand-in for loop devices, volumes and Docker that both
   hosts share. A failure of every call, a host that is stopped dead at every call, and several requests at once.
+- `whole.test.ts`: one life of a host, 73 requests, to `src/host/main.ts run` and to this one, each as its own process with a machine of its own. The answers, both files and the calls about
+  boxes match. Then two at once for the last place and for one tick, a full disk, a charge that fails, and a first try that outlives its hold on the channel.
+- `rounds.test.ts` and `rounds-slow.test.ts`: starts on what a stop of the host, of Docker or of the machine left, a Docker that is silent, a disk out of sight, sleeps and wakes, the hourly removal, and the door.
+- `killed.test.ts`, `killed-sleep.test.ts` and `killed-anytime.test.ts`: under "When a host is killed", below. `tries.test.ts`: under "Who takes an interval back".
+- `real-host.test.ts`: a guard that lets a whole host see only its own boxes on a real Docker, on a stand-in, and with `CHARTER_REAL_DOCKER=1` one life of a home on a real Docker through it.
+- `soak.ts` is no test: it runs a host for an hour, and says what went wrong and how its memory grew.
 - `inspect.test.ts` and `docker.test.ts`, only with `CHARTER_REAL_DOCKER=1`: boxes on a real Docker, below. And `disks.test.ts`: homes on real loop devices.
 
 The claim key's file is never opened: `CHARTER_CLAIM_KEY_FILE` has to be set, as for the other host, and is not looked at. The address comes from
@@ -706,7 +709,43 @@ that, on the same records. The two run at the same time and share only the files
 The ticks of one channel need 125 deposits. A third of the kills are aimed at a program that holds a lock, and a third at a deposit that is being settled.
 No total goes down, each tick that is accepted adds one price, all is collected in the end, and no tick is charged that was not credited, or was taken back. The locks have shorter times there. It prints its seed, and `SEED=<number>` takes that again, though the kills do not fall in the same place twice.
 
-A tick that was credited and not charged when the host was killed stays credited: the door's next try is for the same tick.
+A tick that was credited and not charged when the host was killed stays credited: the door's next try is for the same tick, finds it there (`"duplicate": true`), and is charged.
+
+### A whole host
+
+`host.rt` is what the threads share. `leasing.rt` answers the door, `rounds.rt` does what no request asks for, each second and each hour, and `link.rt` asks the door who it is and registers. **No contract speaks of these**, but for
+the three of leases above, that they call.
+
+- **At start**: the settings, Docker's version, the records, the reservations on channels. Then every box of a lease that is over or asleep, and every box that does not run, is removed. **Only when
+  all of these are gone, or marked as doubtful, is any disk attached**: a volume that was left names a loop device by its number, and after a start of the machine that number may have another home's
+  disk. A home does not start while a box that may be on its device could not be removed.
+- **A paid home that can't be brought back now** stays open and is tried again each minute if its disk is not there, if Docker does not answer, or if there is no image `charter-disk`. **Its paid time runs on
+  meanwhile, and the door's ticks for it are taken.** For any other reason it is closed as `host_restart`, as by the TypeScript host. One home's trouble holds up no other.
+- **No lease is judged by a Docker that does not answer.** Only its words `No such container` say that a box is gone.
+- **Order of locks**: `homes`, `tries`, `records`, then the small lists. None is held while Docker, the door or the facilitator is asked, but that `homes` works on one home at a time.
+
+**Who takes an interval back.** A try of a tick is one request that found its interval counted, or counted it. It ends when its payment is charged, or fails. **An interval is taken back by the last try of its tick
+to end, if one of these tries counted it and none was charged** (`tries.rt`). So when the first try takes over 110 seconds, and its hold on the channel runs out, and a second try finds the interval there and is
+charged, the end of the first changes nothing. After a restart nobody knows of the tries before it, so what they counted stays, and the next try of the door is charged for it.
+
+**When a host is killed.** Two of the tests kill either host at each request that it makes to Docker or the facilitator during an open, a first tick, a tick, one with a deposit, a sleep, a wake and a close: before it is done, and after it with
+the answer lost. Then either host starts on what is left. In the third 112 kills fall at any time. In each case the paid home is there on its own disk for as long as was paid, no interval is charged twice, the door's
+next try gets through, and keys whose open was cut off can open again.
+
+| What | The TypeScript host | Here | Test |
+|---|---|---|---|
+| At a start, a paid home whose disk is not there | Makes an empty disk, or closes the lease as `host_restart` if it can't be mounted | The lease stays open, and is tried again each minute | `a disk is out of sight at a start` |
+| At a start, Docker does not answer | Each lease whose box can't be seen is closed as `host_restart`, or the start fails | After 2 minutes the host serves, and judges no lease until Docker answers | `Docker is not there at a start` |
+| One box of which Docker gives an error at a start | The same | That lease waits, and the others go on | `one box of which Docker says nothing` |
+| Boxes at a start of leases that are over or asleep | Stay, also running, if their removal failed or was cut off | Removed, before any disk is attached | `every old box goes before the first disk` |
+| Many homes at a start | One after another, before the host serves | The same, but it serves after 2 minutes, and goes on with the rest | `Docker is not there at a start` |
+| A box that could not be removed | Not asked for again | Asked for again until it is gone | `a box that Docker does not remove` |
+| A create that got no answer | `boot_failed`. If Docker made the box all the same, it stays | The same answer. The box is removed after a minute, and before the next open of that home | `a create that got no answer` |
+| An interval that was not charged | Taken back by the try that counted it, if the number is still the one it left | By the rule above | `the first try of a first tick takes so long` |
+| A first tick whose box does not start, while another try of it was charged | The lease is closed as unpaid | It is closed as `boot_failed`, and the interval stays on record, so the disk is kept | `the box of a first tick does not start` |
+| Jobs that run | One wait for each | At most 32 waits at once. With more jobs each is waited for in turns of 20 seconds | `more jobs than the host waits for` |
+| A paid home that has no disk, when it is opened | A new disk | 200 with `closed` and `boot_failed`, and `disk_missing` in the log | `a paid home whose disk is gone` |
+| A tick, or another change, while the records can't be written | 500 | The same | `a full disk` |
 
 ### Leases, homes and their records
 
@@ -731,7 +770,7 @@ with the reason, and is left as it is. A second record with the same id takes th
 | A file with more than 64 arrays and objects one inside another, with bytes that are not UTF-8, or over 64 MiB | Read | The host does not start. The TypeScript host never writes the first two: a job's arguments are strings, and it writes UTF-8 |
 | A write that failed | The next change writes one file | The next change writes that file again, and fails too while it can't |
 
-A log line warns when either file is over 16 MiB, at most once a day (`Records::warning`, which nothing calls yet). Over 64 MiB none is written.
+A log line warns when either file is over 16 MiB, at most once a day. Over 64 MiB none is written.
 
 ### Boxes and Docker
 
@@ -797,7 +836,7 @@ or `charter-disk-<home>-<time>` for `mkfs.ext4`. Each has no network, a read-onl
 
 | What | TypeScript | Here |
 |---|---|---|
-| A stop of the host, or of the machine, while a disk is made | Leaves a `disk.img` that has no file system, or half of one. The next open takes it for a disk, and the home does not start. Neither does it here with such a file: nothing here formats a `disk.img` | Leaves a folder `new-<time>`, which the next open of that home removes, unless the file in it was ever mounted and is not `disk.img` as well |
+| A stop of the host, or of the machine, while a disk is made | Leaves a `disk.img` that has no file system, or half of one. The next open takes it for a disk, and the home does not start. Neither does it here with such a file: nothing here formats a `disk.img` | Leaves a folder `new-<time>`, which the next open of that home removes, unless the file in it was ever mounted and is not `disk.img` as well. A file too short to have a file system was never a disk |
 | A paid home whose disk is not there, as when `CHARTER_HOME_DIR` is not mounted yet or names another folder | An open makes an empty disk, and the folder of the homes too. A removal deletes the record | `disk_missing`, with the home and the folder in the log. Nothing is made, and the record stays. While any home is paid for, a missing folder of the homes is not made for a new home either (`docs/ops.md`) |
 | A removal, when the folder of the homes is not there | The record is deleted | `disk_missing`, also for a home that nobody paid for |
 | The paid time of a home whose folder is not there | The folder is made | `boot_failed` |
@@ -842,6 +881,7 @@ or `charter-disk-<home>-<time>` for `mkfs.ext4`. Each has no network, a read-onl
 | `X` | A proxy as a box reaches it, for `[proxy]`, or null if it is not taken | `shape` |
 | `O` | The output of a job in base64, for `[data folder, lease id]` | The codes |
 | `0` | What one call to Docker gives, for `[call, argument, ..]`: `{"ok": ..}`, or `{"bad": .., "why": ..}`. **It does what it says to the Docker of `--test-docker`** | `op` without that option, `shape` |
+| `u` | Whether each step of some tries of one tick says that the interval is to be taken back, for `[[what, index], ..]`. `what` is `added` or `found` when a try begins, and `charged` or `failed` when it ends | `shape` |
 | `d` | How many disks fit, for `["fit", free, pending, GiB of one]`, or what is free and what disks may still grow by, for `["room", folder]`. Bytes are written as strings | `shape` |
 | any other | | `op` |
 
@@ -894,7 +934,7 @@ COPYFILE_DISABLE=1 tar --no-xattrs -cf - --exclude bin rattle core/src/rules/pai
 scp 'root@<server>:/root/charter-rattle/rattle/bin/*' rattle/bin/
 ```
 
-The tests in `src/rattle-host/` need nothing more there, but for the three with a real Docker, below. Those in `src/rattle-base/` need four things, or some of them skip: a user that
+The tests in `src/rattle-host/` need the same tmpfs, and nothing else but for those with a real Docker, below. Those in `src/rattle-base/` need four things, or some of them skip: a user that
 is not root, since root may read everything; a tmpfs of 64 KiB, in `RATTLE_SMALL_DISK`; Caddy 2.10.2, in `CADDY`; and Docker's socket,
 which one test asks for `/version` and nothing else. From a copy of the repo with its
 `node_modules` for Linux, all of it readable by that user:
@@ -915,7 +955,7 @@ docker run --rm --init --user 0:0 -v /var/run/docker.sock:/var/run/docker.sock -
   -e CHARTER_REAL_DOCKER=1 -e HOME=/tmp -e TMPDIR=<scratch> --network none node:22 node --test --import tsx src/rattle-host/inspect.test.ts src/rattle-host/docker.test.ts
 ```
 
-`disks.test.ts` makes real loop devices, and so is for the Rattle server only. It runs with the same line, but for two things. It needs the image of `jobs/disk` under the name
+`disks.test.ts` and the second test of `real-host.test.ts` make real loop devices, and so are for the Rattle server only. They run with the same line, but for two things. They need the image of `jobs/disk` under the name
 `charter-stage3-t9-disk` and no other, and `TMPDIR` has to be a folder under `/root/charter-stage3`. Its disks have 64 MiB. `real-disks.ts` stands between
 the hosts and Docker: it gives containers and volumes names of the run, and lets a device be mounted or detached only if the file behind it has the inode of a file in
 the test's own folder at that moment. Of `losetup` it passes the few commands that a home needs, word for word, and never `-D`. `real-disks.test.ts` tests that on a stand-in, with no Docker: run it
