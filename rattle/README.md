@@ -1,8 +1,8 @@
 # Rattle programs on a shared base
 
 What Charter's services need when they are written in [Rattle](https://github.com/anthropics/rattle), a language like Rust
-whose compiler checks proofs. `base/` is that code, and each program beside it is built with a copy of it. No service uses
-any of this yet. `core/` is a program of its own, and shares one rule with this: `host/` is built with a copy of its rule of paid time.
+whose compiler checks proofs. `base/` is that code, and each program beside it is built with a copy of it. `docs/ops.md`
+says how a server gets the host. `core/` is a program of its own, and shares one rule with this: `host/` is built with a copy of its rule of paid time.
 
 | Path | What it is |
 |---|---|
@@ -11,7 +11,7 @@ any of this yet. `core/` is a program of its own, and shares one rule with this:
 | `base/proofs/` | Why it holds. Rattle checks these, so you need not. `Examples.antt` has worked examples |
 | `check/` | `base-check`, which answers questions about `base/` for the tests (`src/rattle-base/check.ts`) |
 | `serve/` | `base-serve`, a small service on 127.0.0.1 and a caller, to test the server and the client of `base/` (`src/rattle-base/server.test.ts`, `client.test.ts`) |
-| `host/` | `charter-host`, the host in Rattle, which is being built (`src/rattle-host/`) |
+| `host/` | `charter-host`, the host in Rattle, which can take the place of `src/host/main.ts`. Its tests are in `src/rattle-host/` |
 | `bin/` | The programs, and what they were built from: `built.json` has the fields of `core/bin/built.json`, but `program` has a hash for each program, by its name, and `paid` is that of the two files copied from `core/` |
 | `build.sh` | Proves each program, checks that broken versions are refused, and writes `bin/` |
 
@@ -401,7 +401,7 @@ can't be written.
 ### The way out
 
 `deploy/egress/Caddyfile` is for a Caddy on the same machine that takes plain HTTP on three ports of 127.0.0.1 and passes it on over
-HTTPS: to the door, to the facilitator, and to the RPC. It says which variables it reads. Nothing runs it yet. What is tested: a
+HTTPS: to the door, to the facilitator, and to the RPC. It says which variables it reads. `charter-egress.service` runs it beside the Rattle host. What is tested: a
 certificate that the machine does not trust gives a 502 and the upstream is asked nothing; the upstream gets its own name as
 `Host`, and no `X-Forwarded-*` or `Via`; a proxy that the environment names is not used; an RPC path that is not set, or has a
 query or anything else but letters, digits and `. _ ~ / -`, gives a 502 and nothing is sent; the RPC gets the path that is set, whatever
@@ -492,7 +492,7 @@ short numbers takes many times its length. 64 MiB of the line `1` took 1,600 MiB
 
 ## charter-host
 
-The host in Rattle. **No server runs it yet**: the host that runs is `src/host/main.ts`, and `docs/ops.md`, "Switching a server to the Rattle host", says how one is switched. It reads the same env file, so that one can take the place of the other, and
+The host in Rattle. It can take the place of `src/host/main.ts`, one server at a time: `docs/ops.md`, "Switching a server to the Rattle host", says how, and how to see which one runs. It reads the same env file, so that one can take the place of the other, and
 the same `leases.json` and `homes.json`. It has every route that the door uses, takes the door's payments, and keeps leases, boxes and homes by itself. It answers the web names of
 homes. It does not collect what it charged: that is `charter-host collect`, in TypeScript, which has the claim key. Only one host may run on a data folder. **The program does not check that**: its unit takes a lock on the folder first.
 
@@ -572,7 +572,8 @@ The TypeScript host takes these. The message starts with the name of the setting
 
 The body is judged before the signature, as by the TypeScript host. But a request that the door can't have sent is answered as soon as its head is there: one on a path that nobody has, and one of a lease without
 the headers of the door in their form. Else strangers who send their bodies slowly would have the places among the connections that the door needs. Anybody can make headers in that form, so
-what really keeps such bodies away is Caddy, which waits for the whole body first (`deploy/host/install-host.sh`).
+what really keeps such bodies away is Caddy, which waits for the whole body first (`deploy/host/install-host.sh`; for a server that has Caddy already, `docs/ops.md`, "Before a switch: Caddy").
+The TypeScript host has no limit of connections, so there slow strangers keep nobody out. Without those lines in Caddy, 128 of them do here.
 
 | Request | TypeScript | Here |
 |---|---|---|
@@ -660,7 +661,7 @@ None of these can happen while everybody holds locks for less than a minute, and
 | `commit` | Adds the price to what is there | Judges again, so a voucher that no longer fits is refused, and so is one that is not signed as the reserved one |
 | What is collected (`totalClaimed`) | The facilitator's number goes over the record's, also when the collector claimed more since it answered | The larger of the two stays |
 | The balance after a deposit | The facilitator's number, also when it is the old one | No less than what it said before and the deposit |
-| After a payment that failed (`clear`) | The channel's numbers count as before | They are stale, so the facilitator is asked next |
+| After a payment that failed (`clear`) | The channel's numbers count as before | They are stale, so the facilitator is asked next. If that was the channel's first payment, the library deletes the record, and here one stays, with no reservation and stale numbers |
 | A deposit that was settled, with no numbers from the facilitator | Keeps the old balance as if it were new | Adds the deposit, and the numbers are stale |
 | A file with another name than a channel's, or an id in capitals | `list` reads it, and fails if it is no record | Passed over |
 | A record that is JSON, with an amount or a time that is not in form | Used, or fails later | An error |
@@ -895,7 +896,7 @@ the copies of that. **No contract speaks of any of it.** Rattle checked that the
 - **Published files** come from Docker's archive of `/home/tenant/charter-public`. It is read in memory and nothing in it is opened: only regular files, only below that folder, and no hidden name but `.well-known`. One read serves all who wait for it, whether it fails or not, and those who ask in the 10 seconds after its end. A folder that did not change keeps its copy, also after a quiet time.
 - **A renter can't keep other homes' files from being served**, and nor can two or three together. The copies of one home take 72 MiB at most, also while nobody asks and for as long as a client still takes a file, so those of three leave room for the longest
   read beside them. A home has one read at a time and 64 requests, of 3 reads and 256 connections (208 with few open files). When all copies together are at their limit, those that nobody takes a file from go first, and then the oldest of the home that holds the most. **Four homes can have all
-  connections**, and then the other names get 503 until one is free. Caddy's question has 8 places of its own then, and who fills
+  connections**, and so can one visitor who sends 64 slow requests to each of four names, and then the other names get 503 until one is free. Caddy's question has 8 places of its own then, and who fills
   all of those too, again and again, can keep it from an answer. While that lasts a name without a certificate gets none; names that have one are not touched, and nor is the main listener.
 - **Values of headers with bytes from 0x80 up** go on both ways byte for byte (`wide.rt`): UTF-8 or Latin-1, as with the TypeScript host. Control characters but the tab are refused, and so is such a byte in a name, a method or a target. This is for the web names alone: the main listener and `base-serve` refuse it.
 

@@ -285,6 +285,7 @@ fn not_below(seen: Numbers, claimed: u64) -> Numbers {
 
 /// Ends a reservation and charges nothing. The channel's numbers are stale after it, so the facilitator is asked about the next
 /// payment. A reservation that is not there any more is `NotReserved`, and nothing needs to be done.
+/// Of a channel's first payment the library deletes the record then, and this keeps one with no reservation, which says nothing wrong.
 #[unconfined]
 pub fn clear(place: &Place, reservation: &Reservation, now: u64) -> Result<(), Trouble> {
     let lock = take_if_there(place, &reservation.channel)?;

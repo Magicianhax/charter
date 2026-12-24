@@ -1,5 +1,5 @@
-//! charter-host: the host in Rattle. No server runs it yet. The host that runs is src/host/main.ts, and this one is made to take its place, on
-//! the same folder.
+//! charter-host: the host in Rattle. It can take the place of src/host/main.ts, on the same folder (docs/ops.md, "Switching a server to the
+//! Rattle host").
 //!
 //!     charter-host run
 //!
