@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer, connect } from 'node:net';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -7,6 +8,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { coreRunsHere } from '../door/test-core.js';
 import { signDoorRequest } from '../door-auth.js';
 import { homeJob } from '../jobs.js';
+import { freePort } from '../rattle-base/serve.js';
 import { HomeStore, sweepDue } from '../host/homes.js';
 import type { Lease } from '../types.js';
 import { KEYS } from './leases.js';
@@ -286,4 +288,27 @@ test('the door\'s address is read again and again: a new one is let in and the o
   await w.until('it was read again', () => w.door.reads > reads + 1);
   assert.deepEqual([await old(), await next()], [401, 404]);
   assert.match(w.errors, /gave no payer address \(status 503\); keeping 0x/);
+});
+
+/** The last line in which the host says how it is, for deploy/host/switch-host.sh. */
+const stateOf = (w: World): string | undefined => w.errors.match(/^charter-host: state: .*$/gm)?.at(-1)?.replace('charter-host: state: ', '');
+
+test('the door can\'t be reached at the start, and then it can: the host asks again within seconds, and lets it in', { skip, timeout: 60_000 }, async (t) => {
+  // As after a start of the machine, when the way out is not up yet. The host has its usual times here.
+  const port = await freePort();
+  const w = await World.make(t, { ...LONG, CHARTER_EGRESS_DOOR_PORT: String(port) });
+  const path = `/v1/leases/${'f'.repeat(32)}`;
+  await w.start('ours');
+  assert.equal((await w.ask('GET', path)).status, 401);
+  await w.until('it says so', () => stateOf(w) === 'no door is known, leases not up: 0');
+  await sleep(7_000);
+  assert.equal(w.errors.match(/gave no answer; keeping none/g)?.length, 1, 'and is not said again each time');
+  const way = createServer((from) => { const to = connect(w.door.port, '127.0.0.1'); from.pipe(to).pipe(from); for (const it of [from, to]) it.on('error', () => { from.destroy(); to.destroy(); }); }).listen(port, '127.0.0.1');
+  t.after(() => way.close());
+  await w.until('the door is let in', async () => (await w.ask('GET', path)).status === 404, 12_000);
+  await w.until('it says so', () => stateOf(w) === 'the door is known, leases not up: 0');
+  // Known, it is asked again after 10 minutes, as before.
+  const { reads } = w.door;
+  await sleep(7_000);
+  assert.equal(w.door.reads, reads);
 });

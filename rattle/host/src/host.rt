@@ -233,6 +233,15 @@ impl Host {
         }
     }
 
+    /// How this host is, in a line of the log and nowhere else: whether anybody is let in, and how many leases are not up. `/v1/health` is for everybody and says
+    /// neither. **deploy/host/switch-host.sh reads the last of these lines**, so the words are not to change alone.
+    pub fn state(&self) -> String {
+        let down = self.records.with(|r| r.leases.as_slice().iter().filter(|l| self.is_down(l)).count());
+        let mut line = if self.door().is_some() { "state: the door is known, leases not up: " } else { "state: no door is known, leases not up: " }.to_string();
+        line.push_str(down.to_string().as_str());
+        line
+    }
+
     pub fn pending(&self, lease_id: &str) -> Option<Pending> {
         for it in self.pending.lock().as_slice() {
             if it.lease_id.as_str() == lease_id {

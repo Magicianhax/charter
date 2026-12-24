@@ -35,6 +35,8 @@ test('side by side', { skip, concurrency: true, timeout: 400_000 }, async (t) =>
       await w.start('ours');
       assert.deepEqual([w.lease(a).state, w.lease(b).state, w.town.names(true)], ['running', 'running', [box(b)]]);
       assert.match(w.errors, new RegExp(`lease ${a}: its home is not brought back: home ${w.lease(a).homeId} in .*: its disk is not there, and it was paid for`));
+      const state = (): string | undefined => w.errors.match(/^charter-host: state: .*$/gm)?.at(-1);
+      await w.until('it says that one is not up', () => state() === 'charter-host: state: the door is known, leases not up: 1');
       // It is still paid for. No more of it is sold while it is down: nobody is asked for money, and the same tick is good later.
       const asked = w.facilitator.calls.length;
       const no = [await w.tick(a, 1), await w.ask('POST', `/v1/leases/${a}/ticks`, { index: 1 })];
@@ -47,6 +49,7 @@ test('side by side', { skip, concurrency: true, timeout: 400_000 }, async (t) =>
       await w.until('A is back', () => w.town.names(true).includes(box(a)), 75_000);
       await w.until('it is on record as up', () => w.lease(a).restarts === 1);
       await w.until('it can be paid on', async () => (await w.tick(a, 1)).status === 200, 5_000);
+      await w.until('and that all are', () => state() === 'charter-host: state: the door is known, leases not up: 0', 5_000);
       assert.deepEqual([w.lease(a).paidIntervals, w.charged(), w.wrongDisks(), w.town.twice], [2, 4, [], []]);
     }),
     t.test('a paid home that can\'t be brought back at a start: the TypeScript host closes its lease', async (t) => {

@@ -732,6 +732,8 @@ the three of leases above, that they call.
 - **A box goes only after the records say so.** If a close can't be saved, the box stays and the close is tried again: each second at the end of the paid time, else every 5 seconds, and in that case the lease counts as not up. If it has to be closed because its first tick was not charged,
   that holds while it sleeps too, and nothing that Docker says meanwhile takes it off the list.
 - **The thread of the rounds never waits for Docker.** Whatever asks Docker has a thread of its own, so one call that hangs, for up to 2 minutes, does not keep the rounds from the other homes.
+- **While no door is known nobody is let in**, so the door is asked again every 5 seconds until it has said who it is. After that it is read again every 10 minutes, and a failure leaves the last one, as in TypeScript.
+- **The log says how the host is**, in one line each time that it changes: `state: the door is known, leases not up: 0`. `deploy/host/switch-host.sh` reads it. `/v1/health` is for everybody and says neither.
 - **No lease is judged by a Docker that does not answer.** Only its words `No such container` say that a box is gone.
 - **Order of locks**: `homes`, `telling` (for the file that tells a box its paid time), `tries`, `records`, then the small lists. None is held while Docker, the door or the facilitator is asked, but that `homes` works on one home at a time.
 
@@ -747,6 +749,7 @@ the tick gets through, and keys whose open was cut off can open again. After thi
 |---|---|---|---|
 | At a start, a paid home whose disk is not there | Makes an empty disk, or closes the lease as `host_restart` if it can't be mounted | The lease stays open, and is tried again each minute. Its ticks get 503 meanwhile, uncharged | `a disk is out of sight at a start`, `a home waits for its disk until` |
 | At a start, Docker does not answer | Each lease whose box can't be seen is closed as `host_restart`, or the start fails | After 2 minutes the host serves, judges no lease until Docker answers, and answers ticks with 503 | `Docker is not there at a start` |
+| At a start, the door can't be reached | Asked again after 10 minutes, and until then everybody gets 401 | Asked again every 5 seconds, until it is known | `the door can't be reached at the start` |
 | One box of which Docker gives an error at a start | The same | That lease waits, and the others go on | `one box of which Docker says nothing` |
 | At a start, a file of a paid home can't be written | Closed as `host_restart` | As for a disk that is not there | `a fault of the machine's files alone` |
 | A close that can't be saved | The box may go all the same, and the record says that the lease runs | The box stays, the ticks get 503, and the close is tried again | `a first tick, the box started, and nothing can be saved` |

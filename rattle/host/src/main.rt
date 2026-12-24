@@ -299,7 +299,7 @@ fn run(tests: Tests) -> String {
     }
     host.look_at_room();
     if test_door.is_none() {
-        link::door_address(&host);
+        link::door_address(&host, true);
     }
     let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, host.c.port)) else {
         let mut why = "can't listen on 127.0.0.1:".to_string();
