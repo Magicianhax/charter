@@ -74,6 +74,8 @@ case "$url" in
     if [ -e "$T/lossy" ]; then if [ -e "$T/lost" ]; then rm "$T/lost"; else touch "$T/lost"; exit 28; fi; fi; if [ -e "$T/offer-$who" ]; then cat "$T/offer-$who"; else jq -c ".expiresAt=$RANDOM" "$T/offer"; fi ;;
   http://127.0.0.1:3781/v1/door) { [ -e "$T/on/charter-egress" ] && [ ! -e "$T/broken/door" ]; } || exit 22; echo '{"payer":"0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A"}' ;;
   http://127.0.0.1:3782/supported) [ -e "$T/on/charter-egress" ] || exit 22; echo '{}' ;;
+  # What a host tells Caddy about a home's web name: 200, or what the test says.
+  'http://127.0.0.1:7402/ask?domain='*) echo "${url#*=}" >> "$T/asked-web"; [ -n "$who" ] && [ ! -e "$T/broken/web-$who" ] || exit 7; cat "$T/web-$who" 2>/dev/null || printf 200 ;;
   *) echo "curl to $url" >> "$T/strange"; exit 7 ;;
 esac
 X
@@ -147,7 +149,7 @@ echo "$*" >> "$T/ran"
 [ ! -e "$T/broken/check" ] || { echo "charter-host: channel 0x$(printf 'ab%.0s' {1..32}) and home $(printf 'aa11%.0s' {1..4}) are strange" >&2; exit 1; }
 [ -n "${CHARTER_CLAIM_ADDRESS:-}" ] || { echo "charter-host: CHARTER_CLAIM_ADDRESS is required" >&2; exit 1; }
 for name in $(compgen -v CHARTER_); do case "$name" in
-  CHARTER_HOME_WEB_DOMAIN) echo "charter-host: $name is not taken by this host yet" >&2; exit 1 ;;
+  CHARTER_HOME_ONION) echo "charter-host: $name is not supported by this host" >&2; exit 1 ;;
   CHARTER_EGRESS_RPC_PATH) echo "charter-host: $name is no setting of charter-host" >&2; exit 1 ;;
 esac; done
 if [ -n "${2:-}" ]; then jq -e 'type == "array"' "$2/leases.json" >/dev/null 2>&1 || { echo "charter-host: can't read leases.json in CHARTER_DATA_DIR: it is not JSON" >&2; exit 1; }; fi
@@ -214,7 +216,7 @@ fresh; touch "$CH.lock"; refuse 'a payment is being written' 'being written'
 fresh; touch -d '-3 minutes' "$CH.lock"; goes 'a lock that a dead program left is no reason'
 fresh; echo '{' > "$CH"; refuse 'a channel record is damaged' "can't be read"
 fresh; echo '{' > "$DATA/leases.json"; refuse 'the new host cannot read the records' "can't read leases.json"
-fresh; echo 'CHARTER_HOME_WEB_DOMAIN=s3cret-value' >> "$ENVF"; refuse 'web names, which the new host has not yet' 'CHARTER_HOME_WEB_DOMAIN'
+fresh; echo 'CHARTER_HOME_ONION=s3cret-value' >> "$ENVF"; refuse 'onion homes, which the new host does not have' 'CHARTER_HOME_ONION'
 fresh; echo 'CHARTER_EGRESS_RPC_PATH=s3cret-value' >> "$ENVF"; refuse "a name that is not the host's" 'CHARTER_EGRESS_RPC_PATH'
 fresh; sed -i '/CLAIM_ADDRESS/d' "$ENVF"; refuse 'no claim address' 'CHARTER_CLAIM_ADDRESS'
 fresh; sed -i 's/^CHARTER_CLAIM_ADDRESS=.*/CHARTER_CLAIM_ADDRESS=0x9999/' "$ENVF"; refuse "another key's claim address" 'CHARTER_CLAIM_ADDRESS is not'
@@ -235,7 +237,7 @@ fresh; mkdir -p "$STATE"; ( flock 8; sleep 3 ) 8> "$STATE/switch.lock" & sleep 0
 fresh; run check; expect 'check changes nothing' 0 'nothing stands in the way' "$TS_ON" "$TS_EN"; untouched 'check'
 if [ -z "$(ls -d "$STATE"/backup-* 2>/dev/null)" ]; then pass 'and leaves no copy of the records'; else fail 'and leaves no copy of the records'; fi
 fresh; run rattle; run check; expect 'check while the Rattle host runs' 0 'on already' "$RT_ON" "$RT_EN"
-fresh; echo 'CHARTER_HOME_WEB_DOMAIN=s3cret-value' >> "$ENVF"; run check; expect 'check says what stands in the way' 1 'CHARTER_HOME_WEB_DOMAIN' "$TS_ON" "$TS_EN"
+fresh; echo 'CHARTER_HOME_ONION=s3cret-value' >> "$ENVF"; run check; expect 'check says what stands in the way' 1 'CHARTER_HOME_ONION' "$TS_ON" "$TS_EN"
 
 # It goes back by itself.
 back() { run rattle; expect "goes back: $1" 3 "$2" "$TS_ON" "$TS_EN"; grep -q 'the TypeScript host runs again' <<<"$out" || fail "goes back: $1" 'it does not say so'; }
@@ -271,6 +273,19 @@ fresh; fine 'a sleeping home wakes' "$(change '.[2].sleep.phase="awake"'); echo 
 fresh; fine 'a sleeping home is closed by its renter' "$(change '.[2].state="closed"')"
 fresh; run rattle; if grep -q 'Compared with before: the offer, 1 running homes and 1 sleeping ones' <<<"$out"; then pass 'it says what was compared'; else fail 'it says what was compared' "$out"; fi
 fresh; export TERM_AT_START=charter-host-rattle; run rattle; unset TERM_AT_START; expect 'goes back: the script is told to stop half way' 3 'told to stop' "$TS_ON" "$TS_EN"
+# Web names: what the host told Caddy about each home before, it has to tell it after.
+web() { fresh; echo 'CHARTER_HOME_WEB_DOMAIN=S3cret-value.example.org' >> "$ENVF"; }
+web; goes 'with web names'
+if grep -q 'sleeping ones, and 2 web names' <<<"$out"; then pass 'it says that the web names were compared'; else fail 'it says that the web names were compared' "$out"; fi
+if [ "$(sort -u "$T/asked-web" | tr '\n' ' ')" = 'hh1.s3cret-value.example.org hh2.s3cret-value.example.org ' ]; then pass 'it asks as Caddy does'; else fail 'it asks as Caddy does' "$(cat "$T/asked-web")"; fi
+web; touch "$T/broken/web-rattle"; back 'nobody answers the web names' 'web names of 2 homes'
+web; echo 404 > "$T/web-rattle"; back 'the new host does not know the web names' 'web names of 2 homes'
+web; echo 503 > "$T/web-rattle"; goes 'all connections for web names are taken, which says nothing of the homes'
+web; echo 404 > "$T/web-ts"; echo 404 > "$T/web-rattle"; goes 'web names that were not answered before either'
+web; echo 404 > "$T/web-rattle"; fine 'the web names are turned off' "$(change '.[0].job.args.WEB="0" | .[2].job.args.WEB="0"')"
+web; echo 404 > "$T/web-rattle"; fine 'the homes with web names are closed by their renters' "$(change '.[0].state="closed" | .[2].state="closed"')"
+web; run rattle; echo 404 > "$T/web-ts"; run ts; expect 'ts: the web names are not answered there' 3 'web names of 2 homes' "$RT_ON" "$RT_EN"
+fresh; run rattle; if [ ! -e "$T/asked-web" ]; then pass 'without web names nobody is asked about them'; else fail 'without web names nobody is asked about them'; fi
 # A host that answers is not given up for one that has just failed to. Here the way back fails, and the Rattle host had answered, only not as it should.
 sick_ts() { export SICK_AT_START=charter-host; run "$@"; unset SICK_AT_START; }
 fresh; echo 'charter-host: state: the door is known, leases not up: 1' > "$T/states"; sick_ts rattle; expect 'the new host answers with a home down, and the way back does not answer: the new one stays' 4 '1 of its leases are not up' "$RT_ON" "$RT_EN"
@@ -307,7 +322,7 @@ fresh; touch "$T/broken/health-ts"; run ts; expect 'nothing answers, and the Typ
 fresh; touch "$T/broken/health-ts"; run ts --now; expect 'and with --now too' 4 'the Rattle host answers, and stays' "$RT_ON" "$RT_EN"
 fresh; touch "$T/broken/health-ts" "$T/broken/health-rattle"; run rattle; expect 'both are broken: rattle' 4 'NO HOST ANSWERS' "$RT_ON" "$RT_EN"
 fresh; touch "$T/broken/health-ts" "$T/broken/health-rattle"; run ts; expect 'both are broken: ts' 4 'NO HOST ANSWERS' "$TS_ON" "$TS_EN"
-fresh; touch "$T/broken/health-ts"; echo 'CHARTER_HOME_WEB_DOMAIN=s3cret-value' >> "$ENVF"; run rattle; expect 'nothing answers, and the Rattle host would not take the settings: the TypeScript host is left on' 4 'NO HOST ANSWERS.*CHARTER_HOME_WEB_DOMAIN' "$TS_ON" "$TS_EN"
+fresh; touch "$T/broken/health-ts"; echo 'CHARTER_HOME_ONION=s3cret-value' >> "$ENVF"; run rattle; expect 'nothing answers, and the Rattle host would not take the settings: the TypeScript host is left on' 4 'NO HOST ANSWERS.*CHARTER_HOME_ONION' "$TS_ON" "$TS_EN"
 
 # The way back does not depend on the new host.
 fresh; run rattle; leases ".[0].paidThrough=$(ms 100)"

@@ -61,6 +61,8 @@ Two commands are for the Rattle host (`rattle/README.md`, "charter-host"), which
 | `CHARTER_HOME_GATEWAY` | no | `172.19.0.1` | That network's gateway, where anon listens; a home's DNS and proxy variables point here. Must match `deploy/host/anonrc`. |
 | `CHARTER_HOME_SOCKS_PORT` | no | `9050` | Anon's SOCKS port on the gateway (a home's `ALL_PROXY`). The firewall opens only this, the HTTP port and 53. Must also match `deploy/host/anonrc` and `deploy/host/charter-home-net.sh`, which hard-code it. |
 | `CHARTER_HOME_HTTP_PORT` | no | `9080` | Anon's HTTP tunnel port on the gateway (a home's `HTTP_PROXY` and `HTTPS_PROXY`). Must also match `deploy/host/anonrc` and `deploy/host/charter-home-net.sh`, which hard-code it. |
+| `CHARTER_HOME_WEB_DOMAIN` | no | none | A DNS name with a wildcard record to this machine, such as `homes.example.org`. Set means that each home has the web address `https://h<homeId>.<name>`, on either host. `docs/ops.md`, "Web names for homes", says what you take on with it. |
+| `CHARTER_HOME_WEB_LISTEN_PORT` | no | `7402` | The port of 127.0.0.1 where the host answers web names, behind Caddy (`HOME_WEB_PORT` of `install-host.sh`). |
 
 Fixed, not configurable: the first tick is due within 90 s of the container's creation (published
 as `firstTickGraceSeconds`), later ticks within 10 s of the paid time, a lease may stay booting 120 s,

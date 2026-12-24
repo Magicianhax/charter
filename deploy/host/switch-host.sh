@@ -11,7 +11,7 @@
 # the way out. It refuses while a tick is due within 5 minutes, a first tick is waited for, or a payment is under way. Then ONE start of the new
 # unit does it: its Conflicts= and After= make systemd stop the other host first, so a script that dies here leaves no server without a host.
 # Then it compares what the new host shows with what it saw before, at once and again after a while: the offer, the box of each running home, and that each
-# sleeping one is still there. And it looks at the services beside the host, and at what the host says of itself in its log: that it knows its door, and that no
+# sleeping one is still there, and that a web name which this host answered for is still one of its homes'. And it looks at the services beside the host, and at what the host says of itself in its log: that it knows its door, and that no
 # lease is down. If anything is wrong it goes back by itself. On a server where a switch to the Rattle host was finished, `rattle` only looks.
 #
 # It exits with 0 when it is done, 1 when it refused and the host was never stopped, 2 for wrong arguments, 3 when it went back, and 4 when a person is needed.
@@ -113,9 +113,20 @@ homes_now() { jq -r '.[] | select(.state == "running" and .homeId != null) | (if
 # Of a box: whether it runs, which it is, and since when.
 box_of() { docker inspect -f '{{.State.Running}} {{.Id}} {{.State.StartedAt}}' "charter-$1" 2>/dev/null 9>&-; }
 
+# What a host with web names tells Caddy when it asks about the name of a home (deploy/host/install-host.sh): yes, no, or something that says nothing of the home, as when all
+# connections are taken. If nobody listens there that is a no.
+web_says() { # <home>
+  local code domain="${E[CHARTER_HOME_WEB_DOMAIN]:-}"
+  domain="${domain//[[:space:]]/}"
+  code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1:${E[CHARTER_HOME_WEB_LISTEN_PORT]:-7402}/ask?domain=h$1.${domain,,}" 2>/dev/null 9>&-)"
+  case "$?:$code" in 0:200) echo yes ;; 0:404|7:*) echo no ;; *) echo unsure ;; esac
+}
+# The homes that have a web name now, with their lease: those whose lease runs or sleeps, but for the ones that have it off.
+webs_now() { [ -z "${E[CHARTER_HOME_WEB_DOMAIN]:-}" ] || jq -r '.[] | select(.state == "running" and .homeId != null and .job.args.WEB != "0") | .id + " " + .homeId' "$DATA/leases.json" 2>/dev/null; }
+
 look() { # keeps what the host shows now
-  local kind id times box
-  rm -f "$SEEN.new"
+  local kind id times box home
+  rm -f "$SEEN.new" "$SEEN.web"
   offer_of > "$STATE/offer.new" && [ -s "$STATE/offer.new" ] || return 1
   while read -r kind id times; do
     case "$kind" in
@@ -125,10 +136,11 @@ look() { # keeps what the host shows now
         case "$box" in true\ *) echo "up $id $times $box" >> "$SEEN.new" ;; *) say "a running home has no box that runs, before anything was changed: it is not compared" ;; esac ;;
     esac
   done < <(homes_now)
+  while read -r id home; do [ "$(web_says "$home")" != yes ] || echo "$id $home" >> "$SEEN.web"; done < <(webs_now)
   touch "$SEEN.new"
   mv "$STATE/offer.new" "$SEEN.offer" && mv "$SEEN.new" "$SEEN"
 }
-forget() { rm -f "$SEEN" "$SEEN.offer"; }
+forget() { rm -f "$SEEN" "$SEEN.offer" "$SEEN.web"; }
 
 # What became of a lease. It may have ended or gone to sleep since, as any day (`over`, `asleep`). A host that closed it for the restart, or though it was paid for, or
 # that does not have it any more, has lost it.
@@ -165,6 +177,23 @@ changed() {
   compared="the offer, $up running homes and $asleep sleeping ones"
   if [ "$(offer_of)" != "$(cat "$SEEN.offer")" ]; then why="its offer is not the one of before"; return; fi
   [ "$bad" = 0 ] || why="$bad of the $((up + asleep)) homes are not as before: closed, gone, down, or in another box"
+}
+
+# The same for the web names that were answered for before. Sets `why`. Only a no counts, given 5 times, of a home that has its name still.
+web_changed() {
+  local id home n said bad=0 all=0
+  [ -s "$SEEN.web" ] && [ -e "$SEEN" ] || return
+  while read -r id home; do
+    all=$((all + 1))
+    for n in 1 2 3 4 5; do
+      said="$(web_says "$home")"
+      [ "$said" = no ] && grep -qxF "$id $home" <<<"$(webs_now)" || { said=""; break; }
+      [ "$n" = 5 ] || sleep "$POLL"
+    done
+    [ -z "$said" ] || bad=$((bad + 1))
+  done < "$SEEN.web"
+  compared="$compared, and $all web names"
+  [ "$bad" = 0 ] || why="the web names of $bad homes are not answered any more"
 }
 
 # What the Rattle host with this process id last said of itself in its log. Not in what it answers, which is for everybody. The words are those of `state` in rattle/host/src/host.rt.
@@ -219,6 +248,7 @@ wrong() {
   if ! { is_on "$1" && answers && [ "$(pid_of "$1")" = "$pid" ]; }; then why="$1 did not stay up"; return; fi
   [ -z "$why" ] || return
   changed; [ -z "$why" ] || return
+  web_changed; [ -z "$why" ] || return
   [ -z "$told" ] || why="the script was told to stop"
 }
 
@@ -273,7 +303,7 @@ stands_in_the_way() {
   done
   [ -n "$(journalctl --user -q -b -o cat -n 1 2>/dev/null 9>&-)" ] || { why="the log can't be read (journalctl --user), and the checks after the switch need it"; return; }
   [ -x "$BIN/charter-host-rattle" ] || { why="there is no program $BIN/charter-host-rattle"; return; }
-  # It names a setting that it does not take, such as CHARTER_HOME_WEB_DOMAIN, and never its value.
+  # It names a setting that it does not take, such as CHARTER_HOME_ONION, and never its value.
   it="$(with_env "$BIN/charter-host-rattle" check 2>&1)" || { why="the Rattle host can't take the settings: $(tail -1 <<<"$it" | short | cut -c1-300)"; return; }
   it="$(with_env "$BIN/charter-host" claim-address 2>/dev/null)"
   [ -n "$it" ] || { why="charter-host claim-address gives no address: is this release's charter-host installed?"; return; }
