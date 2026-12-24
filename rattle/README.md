@@ -854,7 +854,8 @@ or `charter-disk-<home>-<time>` for `mkfs.ext4`. Each has no network, a read-onl
   volume, the open fails. Once the volume is there, it looks a second time whether the disk is on that device.
 - **A home that was paid for never gets a new disk.** It was if its record has `paidOnce`, or a live lease on it has a paid interval, since `paidOnce` is written only when the first paid
   lease closes. If its disk is not there, that is `disk_missing`, and nothing is made or removed: the disk may only be out of sight. A removal writes `removing` in the record of a paid home, with the
-  value of `lastClosedAt` or 0, before it deletes anything of its folder. So one that was cut off is told from a disk out of sight, and is finished. Another value than `lastClosedAt` says nothing.
+  value of `lastClosedAt` or 0, before it deletes anything of its folder. So one that was cut off is told from a disk out of sight, and is finished, by the next removal or by an open with the same keys, which then makes a new home. Another value than `lastClosedAt` says nothing, and
+  nor does the mark while a paid lease has the home.
 
 | What | TypeScript | Here |
 |---|---|---|

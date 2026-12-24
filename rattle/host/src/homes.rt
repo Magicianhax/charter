@@ -42,7 +42,8 @@ impl Homes {
     /// on that device, the files that the box is given, and the record.
     ///
     /// **A home that was paid for never gets a new disk.** If its disk is not there, that is `DiskMissing`, and nothing is made: the
-    /// disk may only be out of sight, as when its file system is not mounted yet.
+    /// disk may only be out of sight, as when its file system is not mounted yet. Unless its record says that its removal had begun, and no paid lease
+    /// has it: then the host was stopped in the middle of that. The removal is finished, and the home is a new one.
     ///
     /// Remove the lease's old box first, or it keeps a volume that has to be made again. After an error a home that was new is
     /// gone again, or the error says what is left. A disk that was there stays in any case.
@@ -56,11 +57,10 @@ impl Homes {
         if it.is_root && c.runtime.as_ref().map(|it| it.as_str()) != Some("runsc") {
             return Err(bad(BoxCode::NoBoot, "root homes need gVisor (runtime runsc)"));
         }
-        let known = records.with(|r| Known::of(r, home_id));
+        let mut known = records.with(|r| Known::of(r, home_id));
         if known.is_root.is_none() && !known.has_port {
             return Err(no_port());
         }
-        let is_root = known.is_root.unwrap_or(it.is_root);
 
         let homes = it.dir.as_str();
         let folder = disks::folder_of(homes, home_id)?;
@@ -71,7 +71,13 @@ impl Homes {
         }
         let mut made = None;
         let mut is_new_folder = false;
-        if !disks::is_there(homes, home_id)? {
+        let is_there = disks::is_there(homes, home_id)?;
+        if !is_there && has_folder && known.is_removal_begun && !known.is_paid_now {
+            forget(records, homes, home_id)?;
+            known = records.with(|r| Known::of(r, home_id));
+        }
+        let is_root = known.is_root.unwrap_or(it.is_root);
+        if !is_there {
             if known.is_paid {
                 let mut it = missing(home_id, homes, "its disk is not there, and it was paid for");
                 if let Some(path) = disks::unfinished_disk(homes, home_id) {
@@ -186,19 +192,26 @@ impl Homes {
             Err(Unsaved::Declined(())) => return Ok(false),
             Err(Unsaved::Unwritten(_)) => return Err(local("can't save that the home is being removed")),
         }
-        match fs::remove_dir_all(disks::folder_of(homes, home_id)?) {
-            Err(error) if !matches!(error.kind(), ErrorKind::NotFound) => return Err(local("can't remove the folder of the home")),
-            _ => {}
-        }
-        let saved: Result<(), Unsaved<()>> = records.change(|r| {
-            r.remove_home(home_id);
-            Ok(())
-        });
-        if saved.is_err() {
-            return Err(local("can't save that the home is removed"));
-        }
+        forget(records, homes, home_id)?;
         Ok(true)
     }
+}
+
+/// The end of a removal: the folder of the home, and then its record.
+#[unconfined]
+fn forget(records: &Records, homes: &str, home_id: &str) -> Result<(), BoxBad> {
+    match fs::remove_dir_all(disks::folder_of(homes, home_id)?) {
+        Err(error) if !matches!(error.kind(), ErrorKind::NotFound) => return Err(local("can't remove the folder of the home")),
+        _ => {}
+    }
+    let saved: Result<(), Unsaved<()>> = records.change(|r| {
+        r.remove_home(home_id);
+        Ok(())
+    });
+    if saved.is_err() {
+        return Err(local("can't save that the home is removed"));
+    }
+    Ok(())
 }
 
 /// What the records say of a home.
@@ -207,6 +220,8 @@ struct Known {
     /// None if there is no record of it.
     is_root: Option<bool>,
     is_paid: bool,
+    /// By a live lease, whatever its record says. The other host leaves the mark of a removal in the record of a home that it opens.
+    is_paid_now: bool,
     is_removal_begun: bool,
     is_any_paid: bool,
     has_port: bool,
@@ -218,6 +233,7 @@ impl Known {
         Known {
             is_root: home.map(|it| it.is_root),
             is_paid: was_paid(home, r.leases(), home_id),
+            is_paid_now: was_paid(None, r.leases(), home_id),
             is_removal_begun: match home {
                 Some(it) => is_removal_begun(it),
                 None => false,

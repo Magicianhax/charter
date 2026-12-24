@@ -707,7 +707,6 @@ test('a removal of a paid home that was cut off is finished, and only that one g
   assert.deepEqual(recordsOf(env), [{ ...record, removing: 7 }]);
   // The host in TypeScript reads that, and keeps it.
   if (existsSync(diskOf(env, A))) rmSync(diskOf(env, A));
-  bad(await ask('ensure', A, NOW), 'disk_missing', new RegExp(A));
   assert.equal(ok(await ask('remove', A, true)), true);
   nothing(m, env, A, 'cut off');
 
@@ -725,6 +724,46 @@ test('a removal of a paid home that was cut off is finished, and only that one g
   assert.deepEqual(await m.theirs(env).runner.ensureHome(A), paid(A, { removing: 7 }));
   assert.deepEqual(ok(await ask('ensure', A, NOW)), record);
   assert.deepEqual(recordsOf(env), [record]);
+});
+
+test('an open finishes a removal that was cut off once the disk was gone, and the same keys get a new home at once', { skip }, async (t) => {
+  // The host was killed after the folder was deleted, or while it was.
+  for (const left of ['no folder', 'a part of the folder']) {
+    const { m, env, dir, ask } = await machine(t);
+    mkdirSync(left === 'no folder' ? env.CHARTER_HOME_DIR! : join(env.CHARTER_HOME_DIR!, A, 'charter'), { recursive: true });
+    if (left !== 'no folder') writeFileSync(join(env.CHARTER_HOME_DIR!, A, 'charter/paid-through'), '5\n');
+    records(dir, paid(A, { removing: 7, paidMs: 9, layout: 2, sys: ['charter-home'] }));
+    // As it is when `open` asks: a lease of these keys that nobody has paid yet, beside old ones that are closed.
+    running(dir, A, 0, 'booting');
+    assert.deepEqual(ok(await ask('ensure', A, NOW)), { homeId: A, port: 22000, createdAt: NOW, paidOnce: false, shortHold: true }, left);
+    whole(m, env, A);
+    assert.equal(existsSync(join(env.CHARTER_HOME_DIR!, A, 'charter/paid-through')), false, left);
+  }
+});
+
+test('a paid home whose disk is missing is refused also with a mark of a removal, unless that removal is the one that was cut off', { skip }, async (t) => {
+  const cases: Array<[string, object, number | undefined, boolean]> = [
+    ['no removal has begun', {}, undefined, true],
+    ['it was opened and closed again since', { lastClosedAt: 9, removing: 7 }, undefined, true],
+    // The other host leaves the mark in the record of a home that it opens.
+    ['a lease on it is paid now', { removing: 7 }, 1, true],
+    ['the folder of the homes is not there', { removing: 7 }, undefined, false],
+  ];
+  for (const [what, more, paidIntervals, hasFolder] of cases) {
+    const { m, env, dir, ask } = await machine(t);
+    if (hasFolder) mkdirSync(join(env.CHARTER_HOME_DIR!, A), { recursive: true });
+    records(dir, paid(A, more));
+    if (paidIntervals !== undefined) running(dir, A, paidIntervals);
+    const before = tree(dir);
+    bad(await ask('ensure', A, NOW), 'disk_missing', new RegExp(A));
+    assert.deepEqual([tree(dir), recordsOf(env), m.formats.length], [before, [paid(A, more)], 0], what);
+  }
+  // While its disk is there the mark takes nothing away.
+  const { m, env, dir, ask } = await machine(t);
+  const ino = plant(m, env, A);
+  records(dir, paid(A, { removing: 7 }));
+  assert.deepEqual(ok(await ask('ensure', A, NOW)), paid(A));
+  assert.equal(statSync(diskOf(env, A)).ino, ino);
 });
 
 test('a home that may not go any more once its disk is let go keeps the disk', { skip }, async (t) => {
