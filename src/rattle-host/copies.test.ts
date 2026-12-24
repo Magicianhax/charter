@@ -96,6 +96,32 @@ test('a renter who changes a folder while clients are slow, also over quiet time
   await it.done;
 });
 
+test('a folder that does not change has one copy, over quiet times too, and nobody is cut', { skip, timeout: 60_000 }, async (t) => {
+  const { port, all: [a], publish, w } = await homes(t, 1, times({ fresh: 300, idle: 600 }));
+  const files = large(1);
+  const clients: Client[] = [];
+  // What a folder may be for a moment between: as it is, away while it is published again, not to be read, and another.
+  const betweens: Array<undefined | number | Record<string, string>> = [undefined, undefined, undefined, undefined, 404, 500, { 'index.html': 'other' }];
+  for (const between of betweens) {
+    if (between !== undefined) {
+      publish(a!, between);
+      await page(port, a!);
+      await sleep(1_050);
+    }
+    publish(a!, files);
+    clients.push(client(t, port, a!.name, '/large.bin', 2 * 1024 * 1024));
+    await w.until('it began', () => clients.at(-1)!.got() > 0);
+    await sleep(800);
+  }
+  const kB = await memory(w.child!.pid!, 'VmRSS');
+  t.diagnostic(`${clients.length} clients, ${kB} kB`);
+  await w.until('all have it', () => clients.every((it) => it.isWhole() || it.isCut()), 30_000);
+  assert.deepEqual(clients.map((it) => it.isCut()), clients.map(() => false));
+  assert.ok(w.town.copies.length >= 9, `${w.town.copies.length} reads`);
+  // One copy, and what comes in while it is compared.
+  assert.ok(kB < (2 * 20 + 30) * 1024, `${kB} kB`);
+});
+
 test('three renters together who do the same stop no other home either', { skip, timeout: 180_000 }, async (t) => {
   const host = await homes(t, 5, times({ fresh: 300, idle: 600 }));
   const [a, b, c, d, e] = host.all as [Up, Up, Up, Up, Up];
@@ -273,6 +299,37 @@ test('names take no memory beside the archive', { skip, timeout: 60_000 }, async
   const before = await memory(pid, 'VmRSS');
   t.diagnostic(`${tar.length >> 10} kB of archive, ${before} kB in all`);
   assert.ok(before < 12 * 1024 + (tar.length >> 10), `${before} kB`);
+});
+
+test('a request for a file costs little, whatever the names in the folder are, and 60 at once hold up no paid tick', { skip, timeout: 60_000 }, async (t) => {
+  const { port, all: [a, b], w } = await homes(t, 2, []);
+  const pid = w.child!.pid!;
+  /** What the host has used of the processors, in ms. */
+  const used = async (): Promise<number> => { const it = (await readFile(`/proc/${pid}/stat`, 'latin1')).split(') ')[1]!.split(' '); return 10 * (Number(it[11]) + Number(it[12])); };
+  // 1000 names of 4096 bytes, the longest there may be, that differ at their end alone, and one that is as long and is not there. A `Q` stands for a byte that is no UTF-8:
+  // in a request that is nine letters, so a head has room for some only.
+  const names = (some: number): string[] => Array.from({ length: 1_001 }, (_, n) => `${'Q'.repeat(some)}${'x'.repeat(4_096 - 15 - 4 - some)}${String(n).padStart(4, '0')}`);
+  const tick = async (i: number): Promise<number> => { const at = Date.now(); assert.equal((await w.tick(b!.id, i)).status, 200); return Date.now() - at; };
+  let ticks = 0;
+  for (const [about, all] of [['text', names(0)], ['no UTF-8', names(1_000)]] as const) {
+    const tar = archive(Object.fromEntries(all.slice(0, 1_000).map((it) => [it, ''])));
+    for (let i = tar.indexOf(0x51); i >= 0; i = tar.indexOf(0x51, i)) tar[i] = 0xff;
+    w.town.published.set(`charter-${a!.id}`, tar);
+    // The copy before is fresh for 10 seconds.
+    if (ticks > 0) await sleep(10_100);
+    const path = (it: string): string => `/${it.replaceAll('Q', '%EF%BF%BD')}`;
+    assert.equal((await call(port, a!.name, { path: path(all[999]!) })).status, 200);
+    const before = await used();
+    const [at, seen] = [Date.now(), [] as number[]];
+    // Not 64, the most of one home: the place of a request is free a moment after its answer.
+    const many = Array.from({ length: 60 }, async () => { for (let i = 0; i < 5; i++) assert.equal((await call(port, a!.name, { path: path(all[1_000]!) })).status, 404); });
+    for (let i = 0; i < 5; i++) seen.push(await tick(++ticks));
+    await Promise.all(many);
+    const each = (await used() - before) / 300;
+    t.diagnostic(`${about}: ${each.toFixed(2)} ms of a processor for a request, 300 in ${Date.now() - at} ms, the slowest tick ${Math.max(...seen)} ms`);
+    assert.ok(each < 1.5, `${each} ms`);
+    assert.ok(Math.max(...seen) < 1_000, `${seen}`);
+  }
 });
 
 test('a new lease in the same home gets none of the files of the one before', { skip, timeout: 60_000 }, async (t) => {

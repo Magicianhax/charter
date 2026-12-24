@@ -874,15 +874,16 @@ the copies of that. **No contract speaks of any of it.** Rattle checked that the
 - **What is passed is written anew.** Heads are read by the rules under "HTTP heads and bodies" and written by their functions. Of a body only the bytes go on, in chunks of our own or with one length: no extension, no trailer, nothing after its end. Each request to a home has a connection
   of its own, so nothing can be left on it for the next.
 - **Little memory.** One thread waits for both sides, and a side is read only when the other has taken what came before. 1 GiB each way, with a length and in chunks, took under 1 MiB more. The host with a flood of 256 connections took under 70 MiB.
-- **Published files** come from Docker's archive of `/home/tenant/charter-public`. It is read in memory and nothing in it is opened: only regular files, only below that folder, and no hidden name but `.well-known`. One read serves all who wait for it, whether it fails or not, and those who ask in the 10 seconds after its end. A folder that did not change keeps its copy.
+- **Published files** come from Docker's archive of `/home/tenant/charter-public`. It is read in memory and nothing in it is opened: only regular files, only below that folder, and no hidden name but `.well-known`. One read serves all who wait for it, whether it fails or not, and those who ask in the 10 seconds after its end. A folder that did not change keeps its copy, also after a quiet time.
 - **A renter can't keep other homes' files from being served**, and nor can two or three together. The copies of one home take 72 MiB at most, also while nobody asks and for as long as a client still takes a file, so those of three leave room for the longest
   read beside them. A home has one read at a time and 64 requests, of 3 reads and 256 connections (208 with few open files). When all copies together are at their limit, those that nobody takes a file from go first, and then the oldest of the home that holds the most. **Four homes can have all
-  connections**, and then the other names get 503 until one is free. Caddy's question has places of its own.
+  connections**, and then the other names get 503 until one is free. Caddy's question has 8 places of its own then, and who fills
+  all of those too, again and again, can keep it from an answer. While that lasts a name without a certificate gets none; names that have one are not touched, and nor is the main listener.
 - **Values of headers with bytes from 0x80 up** go on both ways byte for byte (`wide.rt`): UTF-8 or Latin-1, as with the TypeScript host. Control characters but the tab are refused, and so is such a byte in a name, a method or a target. This is for the web names alone: the main listener and `base-serve` refuse it.
 
 | Limit | |
 |---|---|
-| Connections | 256, and 8 more for `/ask` alone when these are taken, each for one answer and with 2 seconds for its head. Fewer than 256 if Linux lets the program open few files: a third of what is left after 400. **At the usual 1024 that is 208, so give the unit `LimitNOFILE=4096`.** One more gets 503 |
+| Connections | 256, and 8 more for `/ask` alone when these are taken, each for one answer and with a quarter of a second for its head. Fewer than 256 if Linux lets the program open few files: a third of what is left after 400. **At the usual 1024 that is 208, so give the unit `LimitNOFILE=4096`.** One more gets 503 |
 | Requests at once to one home | 64. One more gets 503 |
 | The head of a request; between two requests; requests on a connection | 10 seconds; 125 seconds; 1000 |
 | Until a home's answer begins | 60 seconds, as in TypeScript. After that an answer may take any time, and may say nothing for as long as it likes |

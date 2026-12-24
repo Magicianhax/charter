@@ -679,10 +679,21 @@ test('Caddy is answered when four homes have all connections, and nobody else ge
   assert.equal((await call(port, last.name, { path: `/ask?domain=${last.name}` })).status, 503, 'a path of a home is no question');
   // One answer, and then the place is free again.
   assert.ok((await raw(port, `GET /ask?domain=${last.name} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`, 1_000)).isClosed);
-  // Clients that send no whole head have them for 2 seconds at most.
+  // Who sends nothing has one for a quarter of a second, and who has an answer and stays has it no longer.
+  for (const [about, text] of [['silent', ''], ['answered', `GET /ask?domain=${last.name} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`]] as const) {
+    const held = Array.from({ length: 8 }, () => connect({ port, host: '127.0.0.1', allowHalfOpen: true }).on('error', () => undefined));
+    for (const it of held) if (text) it.write(text);
+    await sleep(100);
+    if (!text) assert.equal((await ask(last.name))[0], 503, 'they have all eight');
+    await sleep(400);
+    assert.equal((await ask(last.name))[0], 200, about);
+    for (const it of held) it.destroy();
+    await sleep(100);
+  }
+  // So for clients that send a head without an end.
   const slow = Array.from({ length: 20 }, () => connect(port, '127.0.0.1').on('error', () => undefined).on('connect', function (this: Socket) { this.write('GET / HTTP/1.1\r\nHost: '); }));
   const drip = setInterval(() => { for (const it of slow) it.write('a'); }, 200);
-  await w.until('Caddy is answered again', async () => (await ask(last.name))[0] === 200, 4_000);
+  await w.until('Caddy is answered again', async () => (await ask(last.name))[0] === 200, 2_000);
   clearInterval(drip);
   for (const it of slow) it.destroy();
   for (const it of many) it.leave();

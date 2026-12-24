@@ -32,9 +32,9 @@ use crate::sleep::asleep;
 /// Connections at once, and requests at once to one home.
 const CONNECTIONS: usize = 256;
 const OF_ONE_HOME: u64 = 64;
-/// More places, for the question of Caddy alone, when all of those are taken, and how long the head of one may take.
+/// More places, for the question of Caddy alone, when all of those are taken, and how long the head of one may take. Caddy is on this machine and sends it at once.
 const QUESTIONS: usize = 8;
-const QUESTION_MS: u64 = 2000;
+const QUESTION_MS: u64 = 250;
 /// What the rest of the host may need of the files that Linux lets it open, and how many a connection here has: to the client, to the home, and what waits for both.
 const OTHER_FILES: usize = 400;
 const FILES_EACH: usize = 3;
@@ -289,14 +289,16 @@ fn no_place<'a>() -> Given<'a> {
     note(503, "Too many connections are open.")
 }
 
-/// Answers one request where there is no place for more: whether a name may have a certificate, and nothing else.
+/// Answers one request where there is no place for more: whether a name may have a certificate, and nothing else. It does not wait for the client to close.
 #[unconfined]
 fn answer_question(web: &Web, stream: &TcpStream) {
     let mut buffer: Vec<u8> = Vec::new();
     let Ok((request, _)) = next_request(stream, &mut buffer, QUESTION_MS) else { return; };
     let is_question = relay::may_pass(&request) && web.home_id(host_of(&request)).is_none() && asks_for_certificate(request.target.as_str());
     let given = if is_question { web.certificate(request.target.as_str()) } else { no_place() };
-    say(stream, &given, request.method.as_str() == "HEAD", true);
+    if let Some(bytes) = written(&given, request.method.as_str() == "HEAD", true) {
+        let _ = relay::put(stream, bytes.as_slice(), AT_ONCE_MS);
+    }
 }
 
 fn asks_for_certificate(target: &str) -> bool {

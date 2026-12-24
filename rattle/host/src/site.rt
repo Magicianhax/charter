@@ -8,6 +8,7 @@
 //! No contract speaks of it. That it does not panic is proved, and that it gives what the TypeScript host gives is tested, also on damaged archives.
 
 use crate::base::json::{hex_digit, nibble};
+use crate::base::sha256::sha256;
 
 /// The folder in the home of the user `tenant`.
 pub const FOLDER: &str = "/home/tenant/charter-public";
@@ -24,7 +25,7 @@ const LONGEST_NAME: usize = 4096;
 
 const BLOCK: usize = 512;
 
-/// The most bytes that the list of files takes: 1024 places of 48 bytes, and some more.
+/// The most bytes that the list of files takes: 1024 places of 56 bytes, and some more.
 pub const LIST: usize = 65536;
 
 /// Some bytes of the archive: where they are, and how many.
@@ -47,6 +48,8 @@ struct File {
     prefix: Span,
     name: Span,
     data: Span,
+    /// `mark_of` its path in the folder.
+    mark: u64,
 }
 
 impl File {
@@ -156,8 +159,9 @@ pub fn read(tar: &[u8]) -> Result<Site, SiteBad> {
         if count > MOST_FILES || total > MOST_BYTES {
             return Err(SiteBad::TooBig);
         }
-        let file = File { prefix, name, data: Span { at, len: size } };
-        if below_top(file.path(tar).as_str()).is_some() {
+        let mut file = File { prefix, name, data: Span { at, len: size }, mark: 0 };
+        if let Some(path) = below_top(file.path(tar).as_str()) {
+            file.mark = mark_of(path);
             files.push(file);
         }
     }
@@ -268,18 +272,28 @@ fn is_served(name: &str) -> bool {
     name.len() > 0 && (!name.starts_with(".") || name == ".well-known")
 }
 
+/// The first 8 bytes of the SHA-256 of a path. Nobody finds many names with the same ones, as he would for a simple sum.
+fn mark_of(path: &str) -> u64 {
+    let mut mark: u64 = 0;
+    for &byte in part(&sha256(path.as_bytes()), 0, 8) {
+        mark = (mark << 8) | byte as u64;
+    }
+    mark
+}
+
 impl Site {
-    /// The file with this path. The last of two with the same one counts.
+    /// The file with this path. The last of two with the same one counts, so the first that fits is it, seen from the end: a request reads the name of one file, however
+    /// many a renter gives the same one.
     fn find<'a>(&self, tar: &'a [u8], name: &str) -> Option<&'a [u8]> {
-        // In UTF-8 a name is never shorter than its bytes here, so most need no look at them.
-        let most = name.len().saturating_add(TOP.len()).saturating_add(1);
-        let mut found = None;
-        for file in self.files.as_slice() {
-            if file.prefix.len.saturating_add(file.name.len) <= most && below_top(file.path(tar).as_str()) == Some(name) {
-                found = Some(file.data.of(tar));
+        let mark = mark_of(name);
+        let mut rest = self.files.as_slice();
+        while let Some((file, before)) = rest.split_last() {
+            if file.mark == mark && below_top(file.path(tar).as_str()) == Some(name) {
+                return Some(file.data.of(tar));
             }
+            rest = before;
         }
-        found
+        None
     }
 
     /// The bytes that it takes beside the archive.
