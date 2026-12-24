@@ -78,6 +78,8 @@ export interface Till {
   /** A POST of the door's to this path, signed by it, with these headers more. */
   post(path: string, body: unknown, headers?: Record<string, string>): Promise<Said>;
   deposits: bigint[];
+  /** Closes the connection of each call of the door's that waits for an answer. */
+  hangUp(): void;
   /** Milliseconds that the door's clock is ahead, for what it waits for a deposit. */
   ahead: number;
   /** Whether the answers to its payments get lost on their way to the door. */
@@ -90,13 +92,24 @@ export interface Till {
 
 export const recordFile = (dataDir: string, id: string = ID): string => join(dataDir, 'x402-channels', 'server', `${id}.json`);
 
-/** The door's `fetch` to a host that is on this port, whatever address it has. `said` gets each answer. */
-export function toPort(port: () => number, said: Said[] = [], loses: () => boolean = () => false): typeof fetch {
+/** The door's `fetch` to a host that is on this port, whatever address it has. `said` gets each answer. Each call that is under way is in `calls`, and ends when that is aborted: the signal of
+ * a `Request` that was made of another can't be relied on for it, as Node lets go of the link between the two when it collects garbage. */
+export function toPort(port: () => number, said: Said[] = [], loses: () => boolean = () => false, calls = new Set<AbortController>()): typeof fetch {
   return async (input, init) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
-    const answer = await fetch(`http://127.0.0.1:${port()}${url.pathname}${url.search}`, { method: request.method, headers: request.headers, body: await request.text(), signal: request.signal });
-    const body = await answer.text();
+    const call = new AbortController();
+    if (request.signal.aborted) call.abort();
+    request.signal.addEventListener('abort', () => call.abort(), { once: true });
+    calls.add(call);
+    let answer: Response;
+    let body: string;
+    try {
+      answer = await fetch(`http://127.0.0.1:${port()}${url.pathname}${url.search}`, { method: request.method, headers: request.headers, body: await request.text(), signal: call.signal });
+      body = await answer.text();
+    } finally {
+      calls.delete(call);
+    }
     said.push({ status: answer.status, headers: Object.fromEntries(answer.headers), body, paid: request.headers.get('payment-signature') });
     if (request.headers.has('payment-signature') && loses()) throw new TypeError('the answer was lost');
     return new Response(body, { status: answer.status, headers: answer.headers });
@@ -108,11 +121,12 @@ export function door(t: TestContext, port: () => number, facilitator: StandIn, s
   t.after(() => rmSync(channelDir, { recursive: true, force: true }));
   const clock = { ahead: 0, loses: false };
   const deposits: bigint[] = [];
+  const calls = new Set<AbortController>();
   const payer = doorPayer({
-    key: DOOR_KEY, channelDir, depositFor: () => 100_000n, atRisk: () => 0n, readContract: facilitator.readContract, fetch: toPort(port, said, () => clock.loses),
+    key: DOOR_KEY, channelDir, depositFor: () => 100_000n, atRisk: () => 0n, readContract: facilitator.readContract, fetch: toPort(port, said, () => clock.loses, calls),
     now: () => Date.now() + clock.ahead, onDeposit: (_host, _channel, amount) => void deposits.push(amount),
   });
-  return { payer, deposits, clock, api: httpHostApi(offerOf(), { payer, queue: new HostQueue(), tickPrice: PRICE, timeoutMs: 100_000, depositTimeoutMs: 100_000 }) };
+  return { payer, deposits, clock, hangUp: () => { for (const call of calls) call.abort(); }, api: httpHostApi(offerOf(), { payer, queue: new HostQueue(), tickPrice: PRICE, timeoutMs: 100_000, depositTimeoutMs: 100_000 }) };
 }
 
 async function till(t: TestContext, start: (env: Record<string, string>, town: Town, facilitator: StandIn) => Promise<{ stop(): Promise<void>; errors(): string }>): Promise<Till> {
@@ -128,10 +142,10 @@ async function till(t: TestContext, start: (env: Record<string, string>, town: T
   t.after(() => running.stop());
   const port = Number(env.CHARTER_HOST_PORT);
   const said: Said[] = [];
-  const { payer, deposits, clock, api } = door(t, () => port, facilitator, said);
+  const { payer, deposits, clock, hangUp, api } = door(t, () => port, facilitator, said);
   const { signDoorRequest } = await import('../door-auth.js');
   return {
-    port, dataDir, town, lease, counted: () => lease().paidIntervals - 1, facilitator, said, payer, api, deposits,
+    port, dataDir, town, lease, counted: () => lease().paidIntervals - 1, facilitator, said, payer, api, deposits, hangUp,
     get ahead() { return clock.ahead; },
     set ahead(ms: number) { clock.ahead = ms; },
     get loses() { return clock.loses; },

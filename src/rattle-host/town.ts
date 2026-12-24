@@ -34,8 +34,12 @@ export class Town extends Machine {
   calls: string[] = [];
   /** Docker gives no answer. */
   isSilent = false;
-  /** How long each of these takes, by the name of the call. */
-  takes: Partial<Record<'create' | 'start' | 'remove', number>> = {};
+  /** How long each of these takes, by the name of the call: so many milliseconds, or until this is done. */
+  takes: Partial<Record<'create' | 'start' | 'remove', number | Promise<unknown>>> = {};
+  private async taking(call: 'create' | 'start' | 'remove'): Promise<void> {
+    const it = this.takes[call];
+    await (typeof it === 'number' ? new Promise((r) => setTimeout(r, it)) : it);
+  }
   /** Called before each of these is done. What it gives is an error of Docker's, in its place. */
   hook: (call: string, name: string) => string | undefined | Promise<string | undefined> = () => undefined;
   /** Called before and after each request to Docker is done, whichever host asks. With true it is not done, or its answer is lost. */
@@ -102,7 +106,7 @@ q.end(body);
     this.calls.push(`create ${name}`);
     const bad = await this.hook('create', name);
     if (bad !== undefined) return bad;
-    if (this.takes.create) await new Promise((r) => setTimeout(r, this.takes.create));
+    if (this.takes.create) await this.taking('create');
     if (this.boxes.has(name)) return `Conflict. The container name "/${name}" is already in use`;
     for (const m of body.HostConfig.Mounts ?? []) if (m.Type === 'volume' && !this.volumes.has(m.Source)) return `no such volume: ${m.Source}`;
     this.boxes.set(name, { body, running: false, code: 0, waiting: [] });
@@ -113,7 +117,7 @@ q.end(body);
     this.calls.push(`start ${name}`);
     const bad = await this.hook('start', name);
     if (bad !== undefined) return bad;
-    if (this.takes.start) await new Promise((r) => setTimeout(r, this.takes.start));
+    if (this.takes.start) await this.taking('start');
     const it = this.boxes.get(name);
     if (!it) return null;
     if (it.running) return undefined;
@@ -140,7 +144,7 @@ q.end(body);
     if (it) this.calls.push(`remove ${name}`);
     const bad = await this.hook('remove', name);
     if (bad !== undefined) return bad;
-    if (this.takes.remove) await new Promise((r) => setTimeout(r, this.takes.remove));
+    if (this.takes.remove) await this.taking('remove');
     if (!it) return null;
     this.end(it, 137);
     this.boxes.delete(name);

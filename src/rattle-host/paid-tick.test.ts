@@ -486,38 +486,45 @@ test('a refund on the tick route changes nothing, and /settle is never called', 
 test('the door hangs up: what was credited is charged all the same, once, and the next tick pays', { skip }, async (t) => {
   const it = await ourTill(t);
   // During /settle of the first deposit, and then while a lease takes its time over a voucher.
+  // Each of the two ends only once the door has left, however long that takes.
   let settling!: () => void;
+  let settle!: () => void;
+  let start!: () => void;
   const isSettling = new Promise<void>((resolve) => { settling = resolve; });
+  const hasLeft = new Promise<void>((resolve) => { settle = resolve; });
+  const hasLeftAgain = new Promise<void>((resolve) => { start = resolve; });
+  const until = async (what: string, is: () => boolean): Promise<void> => {
+    for (const end = Date.now() + 20_000; !is(); await sleep(20)) assert.ok(Date.now() < end, `${what}: not in 20 s`);
+  };
   it.facilitator.reply = async (path, _, usual) => {
     if (path === '/settle') {
       settling();
-      await sleep(1_500);
+      await hasLeft;
     }
     return { body: await usual() };
   };
-  const leave = async (lease: string, index: number, until: Promise<unknown>) => {
+  const leave = async (lease: string, index: number, moment: () => Promise<unknown>) => {
     const text = JSON.stringify({ index });
     const path = `/v1/leases/${lease}/ticks`;
     const auth = await signDoorRequest(DOOR, ORIGIN, 'POST', path, text, Date.now());
-    const ac = new AbortController();
-    const call = it.payer.paidFetch(offerOf(), PRICE, undefined, undefined, { tick: () => ({ lease, index }) })(ORIGIN + path, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: text, signal: ac.signal });
+    const call = it.payer.paidFetch(offerOf(), PRICE, undefined, undefined, { tick: () => ({ lease, index }) })(ORIGIN + path, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: text });
     call.catch(() => undefined);
-    await until;
-    ac.abort();
+    await moment();
+    it.hangUp();
     await assert.rejects(call);
   };
-  await leave(LEASE, 1, isSettling);
+  await leave(LEASE, 1, () => isSettling);
   assert.equal(it.record()!.chargedCumulativeAmount, '0');
-  await sleep(2_500);
-  assert.equal(it.record()!.chargedCumulativeAmount, PRICE.toString());
+  settle();
+  await until('the deposit is charged', () => it.record()!.chargedCumulativeAmount === PRICE.toString() && it.record()!.pendingRequest === undefined);
   const fresh = await opened(it);
-  it.town.takes = { start: 1_500 };
-  await leave(fresh, 0, sleep(900));
+  it.town.takes = { start: hasLeftAgain };
+  // It is credited, and its box starts.
+  await leave(fresh, 0, () => until('the tick is credited', () => it.lease(fresh).paidIntervals === 1));
   assert.deepEqual([it.record()!.chargedCumulativeAmount, it.lease(fresh).paidIntervals], [PRICE.toString(), 1]);
-  await sleep(2_000);
-  assert.equal(it.record()!.chargedCumulativeAmount, (2n * PRICE).toString());
+  start();
+  await until('the voucher is charged', () => it.record()!.chargedCumulativeAmount === (2n * PRICE).toString() && it.record()!.pendingRequest === undefined);
   assert.deepEqual(it.deposits, [100_000n]);
-  assert.equal(it.record()!.pendingRequest, undefined);
   assert.equal(await tick(it, 1), null);
   assert.equal(it.record()!.chargedCumulativeAmount, (3n * PRICE).toString());
   assert.deepEqual([it.counted(), it.lease(fresh).paidIntervals], [2, 1]);
