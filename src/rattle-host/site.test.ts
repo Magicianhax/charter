@@ -202,6 +202,25 @@ test('10,000 requests to published files get the answers of the TypeScript host'
   assert.ok(counts[200]! > 3_000 && counts[308]! > 50 && counts[404]! > 500 && counts[405]! > 1_000 && counts[503]! > 50, JSON.stringify(counts));
 });
 
+test('names that are no UTF-8 are read and found as TypeScript does, long ones too', { skip }, async () => {
+  const entry = (h: Parameters<typeof header>[0], data: Buffer): Buffer => Buffer.concat([header({ ...h, size: `${data.length.toString(8).padStart(11, '0')}\0` }), data, Buffer.alloc((512 - (data.length % 512)) % 512)]);
+  const at = (...bytes: number[]): Buffer => Buffer.concat([Buffer.from('charter-public/'), Buffer.from(bytes)]);
+  const long = Buffer.concat([at(), Buffer.alloc(300, 0xff), Buffer.from('.txt')]);
+  const record = Buffer.concat([Buffer.from(`${long.length + 10} path=`), long, Buffer.from('\n')]);
+  // The first two read the same, so the second is served.
+  const tar = Buffer.concat([entry({ name: at(0xff) }, Buffer.from('one')), entry({ name: at(0xfe) }, Buffer.from('two')), entry({ name: at(0xe2, 0x82, 0x2f, 0x61) }, Buffer.from('three')),
+    entry({ name: Buffer.from([0xe9]), prefix: Buffer.from('charter-public/p') }, Buffer.from('four')), entry({ type: 'x' }, record), entry({ name: Buffer.from('short') }, Buffer.from('five')), Buffer.alloc(1024)]);
+  const names = { '\ufffd': 'two', '\ufffd/a': 'three', 'p/\ufffd': 'four', [`${'\ufffd'.repeat(300)}.txt`]: 'five' };
+  assert.deepEqual(texts(await both(tar)), names);
+  const site = parseSite(tar);
+  const targets = [...Object.keys(names).map((it) => `/${it.split('/').map(encodeURIComponent).join('/')}`), '/%ff', '/%fe', '/%EF%BF'];
+  const got = await askHost(targets.map((target) => ({ op: 'W', bytes: Buffer.concat([Buffer.from(`${JSON.stringify(['GET', target, 'files'])}\n`), tar]) })), 60_000);
+  targets.forEach((target, i) => {
+    const [status, headers, body] = JSON.parse(got[i]!.bytes.toString()) as [number, Array<[string, string]>, string];
+    assert.deepEqual({ status, headers: Object.fromEntries(headers), body }, given(site, 'GET', target), target);
+  });
+});
+
 test('a whole site of 20 MiB is served, and one byte more is too big', { skip, timeout: 60_000 }, async (t) => {
   const { call, up, webHost } = await import('./webs.js');
   const { w, port } = await webHost(t, 'ours');

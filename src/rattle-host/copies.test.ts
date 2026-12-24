@@ -173,6 +173,15 @@ test('a read that takes longer than a copy is fresh is one read for all who wait
   assert.equal(town.copies.length, 3);
 });
 
+test('who waited for a read gets what it gave, also when a copy is fresh for no time', { skip, timeout: 60_000 }, async (t) => {
+  const { port, all: [a], publish, w } = await homes(t, 1, times({ fresh: 1 }));
+  w.town.copying = () => sleep(500);
+  publish(a!, { 'index.html': 'one' });
+  const got = await Promise.all(Array.from({ length: 10 }, () => call(port, a!.name)));
+  assert.deepEqual(got.map((it) => it.body), Array.from({ length: 10 }, () => 'one'));
+  assert.equal(w.town.copies.length, 1);
+});
+
 test('a home taken down while its folder is read is not served from it', { skip, timeout: 60_000 }, async (t) => {
   const { port, all: [a], publish, w } = await homes(t, 1, times({ fresh: 500 }));
   publish(a!, { 'index.html': 'one' });
