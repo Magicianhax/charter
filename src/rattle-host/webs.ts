@@ -21,12 +21,13 @@ export interface WebHost {
 /** A paid home that runs. `port` is where its web server is reached on this machine. */
 export interface Up { id: string; homeId: string; name: string; port: number }
 
-export async function webHost(t: TestContext, kind: Kind, args: string[] = [], more: Env = {}, machine?: { socket: string }): Promise<WebHost> {
+/** With no `kind` it is not started. */
+export async function webHost(t: TestContext, kind: Kind | undefined, args: string[] = [], more: Env = {}, machine?: { socket: string }): Promise<WebHost> {
   const port = await freePort();
   const w = await World.make(t, {
     CHARTER_INTERVAL_SECONDS: '3600', CHARTER_MAX_LEASES: '3', CHARTER_MAX_HOMES: '3', CHARTER_HOME_WEB_DOMAIN: DOMAIN, CHARTER_HOME_WEB_LISTEN_PORT: String(port), ...more,
   }, machine);
-  await w.start(kind, args);
+  if (kind) await w.start(kind, args);
   return { w, port };
 }
 

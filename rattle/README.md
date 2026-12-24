@@ -541,7 +541,8 @@ No contract says that the leases are counted rightly, when a lease is due, when 
 - `real-host.test.ts`: a guard that lets a whole host see only its own boxes on a real Docker, on a stand-in, and with `CHARTER_REAL_DOCKER=1` one life of a home on a real Docker through it.
 - `web.test.ts`, `copies.test.ts`, `site.test.ts` and `real-web.test.ts`: under "Web names", below.
 - `soak.ts` is no test: it runs a host for an hour under a load that stays the same, and fails if an answer or a count is wrong. It fails too if the highest memory of the last third is over 10% above
-  the highest of the middle third, or if it is ever above 32 MiB.
+  the highest of the middle third, or if it is ever above 32 MiB. Three of its five homes have a web server and two publish files, and their web names are visited all the while; what the copies
+  of those files may take, 622 KiB, is added to the 32 MiB.
 - `inspect.test.ts` and `docker.test.ts`, only with `CHARTER_REAL_DOCKER=1`: boxes on a real Docker, below. And `disks.test.ts`: homes on real loop devices.
 
 The claim key's file is never opened: `CHARTER_CLAIM_KEY_FILE` has to be set, as for the other host, and is not looked at. The address comes from
