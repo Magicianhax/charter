@@ -374,7 +374,7 @@ host"; every variable is in `docs/env.md`. In short:
    (`node deploy/door/new-claim-key.mjs ~/.config/charter/claim-key`, which needs the build's dependencies),
    the env (`CHARTER_HOST_URL`, `CHARTER_HOST_PAY_TO`, `CHARTER_CLAIM_KEY_FILE`, `CHARTER_DOOR_URL`,
    `CHARTER_HOST_PORT`, and `charter-job-python` in `CHARTER_ALLOW_IMAGES`), then
-   `systemctl --user enable --now charter-host`.
+   `systemctl --user enable --now charter-host`. (Never on a server where the Rattle host runs: "On a switched server".)
 
 What happens next, and where to look:
 
@@ -455,7 +455,8 @@ his `max_packet_amount` raised past one tick. Neither is started; Drew picks.
 ## Changing a price
 
 A host's price is its own env: set `CHARTER_TICK_PRICE` (and `CHARTER_INTERVAL_SECONDS` beside it) and
-restart `charter-host`, after checking no lease is only created, not started ("Lease limit"). The door reads
+restart `charter-host`, after checking no lease is only created, not started ("Lease limit"). If the Rattle host runs on this server, see
+"On a switched server" for how. The door reads
 the new offer within a minute or two; leases already open keep the price they opened with for both renter and
 host, and new leases take the new one. On the host that is the lease's `tickPrice` in `leases.json`, fixed at
 open; a cut reaches open leases, a rise never does (`leaseTickPrice`). The door pays an open lease no more
@@ -1161,7 +1162,7 @@ yes only for a home this host holds and whose address is not off. A home still c
    Caddyfile with both sites. On a host whose Caddy was set up by hand, add the global `on_demand_tls`
    block and the `*.<name>` site from that script to its Caddyfile and reload.
 3. Firewall: `sudo bash deploy/host/charter-home-net.sh` once, for the answer rule.
-4. Env: `CHARTER_HOME_WEB_DOMAIN=<name>`, then restart `charter-host`.
+4. Env: `CHARTER_HOME_WEB_DOMAIN=<name>`, then restart `charter-host`. If the Rattle host runs on this server, see "On a switched server".
 
 A home that was already running keeps its container, which has no web port: it gets one the next time
 its container is made (a new lease, or a restart of the home by the host).
@@ -1176,7 +1177,7 @@ A sleeping home has no container. Its disk and port stay, it holds no home slot,
 Design, prices and failure handling: `docs/superpowers/specs/2026-12-18-sleeping-homes-design.md`.
 
 **Two switches, both off by default.** `CHARTER_HOME_SLEEP_MAX=<n>` in the host's env is how many homes may use sleep
-at once (restart `charter-host`). `CHARTER_DOOR_SLEEP=1` in `door.env` adds the `/sleep` and `/wake` routes and shows
+at once (restart `charter-host`; if the Rattle host runs on this server, see "On a switched server"). `CHARTER_DOOR_SLEEP=1` in `door.env` adds the `/sleep` and `/wake` routes and shows
 `home.sleep` in offers (recreate `charter-door`). Turn the host on first and off last.
 
 **Before raising the number,** count disks. Free space must hold a full disk for every slot and every sleep place,
@@ -1681,6 +1682,8 @@ program well. This is the one setting ahead of the program that does not stop it
 as every service does. Any value but `off`, `shadow` or `on` stops the host.
 
 The undo is the setting: remove it from `~/.config/charter/env`, or set `shadow`, then `systemctl --user restart charter-host`.
+**If the Rattle host runs on this server there is no such undo**, and don't do this: its rule is always on, it refuses to start with `off` or `shadow`, and a restart of `charter-host` changes
+hosts. If its rule is in doubt, the undo is `switch-host.sh ts` ("Switching a server to the Rattle host"). See also "On a switched server".
 
 **The watch (`charter-host-core-watch`, a unit of the host user, installed on both of Charter's hosts).** `CHARTER_CORE_KEY=host-core charter-core-check.sh` reads `$CHARTER_DATA_DIR` (or
 `~/.local/share/charter`) and alerts under `host-core`, `host-core-held` and `host-core-shadow`. Before `CHARTER_CORE_PAID` is set to `shadow` or `on`
@@ -1723,9 +1726,9 @@ Publish only with the owner's yes, and only after the spec links resolve on GitH
 
 ## The shared Rattle base (`rattle/`)
 
-**Nothing runs it yet.** `rattle/` is what Charter's services will need once they are written in Rattle: JSON, SHA-256, an HTTP/1.1
-server and client, and files (`rattle/base/`). `base-check` and `base-serve`, built from it, exist for its tests only. No image and
-no unit has them. `deploy/egress/Caddyfile`, the way out over HTTPS, is not installed anywhere either. `core/` (`charter-core`, above) is
+`rattle/base/` is what a service of Charter needs that is written in Rattle: JSON, SHA-256, an HTTP/1.1 server and client, and files.
+The host in Rattle is built with it ("Switching a server to the Rattle host", below), and `deploy/egress/Caddyfile` is its way out over HTTPS. `base-check` and `base-serve`, built
+from it too, exist for its tests only. No image and no unit has them. `core/` (`charter-core`, above) is
 another program and is in charge. `rattle/README.md` says what Rattle checked, what is only tested, and what a caller has to see to.
 
 **To build**, on the Rattle host only, in 2 minutes to 2 minutes and 20 seconds and at most 9 CPUs: the two commands under "Changing it" in
@@ -1756,7 +1759,7 @@ docker rm -f soak-serve soak
 
 ### Home disks of the host in Rattle
 
-**No server runs it yet**: "Switching a server to the Rattle host", below. The host in Rattle does not use `sudo losetup` or the machine's `mkfs.ext4`. It runs both in containers of the image
+This is about a server where the Rattle host runs ("Switching a server to the Rattle host", below). It does not use `sudo losetup` or the machine's `mkfs.ext4`. It runs both in containers of the image
 `charter-disk`. The name is fixed and is no setting. `install-host.sh images` builds it if it is missing, or from the repo root:
 
 ```sh
@@ -1852,6 +1855,8 @@ bash deploy/host/install-host.sh images # builds charter-disk, and whatever imag
 switch-host.sh check
 ```
 
+`~/.config/charter/ops.env` has to be there too (deploy/host/ops.env.example): without it the watch calls nobody, so `check` refuses.
+
 `check` copies the records, reads the copy with the new host, and says what stands in the way. It stops nothing and leaves no copy. The Rattle host refuses a setting that it does not know, by
 its name. So the settings of the way out go in `~/.config/charter/egress.env` (mode 600) and not in the host's env, and it needs none for the usual door and facilitator.
 The settings of web names are the same for both hosts. Onion homes (`CHARTER_HOME_ONION`) the Rattle host does not have, so a server with those can't switch.
@@ -1864,6 +1869,47 @@ charter-host-rattle check <folder with leases.json, homes.json and x402-channels
 
 It prints how many there are of what, and nothing of whose they are. If `run` would stop at start it says why and exits with 1. With `CHARTER_CLAIM_ADDRESS` set it also compares that with the channel records.
 `charter-host-rattle check` alone reads the settings of its environment.
+
+### Before a switch: Caddy
+
+**Do this first, on each server.** All callers come to the host through Caddy, from one address. The Rattle host takes 128 connections at once, and one is held while a body is still coming. So if Caddy passes
+a request on before it has all of it, a stranger with some 130 slow requests keeps the door out, and no tick can be paid. The TypeScript host has no such number of connections, so this makes nothing worse
+while it runs. No request that works today is refused: both hosts read at most 160 KiB of a body, and the largest that the door sends has about 128 KiB.
+
+As root. In the site of the host's name in `/etc/charter-caddy/Caddyfile`, in place of the line `reverse_proxy 127.0.0.1:7401`:
+
+```
+	request_body {
+		max_size 160KiB
+		read_timeout 30s
+	}
+	reverse_proxy 127.0.0.1:7401 {
+		request_buffers 164KiB
+	}
+```
+
+Write `KiB` and not `KB`, which is less, and keep the buffer larger than the limit. Change nothing in the site of the web names. Make the change in a copy, check that, and write it **into** the file. A new
+file in its place (`mv`, `sed -i`) is not seen in the container, which has the old one mounted:
+
+```sh
+cd /etc/charter-caddy && cp -p Caddyfile Caddyfile.before && cp -p Caddyfile Caddyfile.new
+nano Caddyfile.new && diff Caddyfile Caddyfile.new
+docker run --rm --network none -v "$PWD/Caddyfile.new:/etc/caddy/Caddyfile:ro" caddy:2.10.2 caddy validate --config /etc/caddy/Caddyfile     # "Valid configuration"
+cat Caddyfile.new > Caddyfile && docker exec charter-caddy caddy reload --config /etc/caddy/Caddyfile
+```
+
+A reload drops no request and asks for no new certificate. Then look, as `charter`:
+
+```sh
+curl -s http://127.0.0.1:2019/config/ | jq -c '[.. | objects | {max_size, request_buffers} | select(.max_size or .request_buffers)]'     # 163840 and 167936 are in it
+curl -sS https://<host name>/v1/health     # {"ok":true}
+```
+
+And look at the door after some minutes: `GET /v1/hosts` still says `listed`. To undo it: `cat Caddyfile.before > Caddyfile`, and the same reload. `sudo HOST_NAME=.. HOME_WEB_DOMAIN=.. bash deploy/host/install-host.sh`
+writes these lines too, but it writes the whole file anew and restarts Caddy, so take it only where the file has nothing of its own.
+
+`switch-host.sh check`, and `rattle` before it stops anything, ask Caddy's admin port on 127.0.0.1 for the settings that it runs with, and refuse if these lines are surely missing. If something else is in front
+of the host they say `not checked`, and go on: then see to it yourself. Neither `ts` nor a repair looks at this.
 
 **The switch, and the way back:**
 
@@ -1915,6 +1961,7 @@ Each start of a real host may take some seconds more.
 
 On a server where the switch to the Rattle host was finished, `rattle` only looks, and touches no host: it exits with 0, or with 4 and what is wrong. If the switch was cut off, the next run finishes it, and goes back only at a quiet moment.
 If a check fails on a Rattle host that answers and could not be started again with its settings, it does not go back either, and exits with 4.
+If the Rattle host is well and only its watch does not run, it stays, and the script ends with 4: nobody would be told of the next fault, so start `charter-host-watch` at once.
 It exits with 0 when it is done, 1 when it refused and stopped nothing, 3 when it went back, and 4 when a person has to look now. If it was killed or the connection dropped, run it again, to either side.
 What it said is in `~/.local/state/charter-switch/log`.
 
@@ -1945,6 +1992,61 @@ the list is in `rattle/README.md`, "Web names". And `ls /proc/$(systemctl --user
   and somebody has to look: "Home disks of the host in Rattle", above, has the steps in their order. The renter's paid time runs on meanwhile, so do it at once, and tell the renter.
 - `charter-host x402 claim` still collects by hand, and `systemctl --user stop charter-host-rattle` stops the host and its watch: the collector goes on. `systemctl --user start charter-host-rattle` starts all of them again.
 - A lock on a channel record that a killed program left holds a start up for about a minute. systemd tries again every 5 seconds and does not give up.
+
+### On a switched server
+
+`systemctl --user is-active charter-host-rattle` says `active` there. **Never `restart`, `start` or `enable` `charter-host` on it**, whatever an older part of this page or of another one says: that stops the Rattle host
+and its collector with no look at what is due, and leaves a server without its watch. `npm install -g` alone replaces the program of the collector and of `charter-host x402`, not that of the host.
+
+**A quiet moment** is one with no first tick waited for and no tick due within 5 minutes. A restart takes some seconds without an answer. This has to print 0 (with `CHARTER_DATA_DIR` in the place of the folder, if it is set):
+
+```sh
+jq '(now * 1000 + 300000) as $soon | [.[] | select(.state == "booting" or .state == "awaiting_first_tick" or (.state == "running" and (.paidThrough // 0) < $soon))] | length' ~/.local/share/charter/leases.json
+```
+
+**A setting.** Change `~/.config/charter/env`, look with the program first, and only then restart, as `charter`:
+
+```sh
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+cp -p ~/.config/charter/env ~/.config/charter/env.before
+nano ~/.config/charter/env
+(set -a; . ~/.config/charter/env; set +a; charter-host-rattle check)     # it names a setting that it does not take, and then it would not start
+systemctl --user restart charter-host-rattle                             # at a quiet moment
+switch-host.sh rattle                                                    # only looks. 0: all is well
+```
+
+The collector reads the same file, so after a change of `CHARTER_CLAIM_KEY_FILE`, `CHARTER_CLAIM_ADDRESS` or the data folder also `systemctl --user restart charter-collector`. A setting that only the TypeScript host knows can't stay in the file.
+
+**A new release**, from its checkout, as `charter`:
+
+```sh
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+# 1. Look with the new program at the settings, and at a copy of the records. Nothing is changed. Go on only if both are fine.
+(set -a; . ~/.config/charter/env; set +a
+ it=$(mktemp -d) && cp -a "$CHARTER_DATA_DIR"/{leases.json,homes.json,x402-channels} "$it"/
+ rattle/bin/charter-host check && rattle/bin/charter-host check "$it"; rm -rf "${it:?}")
+# 2. The program of the collector, and of the TypeScript host for a way back.
+npm ci && npm run build && npm install -g --prefix ~/.local .
+# 3. The host, the scripts, the way out and the units. Both programs that run go on as they are.
+cp -p ~/.local/bin/charter-host-rattle ~/.local/bin/charter-host-rattle.before
+install -m 755 rattle/bin/charter-host ~/.local/bin/charter-host-rattle
+install -m 755 deploy/host/switch-host.sh deploy/host/charter-host-watch.sh deploy/ops/charter-alert.sh ~/.local/bin/
+diff ~/.config/charter/egress.Caddyfile deploy/egress/Caddyfile
+install -m 644 deploy/egress/Caddyfile ~/.config/charter/egress.Caddyfile
+for it in host host-rattle collector egress host-watch; do diff ~/.config/systemd/user/charter-$it.service deploy/host/charter-$it.service; done     # what this server has of its own stays
+install -m 644 deploy/host/charter-{host,host-rattle,collector,egress,host-watch}.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+bash deploy/host/install-host.sh images
+# 4. At a quiet moment. The watch is started again with the host.
+systemctl --user restart charter-host-rattle
+systemctl --user restart charter-collector        # not within a minute of the one on another server
+switch-host.sh rattle                             # only looks. 0: all is well
+```
+
+If the unit or the Caddyfile of the way out changed, `systemctl --user restart charter-egress` just before the host. If the new host is not well: `install -m 755 ~/.local/bin/charter-host-rattle.before ~/.local/bin/charter-host-rattle` and
+restart it again, or `switch-host.sh ts`.
+
+**To bring homes back from a new image** (docs/deploy-home-supervision.md), restart `charter-host-rattle` where it says `charter-host`.
 
 ### The watch on the Rattle host
 
@@ -2046,7 +2148,7 @@ know its images.
    --prefix ~/.local .`. As root: the image commands above, both checks included.
 4. In `/home/charter/.config/charter/env`: set `CHARTER_TICK_PRICE`, and `CHARTER_DOOR_URL=https://charterhome.dev`. Read it back
    with `set -a; . ~/.config/charter/env; set +a; charter-host offer --print`.
-5. As `charter`, with `XDG_RUNTIME_DIR=/run/user/$(id -u)`: `systemctl --user enable --now charter-host`. **This registers it.** The
+5. As `charter`, with `XDG_RUNTIME_DIR=/run/user/$(id -u)`: `systemctl --user enable --now charter-host`. **This registers it.** (Not once the Rattle host runs there: "On a switched server".) The
    door probes within 10 minutes and pays one hour at the price. `GET https://charterhome.dev/v1/hosts` must say `listed`. If
    it says `probing`, read the door's log for the reason.
 6. First paid check, from Drew's own test wallet: a Rattle job with a true claim (`proved`), the same crate with a false one
@@ -2061,7 +2163,7 @@ back when its next probe passes. Raising that limit raises it for every host, so
 
 1. Out of the offers at once: remove `CHARTER_LARGE_HOSTS` from `door.env` and recreate `charter-door`. Its price is then
    over the ordinary maximum, so nobody can open on it, while a lease that is running keeps its price and is still paid.
-2. When `leases.json` on the server has nothing running, as `charter`: `systemctl --user disable --now charter-host`, and set
+2. When `leases.json` on the server has nothing running, as `charter`: `systemctl --user disable --now charter-host` (if the Rattle host runs there, `charter-host-rattle`, and `systemctl --user stop charter-collector` once all is collected), and set
    `CHARTER_DOOR_URL` back to `https://door-not-set.invalid`.
 3. Stopping the host first is worse: the door shows its last offer for up to 10 minutes, and a renter's home cannot be paid for.
 4. Do not use `charter-door hosts drop` unless it is for good: a dropped host cannot register again under that URL.
