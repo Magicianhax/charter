@@ -531,6 +531,38 @@ test('a reservation that can\'t be cleared: no 2xx, a line in the log, and it is
   }));
 });
 
+test('a deposit that is settled, and whose reservation can\'t be ended: the channel is busy until it is, and not short of money', { skip, timeout: 60_000 }, async (t) => {
+  await Promise.all([true, false].map(async (isFirst) => {
+    const it = await ourTill(t);
+    const first = isFirst ? 0 : 9;
+    for (let n = 0; n < first; n++) assert.equal(await tick(it, n), null);
+    const was = BigInt(it.record()?.chargedCumulativeAmount ?? 0);
+    it.facilitator.reply = async (path, _, usual) => {
+      const said = await usual();
+      // As a collector that dies leaves it: neither the charge nor the end of the reservation gets the lock.
+      if (path === '/settle') writeFileSync(lockFile(it), '');
+      return { body: said };
+    };
+    assert.match((await tick(it, first)) ?? 'paid', /^HostError/);
+    assert.equal(it.said.at(-1)!.status, 500);
+    assert.ok(it.record()!.pendingRequest);
+    it.facilitator.reply = undefined;
+    it.facilitator.calls.length = 0;
+    // The door sees its deposit on the chain and pays with a voucher alone. The record still has the balance from before it.
+    assert.match((await tick(it, first)) ?? 'paid', /^HostError/);
+    assert.equal(required(it.said.at(-1)!).error, 'invalid_batch_settlement_evm_channel_busy');
+    rmSync(lockFile(it));
+    for (let n = 0; n < 80 && it.record()!.pendingRequest; n++) await sleep(100);
+    assert.equal(await tick(it, first), null);
+    assert.deepEqual(paths(it), ['/verify']);
+    assert.equal(it.record()!.chargedCumulativeAmount, (was + PRICE).toString());
+    assert.equal(await it.payer.charged(CHANNEL.salt.slice(2)), was + PRICE);
+    assert.equal(it.api.spent(), BigInt(first + 1) * PRICE);
+    assert.equal(it.deposits.length, isFirst ? 1 : 2);
+    assert.deepEqual(it.leases.log(LEASE).slice(first), [`credit ${first}`, `back ${first}`, `credit ${first}`]);
+  }));
+});
+
 test('no lock on a record is held while the facilitator is asked', { skip }, async (t) => {
   const it = await ourTill(t);
   const storage = new FileChannelStorage({ directory: join(it.dataDir, 'x402-channels') });

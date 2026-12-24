@@ -122,7 +122,7 @@ test(`the host and the collector share the records: ${TICKS} ticks on ${CHANNELS
             unanswered++;
             break;
           }
-          assert.equal(error, 'invalid_batch_settlement_evm_channel_busy', at);
+          assert.equal(error, 'invalid_batch_settlement_evm_channel_busy', `${at}: ${readFileSync(recordFile(data, id), 'utf8')} with ${balance()} on the chain, now ${Date.now()}`);
         } else assert.ok(said === undefined || said.status === 500, `${at}: ${said?.status} ${said?.body}`);
         // A 500 says that nothing was charged. No answer says nothing.
         if (said === undefined) isOpen = true;

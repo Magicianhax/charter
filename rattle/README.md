@@ -672,6 +672,7 @@ that these steps are done, or in this order. It differs from the TypeScript host
 | A settlement with a transaction of over 120 characters | Passed on | Charged, and the door is told of none | The same |
 | Both `payment-signature` and `x-payment` | The facilitator may be asked, and the channel is reserved, before the 403 | 403 at once | `a payment header that comes twice` |
 | A refund | Sent to the facilitator (`/verify` and `/settle`), and no tick | 402, as for no payment, and nobody is asked | `a refund on the tick route changes nothing` |
+| A voucher over the balance on record, while the channel is reserved | 402 `..exceeds_balance` | 402 `..channel_busy`, since what is reserved may be a deposit that the balance does not have yet | `a deposit that is settled, and whose reservation can't be ended` |
 | A reservation that can't be ended | Waits for the lock without end | Tries for 5 minutes | `a reservation that can't be cleared` |
 
 ### The collector

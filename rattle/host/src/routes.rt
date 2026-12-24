@@ -148,6 +148,8 @@ fn hold(c: &Config, place: &Place, terms: &Terms, request: &Request, payment: &P
                     return Err(internal());
                 }
             },
+            // A reserved record has the balance from before what it is reserved for, and that may be a deposit which is on the chain by now.
+            Err(Refusal::Balance) if is_reserved(record.as_ref(), now) => return Err(wanted(request, BUSY, requirements(terms))),
             Err(refusal) => return Err(refused(request, terms, refusal, &id, record.as_ref())),
         }
         // The question may have taken long.
@@ -168,6 +170,16 @@ fn hold(c: &Config, place: &Place, terms: &Terms, request: &Request, payment: &P
     }
     failed(&id, "its record kept changing");
     Err(internal())
+}
+
+fn is_reserved(record: Option<&Record>, now: u64) -> bool {
+    match record {
+        Some(it) => match &it.pending {
+            Some(pending) => pending.expires_at > now,
+            None => false,
+        },
+        None => false,
+    }
 }
 
 /// Puts a deposit on the chain, if the payment is one, and charges what was reserved. The error says why nothing is charged. A deposit
