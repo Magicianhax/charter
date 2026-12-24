@@ -207,7 +207,7 @@ untouched() { if [ "$(starts)" = 0 ] && ! grep -q '^stop charter-host\.service' 
 #   P  ends once, then answers       C  ends at once, each time              H  runs and never answers. Its stop takes the 90 s of systemd
 # And of a host that is on at the start:  h  as H, and once it is started again as W.
 # Left out, since they can't be: both hosts on (Conflicts=); a Rattle host that is starting (L K P) with a setting that it refuses, as it ends at once (C). It
-# may run on (W Xh Xd H h) if the setting came later. A host that was on with "another offer" is W: only two offers can differ.
+# may run on (W Xh Xd H h) if the setting came later. The same of a TypeScript host whose key can't be read (`key`), which breaks `charter-host claim-address` too. A host that was on with "another offer" is W: only two offers can differ.
 # A switch that was finished and none before look the same to the script, so there are two: cut off half way, or not.
 
 TB="$SCRATCH/table"; mkdir "$TB"
@@ -302,7 +302,8 @@ cases() {
     done; done
   }
   again() { if [ $1 = h ]; then echo W; else echo $1; fi; }
-  for settings in fine image refused; do
+  for settings in fine image refused key; do
+    [ $settings != key ] || ts_next=C
     for t in $ts_next; do
       if [ -n "$all" ]; then next="W Xh Xd Xo L K P C H"; else next="W ${kinds[$((k % 3))]} L K P C H"; fi
       [ "$settings" != refused ] || next=C
@@ -311,7 +312,8 @@ cases() {
     for t in W L P C H h; do
       if [ -n "$all" ]; then next="W Xh Xd Xo L K P C H"; else next="W ${kinds[$((k % 3))]} L K P C H"; fi
       [ "$settings" != refused ] || next=C
-      for r in $next; do on=ts; ts="$t $(again $t)"; rt="- $r"; row; done
+      if [ $settings = key ]; then case $t in L|P|h) continue ;; esac; fi
+      for r in $next; do on=ts; ts="$t $(again $t)"; [ $settings != key ] || ts="$t C"; rt="- $r"; row; done
     done
     for t in $ts_next; do
       was_next="W ${was[$((k % 2))]} L K P C H h"; [ -z "$all" ] || was_next="W Xh Xd L K P C H h"
@@ -341,14 +343,18 @@ one_case() { # <a line of cases>
   out="$(BASH_ENV="$TB/world.sh" SWITCH_POLL=$LOOKS timeout 60 bash "$SCRIPT" $cmd $flag 2>&1)"; rc=$?
   # What there is now.
   local w_on w_does w_since w_count w_clk w_ends w_begun w_is w_ans; w_look
-  read -r none < "$T/none"; sec=$w_clk; last="${out##*$'\n'}"; starts=$(wc -l < "$T/starts"); up=""; case "$on$now" in *W|*X?) up=1 ;; esac
+  read -r none < "$T/none"; sec=$w_clk; last="$(grep -v 'a boot now starts' <<<"$out" | tail -1)"; starts=$(wc -l < "$T/starts"); up=""; case "$on$now" in *W|*X?) up=1 ;; esac
   miss() { bad+=" [$1]"; }
   # What it found: a host that answered at once, or one that did in the end with nothing done to it.
   local came=""; case "$on$now" in *L|*K|*P) came=1 ;; esac
   # Which hosts can answer: the one that is on, if it is left to itself, and each if it is started.
   can0=""; case "$on$now" in *W|*X?|*L|*K|*P) can0=1 ;; esac; can1=""; case "$ts1" in C|H) ;; *) can1=1 ;; esac; case "$rt1" in C|H) ;; *) can1=1 ;; esac
-  # Nobody can know this: the Rattle host runs on with a setting that it would refuse, `ts` is asked for, and only once it is started does the TypeScript host turn out broken.
-  local doomed=""; [ "$want $on $settings" != "ts rattle refused" ] || [ -n "$can1" ] || [ -z "$up" ] || doomed=1
+  # The Rattle host runs on with a setting that it would refuse, so there is no way back to it. `ts` does not stop it then, and `ts --now` says so first.
+  local doomed=""
+  if [ "$want $on $settings" = "ts rattle refused" ] && [ -n "$up" ]; then
+    if [ -z "$flag" ]; then [ "$rc" = 1 ] && grep -q 'CHARTER_HOME_WEB_DOMAIN.*--now' <<<"$last" || miss "no way back, and ts is not refused for that"
+    else [ -n "$can1" ] || doomed=1; grep -q 'WARNING.*CHARTER_HOME_WEB_DOMAIN' <<<"$out" || miss "no way back, and no warning before the stop"; fi
+  fi
   [ -z "$up" ] || [ -n "$w_ans" ] || [ -n "$doomed" ] || miss "a host that answered was given up for one that does not"
   [ -z "$can0$can1" ] || [ -n "$w_ans" ] || [ -n "$up" ] || miss "a host can answer, and none does"
   it=""; [ ! -s "$T/enabled-ts" ] || it+=ts; [ ! -s "$T/enabled-rattle" ] || it+=rattle
@@ -357,19 +363,19 @@ one_case() { # <a line of cases>
     0) [ "$w_on" = $want ] && [ -n "$w_ans" ] || miss "0, and the host asked for does not answer"; case "$w_does" in Xh|Xd) miss "0, with a home down or no door" ;; esac ;;
     1) [ -n "$up$came" ] && [ "$starts" = 0 ] && [ -n "$w_ans" ] || miss "1, and a host was stopped or none answered" ;;
     3) { [ -n "$up$came" ] || [ $cut$on = cutrattle ]; } && [ -n "$w_ans" ] && [ "$w_on" != $want ] || miss "3, and it did not go back to a host that answers" ;;
-    4) ;; *) miss "exit $rc" ;;
+    4) it="$(true_reason)"; grep -qE "$it" <<<"$last" || miss "4, and the last words give no reason that is true: $it" ;;
+    *) miss "exit $rc" ;;
   esac
   # 0 if all is well at the end. With a missing image it is not, and not if a switch that was cut off could not go back.
   if [ "$rc" != 0 ] && [ "$w_on" = $want ] && [ -n "$w_ans" ] && [ "$settings" = fine ] && [ $cut$on != cutrattle ]; then case "$w_does" in Xh|Xd|Xo) ;; *) miss "$rc, and all is well" ;; esac; fi
   # A switch from a host that is well, which can't be done since this can be known, is refused.
-  [ "$want $on $now $settings" != "rattle ts W refused" ] && [ "$want $on $now $settings" != "rattle ts W image" ] || [ "$rc" = 1 ] || miss "$rc, and not refused"
+  [ "$want $on $now $settings" != "rattle ts W refused" ] && [ "$want $on $now $settings" != "rattle ts W image" ] && [ "$want $on $now $settings" != "rattle ts W key" ] || [ "$rc" = 1 ] || miss "$rc, and not refused"
   if [ "$w_on" = ts ]; then name="the TypeScript host\|charter-host.service"; else name="the Rattle host\|charter-host-rattle.service"; fi
   [ "$rc" = 1 ] || grep -qi "$name" <<<"$last" || miss "the last words do not name the host that is on"
   [ -n "$w_ans" ] || grep -q 'NO HOST ANSWERS' <<<"$last" || miss "none answers, and the last words do not say so"
-  # The reason, where the end is not what was asked for, and it is not the look at a host that ran and runs.
-  if [ $settings != fine ] && [ "$rc" != 0 ] && { [ -z "$w_ans" ] || [ $want = rattle ]; } && ! { [ "$on" = rattle ] && [ "$starts" = 0 ] && [ -n "$up" ]; }; then
-    if [ $settings = refused ]; then it=CHARTER_HOME_WEB_DOMAIN; else it="no image charter-home"; fi
-    grep -q "$it" <<<"$out" || miss "it does not say: $it"
+  # What is known to be missing, where the end is not what was asked for: if the Rattle host was asked for, or is the one that is on, or none is. Not at a look at one that ran and runs.
+  if [ $settings != fine ] && [ "$rc" != 0 ] && [ "$want $w_on $w_ans" != "ts ts 1" ] && ! { [ "$on" = rattle ] && [ "$starts" = 0 ] && [ -n "$up" ]; }; then
+    grep -q "$(lack)" <<<"$out" || miss "it does not say: $(lack)"
   fi
   [ "$on$now" != "${want}C" ] || [ "$w_on" = $want ] || [ "$rc" = 1 ] || grep -q 'ended [0-9]* times' <<<"$out" || miss "it does not say that the host asked for ended again and again"
   for it in "$STATE"/backup-*; do [ ! -e "$it" ] || grep -q "${it##*/}" "$STATE/log" || miss "a copy that is not named"; done
@@ -379,6 +385,26 @@ one_case() { # <a line of cases>
   [ "$none" -le "$bound" ] || miss "$none s without an answer, over $bound: $kind"
   echo "$none $sec $bound $kind" >> "$T/times"
   if [ -n "$bad" ]; then echo "case $1:$bad" >> "$T/bad"; { echo "== $1:$bad"; echo "exit $rc, $none s of $sec without an answer, on: $w_on $w_does, enabled ts:$(cat "$T/enabled-ts") rattle:$(cat "$T/enabled-rattle"), starts: $(tr '\n' ' ' < "$T/starts")"; echo "$out"; } >> "$T/outs"; fi
+}
+
+lack() { case $settings in refused) echo CHARTER_HOME_WEB_DOMAIN ;; image) echo "no image charter-home" ;; key) echo "claim-address gives no address" ;; esac; }
+# What may be said for a 4, as a pattern: what is wrong in this case with the host that was asked for, or that is on. One that matches nothing if nothing is.
+true_reason() {
+  local of="" does
+  # A host that is not on is one that was tried, or found.
+  if [ $want = ts ]; then of="$ts0 $ts1"; else of="$rt0 $rt1"; fi
+  # The one asked for is on and answers: only what is wrong with it now, or why a switch that was cut off could not go back.
+  if [ "$w_on" = $want ] && [ -n "$w_ans" ]; then of=$w_does; [ $cut$on$want != cutrattlerattle ] || [ "$starts" = 0 ] || of+=" $rt0 $ts1"; fi
+  local re="nothing is wrong"
+  for does in $of; do case $does in
+    Xh) re+="|leases are not up" ;; Xd) re+="|does not know its door" ;;
+    # The offers of two hosts can differ only where two are compared.
+    W|Xo) if [ -n "$up" ] && [ "$does$ts1$rt1" != WWW ] && [[ "$ts1$rt1" == *Xo* ]]; then re+="|its offer is not"; fi ;;
+    C) re+="|ended [0-9]+ times" ;; H|h) re+="|does not answer after" ;;
+  esac; done
+  if [ $settings != fine ] && { [ $want = rattle ] || [ "$w_on" = rattle ]; } && [ "$starts" != 0 ]; then re+="|$(lack)"; fi
+  [ $cut$on$settings$want != cutrattlerefusedrattle ] || re+="|$(lack)"
+  echo "$re"
 }
 
 # The bound for a case, and its kind. It goes by which host is tried first, as docs/ops.md says, and what the two do.
@@ -407,7 +433,7 @@ worker() { # <which> <of how many>: its own server, for each case anew
   . "$TB/world.sh"; unset -f sleep date systemctl curl jq journalctl docker systemd-run
   printf 'CHARTER_DATA_DIR=%s\nCHARTER_HOST_PORT=7401\nCHARTER_ALLOW_IMAGES=charter-job-python,charter-home\nCHARTER_MAX_HOMES=2\nCHARTER_CLAIM_ADDRESS=0xAbCd\n' "$HOME/data" > "$T/env"
   echo "[{\"id\":\"$A\",\"state\":\"running\",\"homeId\":\"h1\",\"paidThrough\":$(( (T0 + 100000) * 1000 ))}]" > "$HOME/data/leases.json"
-  cp "$TB/charter-host-rattle" "$TB/charter-host" "$HOME/.local/bin/"
+  cp "$TB/charter-host-rattle" "$HOME/.local/bin/"; printf '#!/bin/bash\n[ "$SETTINGS" != key ] || exit 1\necho 0xABCD\n' > "$HOME/.local/bin/charter-host"; chmod +x "$HOME/.local/bin/charter-host"
   while read -r line; do n=$((n + 1)); [ $((n % $2)) = "$1" ] || continue; one_case "$line"; done < "$TB/cases"
 }
 table() {
@@ -572,6 +598,21 @@ fresh; touch "$T/broken/health-ts"; rm "$T/images/charter-home"; run ts; expect 
 # What the Rattle host can run without is no reason to have no host.
 fresh; rm "$T/on/charter-host" "$T/show/charter-host"; touch "$T/broken/charter-host"; run rattle; expect 'nothing answers, and the TypeScript host is not installed: rattle' 4 'the Rattle host answers, and stays, but charter-host.service is not installed' "$RT_ON" "$RT_EN"
 fresh; sed -i 's/Reload=no/Reload=yes/' "$T/show/charter-host-rattle"; touch "$T/broken/health-ts"; run ts; expect 'nothing answers, and systemd has not read the units again: ts' 4 'the Rattle host answers, and stays, but .*daemon-reload' "$RT_ON" "$RT_EN"
+# The program of the TypeScript host, or its key, is broken: that breaks `claim-address` as well, and the Rattle host reads neither.
+no_key() { printf '#!/bin/bash\nexit 1\n' > "$H/.local/bin/charter-host"; touch "$T/broken/charter-host"; }
+for how in '' --now; do fresh; run rattle; no_key; run ts $how; expect "ts $how: the TypeScript host's program is broken, and the Rattle host comes back" 4 'the Rattle host runs again, but charter-host claim-address gives no address' "$RT_ON" "$RT_EN"; done
+fresh; no_key; rm "$T/on/charter-host"; run ts; expect "nothing answers, and the TypeScript host's program is broken: ts" 4 'the Rattle host answers, and stays, but charter-host claim-address' "$RT_ON" "$RT_EN"
+fresh; no_key; rm "$T/on/charter-host"; run rattle; expect "nothing answers, and the TypeScript host's program is broken: rattle" 4 'the Rattle host answers, and stays, but charter-host claim-address' "$RT_ON" "$RT_EN"
+fresh; printf '#!/bin/bash\nexit 1\n' > "$H/.local/bin/charter-host"; refuse "a planned rattle, and the TypeScript host's program is broken" 'claim-address gives no address'
+dead_ts() { touch "$T/broken/charter-host"; rm "$T/on/charter-host"; }
+fresh; dead_ts; sed -i 's/^CHARTER_CLAIM_ADDRESS=.*/CHARTER_CLAIM_ADDRESS=0x9999/' "$ENVF"; run rattle; expect "nothing answers, and the claim address is not the key's, which the Rattle host does not look at" 4 'the Rattle host answers, and stays, but CHARTER_CLAIM_ADDRESS is not' "$RT_ON" "$RT_EN"
+fresh; dead_ts; unit charter-host-rattle ''; run rattle; expect 'nothing answers, and the unit of the Rattle host has no Conflicts=: the other is stopped first' 4 'the Rattle host answers, and stays, but .*Conflicts=' "$RT_ON" "$RT_EN"
+if grep -q '^stop charter-host.service' "$T/calls"; then pass 'and it was'; else fail 'and it was' "$(cat "$T/calls")"; fi
+fresh; dead_ts; printf '#!/bin/bash\necho "Failed to start transient service unit" >&2; exit 1\n' > "$H/.local/bin/charter-host-rattle"; run rattle; expect 'nothing answers, and the settings could not be looked at, which says nothing of them' 4 'the Rattle host answers, and stays, but .*check did not run' "$RT_ON" "$RT_EN"
+fresh; dead_ts; echo '{' > "$DATA/leases.json"; run rattle; expect 'nothing answers, and the Rattle host ends on the records: it is not tried' 4 "NO HOST ANSWERS.*can't read leases.json" 'charter-host-core-watch' "$TS_EN"
+# No way back to a Rattle host that would refuse its settings now.
+fresh; run rattle; echo 'CHARTER_HOME_WEB_DOMAIN=s3cret-value' >> "$ENVF"; run ts; expect 'ts: the Rattle host could not be started again' 1 'CHARTER_HOME_WEB_DOMAIN.*--now' "$RT_ON" "$RT_EN"
+run ts --now; expect 'and with --now it goes on, and says so before' 0 'WARNING.*CHARTER_HOME_WEB_DOMAIN' "$TS_ON" "$TS_EN"
 # And a copy can't be made: it is there to be read, and the hosts do not need it.
 fresh; rm "$T/on/charter-host"; mkdir -p "$STATE"; chmod 000 "$DATA/homes.json"; run rattle; expect "nothing answers, and the records can't be copied: rattle brings the TypeScript host" 4 "the TypeScript host answers, and stays.*can't be copied" "$TS_ON" "$TS_EN"
 
