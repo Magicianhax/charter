@@ -1,0 +1,31 @@
+# systemd --user unit for the Rattle host (rattle/host), as the host user. It takes the place of charter-host.service, on the same env
+# file and the same data folder. Do not enable or start it by hand the first time: switch-host.sh does, once it has looked at everything
+# (docs/ops.md, "Switching a server to the Rattle host"). Never run the program by hand on the data folder: the lock is in the unit.
+# Install: cp rattle/bin/charter-host ~/.local/bin/charter-host-rattle (mode 755), cp this and charter-collector.service,
+# charter-egress.service, charter-host-watch.service and charter-host.service to ~/.config/systemd/user/, then systemctl --user daemon-reload
+[Unit]
+Description=Charter host in Rattle: compute leases paid by the door over x402 on Base
+# A start of this one stops the TypeScript host first, and one of that stops this: Conflicts= with After= is one step for systemd, in that order.
+Conflicts=charter-host.service
+After=charter-host.service charter-egress.service
+# Wanted and not required: the host goes on without them, and the watch says which is down.
+Wants=charter-egress.service charter-collector.service charter-host-watch.service
+# Tries for as long as it takes: a lock on a channel record that a killed program left holds a start up for a minute.
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=%h/.config/charter/env
+# Up to 120 s for Docker, as in charter-host.service. The host itself needs no program but this one.
+TimeoutStartSec=150
+ExecStartPre=/bin/sh -c 'for i in $$(seq 1 60); do [ -S /var/run/docker.sock ] && docker info >/dev/null 2>&1 && exit 0; sleep 2; done; exit 1'
+ExecStartPre=/bin/mkdir -p -m 0700 ${CHARTER_DATA_DIR}
+# The same lock as charter-host.service, on the data folder, before the program does anything: at its start a host removes boxes and ends
+# reservations. A second host there ends at once with 75, and systemd tries it again. `flock` becomes the host (-F), so the lock goes with it.
+ExecStart=/usr/bin/flock --verbose --no-fork --nonblock --conflict-exit-code 75 ${CHARTER_DATA_DIR}/host.lock %h/.local/bin/charter-host-rattle run
+# A connection is a file, and so is each call to Docker. Node raises its own limit from the usual 1024, and this program can't.
+LimitNOFILE=4096
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

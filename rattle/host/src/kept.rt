@@ -1,0 +1,126 @@
+//! The record of a home, and how long its disk is kept: the rules of src/host/homes.ts and src/host/loop.ts that need no disk.
+
+use crate::base::json::Json;
+use crate::lease::{Lease, is_live};
+
+/// How long the disk of a closed home is kept, and that of one that has paid for less than `LONG_STAY_MS` in all.
+const KEPT_MS: u64 = 604800000;
+const KEPT_SHORT_MS: u64 = 86400000;
+const LONG_STAY_MS: u64 = 86400000;
+
+/// `HomeRecord` of src/host/homes.ts. What this host does not know of a record is in `other`.
+#[derive(Drop, Clone)]
+pub struct HomeRecord {
+    pub home_id: String,
+    pub port: u16,
+    pub created_at: u64,
+    pub paid_once: bool,
+    pub last_closed_at: Option<u64>,
+    /// Its disk may be kept for the shorter time. A home from before there was one was promised the longer.
+    pub short_hold: bool,
+    /// The paid time of all its leases, when the last one closed.
+    pub paid_ms: Option<u64>,
+    /// Its box runs as root, and more folders than its home are on the disk (`layout: 2`).
+    pub is_root: bool,
+    /// Of a root home: the images whose system folders are on the disk.
+    pub sys: Option<Vec<String>>,
+    /// Its removal has begun, and its disk may be gone: `last_closed_at` of that moment, or 0. See `is_removal_begun`.
+    pub removing: Option<u64>,
+    pub other: Vec<(String, Json)>,
+}
+
+/// How long a paid home's disk is kept after its last lease closed. One whose paid time is not known gets the longer.
+pub fn retention_ms_of(home: &HomeRecord) -> u64 {
+    match home.paid_ms {
+        Some(paid) if home.short_hold && paid < LONG_STAY_MS => KEPT_SHORT_MS,
+        _ => KEPT_MS,
+    }
+}
+
+/// Whether the home and its disk may be removed. `is_held` is whether a live lease has it (`slots::is_home_held`), and then they may
+/// not. One that never paid goes at once.
+pub fn is_sweep_due(home: &HomeRecord, is_held: bool, now: u64) -> bool {
+    if is_held {
+        return false;
+    }
+    if !home.paid_once {
+        return true;
+    }
+    match home.last_closed_at {
+        Some(at) => at.saturating_add(retention_ms_of(home)) <= now,
+        None => false,
+    }
+}
+
+/// Whether a removal of this home was cut off, so that its disk may be missing rightly. A home that was closed again since then has another
+/// `last_closed_at`: the other host does not know the mark, and leaves it in the record of a home that it opens.
+pub fn is_removal_begun(home: &HomeRecord) -> bool {
+    home.removing == Some(home.last_closed_at.unwrap_or(0))
+}
+
+/// Whether a home holds what a renter paid for: its record says so, or a live lease on it has a paid interval. The record says it only once
+/// the first paid lease has closed. A closed lease alone says nothing, since leases stay when a home is removed.
+pub fn was_paid(home: Option<&HomeRecord>, leases: &[Lease], home_id: &str) -> bool {
+    if let Some(home) = home {
+        if home.paid_once {
+            return true;
+        }
+    }
+    for l in leases {
+        if let Some(id) = &l.home_id {
+            if id.as_str() == home_id && is_live(l) && l.paid_intervals > 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether any home on this host was paid for, as `was_paid` says.
+pub fn is_any_paid(homes: &[HomeRecord], leases: &[Lease]) -> bool {
+    for home in homes {
+        if home.paid_once {
+            return true;
+        }
+    }
+    for l in leases {
+        if l.home_id.is_some() && is_live(l) && l.paid_intervals > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Writes down that a paid home closed, before its lease is closed: a sweep then never sees a paid home that looks unpaid. The paid
+/// time is summed from its leases, so a close that is marked twice is counted once. It never gets less than the record has: an operator
+/// may have taken old leases out of the file. False if there is no record of the home.
+pub fn mark_paid_closed(homes: &mut Vec<HomeRecord>, leases: &[Lease], home_id: &str, interval: u64, now: u64) -> bool {
+    for home in homes.as_mut_slice() {
+        if home.home_id.as_str() == home_id {
+            if !home.paid_once || home.last_closed_at != Some(now) {
+                home.paid_once = true;
+                home.last_closed_at = Some(now);
+                let sum = intervals_of(leases, home_id).saturating_mul(interval);
+                home.paid_ms = Some(match home.paid_ms {
+                    Some(before) if before > sum => before,
+                    _ => sum,
+                });
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// The paid intervals of all leases of a home.
+fn intervals_of(leases: &[Lease], home_id: &str) -> u64 {
+    let mut sum: u64 = 0;
+    for l in leases {
+        if let Some(id) = &l.home_id {
+            if id.as_str() == home_id {
+                sum = sum.saturating_add(l.paid_intervals);
+            }
+        }
+    }
+    sum
+}

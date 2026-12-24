@@ -1,0 +1,300 @@
+//! A lease, and the rules of its life: src/lease.ts, function for function, for those that the host uses. Nothing here opens a
+//! file, reads a clock or talks to Docker: a time is given, in milliseconds since 1970, and so is everything else.
+//!
+//! A rule of TypeScript gives a new lease, and one here changes the lease that it is given. A sum that would pass 2^64 - 1 stops
+//! there, and a record with a number over 2^53 - 1 is never written (shapes.rt), so such a change is dropped as a whole.
+
+use crate::Credited;
+use crate::base::json::Json;
+use crate::config::{HOME_IMAGES, LARGEST};
+use crate::paid;
+use crate::sleep::{Sleep, hours_per_paid_hour};
+
+/// How long past the paid time a later tick may be late.
+pub const GRACE_MS: u64 = 10000;
+
+/// How long after its box was made a lease waits for its first tick.
+pub const FIRST_TICK_GRACE_MS: u64 = 90000;
+
+#[derive(Clone, Copy)]
+pub enum State {
+    Booting,
+    AwaitingFirstTick,
+    Running,
+    Done,
+    Closed,
+}
+
+#[derive(Clone, Copy)]
+pub enum CloseReason {
+    BootFailed,
+    MissedTick,
+    MaxIntervals,
+    HostRestart,
+    Busy,
+    HomeInUse,
+}
+
+/// `Lease` of src/types.ts. What this host does not know of a record is in `other`, here and in each part of it, and is written
+/// again as it came. `landing` is there too, since no host reads it.
+#[derive(Drop, Clone)]
+pub struct Lease {
+    pub id: String,
+    pub offer_id: String,
+    pub job: Job,
+    pub state: State,
+    pub created_at: u64,
+    /// When its box was made.
+    pub booted_at: Option<u64>,
+    /// When its box was started, once its first tick was paid.
+    pub started_at: Option<u64>,
+    pub paid_intervals: u64,
+    /// When the paid time runs out.
+    pub paid_through: Option<u64>,
+    /// The price of a tick, fixed when it was opened. It is text in the record, and any text is kept.
+    pub tick_price: Option<String>,
+    pub closed_reason: Option<CloseReason>,
+    pub output_parts: Option<u64>,
+    /// Of a home.
+    pub home_id: Option<String>,
+    pub restarts: Option<u64>,
+    pub access: Access,
+    pub sleep: Option<Sleep>,
+    pub other: Vec<(String, Json)>,
+}
+
+#[derive(Drop, Clone)]
+pub struct Job {
+    pub image: String,
+    /// By name. If a name is there twice the last one counts, as in JavaScript: look one up with `arg`.
+    pub args: Vec<(String, String)>,
+    pub other: Vec<(String, Json)>,
+}
+
+/// Where a renter reaches its home. The record may say null, which is what a new home has, or nothing at all.
+#[derive(Drop, Clone)]
+pub enum Access {
+    Unsaid,
+    Unknown,
+    At(HomeAccess),
+}
+
+#[derive(Drop, Clone)]
+pub struct HomeAccess {
+    pub ssh: Door,
+    pub onion: Option<Door>,
+    pub http: Option<Web>,
+    pub other: Vec<(String, Json)>,
+}
+
+/// Where SSH answers.
+#[derive(Drop, Clone)]
+pub struct Door {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub other: Vec<(String, Json)>,
+}
+
+/// The public address of a home's web server.
+#[derive(Drop, Clone)]
+pub struct Web {
+    pub url: String,
+    /// In the home.
+    pub port: u16,
+    /// The host serves the home's published files itself.
+    pub is_static: bool,
+    pub other: Vec<(String, Json)>,
+}
+
+/// What a tick did.
+#[derive(Clone, Copy)]
+pub enum Tick {
+    /// It added an interval.
+    Added,
+    /// It was counted before, and changed nothing.
+    Counted,
+}
+
+/// Why a tick is refused. It then changed nothing.
+#[derive(Clone, Copy)]
+pub enum Refused {
+    NotRunning,
+    /// It is ahead of the next one.
+    OutOfOrder,
+    /// Kind 10 gives no yes, or the count or the paid time would pass 2^53 - 1. The host answers this as a failure of its own.
+    NoTime,
+}
+
+/// A lease that was just asked for, at the price of a tick now. None for a home with no `home_id`; for anything else that is
+/// passed over.
+pub fn new_lease(id: String, offer_id: &str, tick_price: u64, job: Job, now: u64, home_id: Option<String>) -> Option<Lease> {
+    let is_home = is_home_image(job.image.as_str());
+    if is_home && home_id.is_none() {
+        return None;
+    }
+    Some(Lease {
+        id,
+        offer_id: offer_id.to_string(),
+        job,
+        state: State::Booting,
+        created_at: now,
+        booted_at: None,
+        started_at: None,
+        paid_intervals: 0,
+        paid_through: None,
+        tick_price: Some(tick_price.to_string()),
+        closed_reason: None,
+        output_parts: None,
+        home_id: if is_home { home_id } else { None },
+        restarts: if is_home { Some(0) } else { None },
+        access: if is_home { Access::Unknown } else { Access::Unsaid },
+        sleep: None,
+        other: Vec::new(),
+    })
+}
+
+/// What a tick of this lease costs when the host's price is `current`: the price that was fixed when it was opened, or `current` if
+/// that is lower. A price that is not 1 to 15 digits counts as none.
+pub fn lease_tick_price(l: &Lease, current: u64) -> u64 {
+    let Some(text) = &l.tick_price else { return current; };
+    let digits = text.as_bytes();
+    if digits.len() == 0 || digits.len() > 15 {
+        return current;
+    }
+    for &byte in digits {
+        if !byte.is_ascii_digit() {
+            return current;
+        }
+    }
+    match text.as_str().parse::<u64>() {
+        Ok(fixed) => if fixed < current { fixed } else { current },
+        Err(_) => current,
+    }
+}
+
+/// A live lease from before prices were fixed. The host fixes the price of each when it starts, before it takes a tick.
+pub fn has_no_price(l: &Lease) -> bool {
+    is_live(l) && l.tick_price.is_none()
+}
+
+pub fn fix_tick_price(l: &mut Lease, current: u64) {
+    l.tick_price = Some(current.to_string());
+}
+
+/// Whether it holds the host now: booting, waiting for its first tick, or running.
+pub fn is_live(l: &Lease) -> bool {
+    matches!(l.state, State::Booting | State::AwaitingFirstTick | State::Running)
+}
+
+/// What the job was given under this name.
+pub fn arg<'a>(job: &'a Job, name: &str) -> Option<&'a str> {
+    let mut found = None;
+    for (key, value) in job.args.as_slice() {
+        if key.as_str() == name {
+            found = Some(value.as_str());
+        }
+    }
+    found
+}
+
+/// A home with no web address (`WEB=0`).
+pub fn web_off(l: &Lease) -> bool {
+    arg(&l.job, "WEB") == Some("0")
+}
+
+/// A home whose web address serves its published files only (`WEB=static`).
+pub fn web_static(l: &Lease) -> bool {
+    arg(&l.job, "WEB") == Some("static")
+}
+
+pub fn is_home(l: &Lease) -> bool {
+    is_home_image(l.job.image.as_str())
+}
+
+pub fn is_home_image(image: &str) -> bool {
+    for name in &HOME_IMAGES {
+        if *name == image {
+            return true;
+        }
+    }
+    false
+}
+
+/// Its box was made, and is not started. Only a lease that is booting changes.
+pub fn on_booted(l: &mut Lease, now: u64) {
+    if matches!(l.state, State::Booting) {
+        l.state = State::AwaitingFirstTick;
+        l.booted_at = Some(now);
+    }
+}
+
+/// Only a lease that is booting changes.
+pub fn on_boot_failed(l: &mut Lease) {
+    if matches!(l.state, State::Booting) {
+        l.state = State::Closed;
+        l.closed_reason = Some(CloseReason::BootFailed);
+    }
+}
+
+/// Counts the tick with this index, from 0. The paid time goes on by an interval at the rate in force, which is what kind 10 of
+/// charter-core says of it: from where it ends now, or from `now` for the first tick, so to pay early loses nothing.
+///
+/// The rule is always on: with no yes from `paid::decide` nothing is counted.
+pub fn on_tick(l: &mut Lease, index: u64, now: u64, interval: u64) -> Result<Tick, Refused>
+    ensures next_only { specs.NextOnly l.old l.new index now interval result }
+{
+    if !matches!(l.state, State::AwaitingFirstTick | State::Running) {
+        return Err(Refused::NotRunning);
+    }
+    if index > l.paid_intervals {
+        return Err(Refused::OutOfOrder);
+    }
+    if index < l.paid_intervals {
+        return Ok(Tick::Counted);
+    }
+    let from = match l.paid_through {
+        Some(time) => time,
+        None => now,
+    };
+    let Credited::Until(until) = paid::decide(from, interval, hours_per_paid_hour(l)) else {
+        return Err(Refused::NoTime);
+    };
+    if until > LARGEST || l.paid_intervals >= LARGEST {
+        return Err(Refused::NoTime);
+    }
+    l.state = State::Running;
+    l.paid_intervals += 1;
+    l.paid_through = Some(until);
+    Ok(Tick::Added)
+}
+
+/// The job ended by itself. A lease that is over does not change, and nor does a home, which the host starts again.
+pub fn on_job_exit(l: &mut Lease, output_parts: u64) {
+    if matches!(l.state, State::Done | State::Closed) || is_home(l) {
+        return;
+    }
+    l.state = State::Done;
+    l.output_parts = Some(output_parts);
+}
+
+/// The host started a home's box again after it had ended.
+pub fn on_home_restarted(l: &mut Lease) {
+    l.restarts = Some(l.restarts.unwrap_or(0).saturating_add(1));
+}
+
+/// Takes the job's arguments out of a lease that is closed and was never paid. Nobody reads them again, here or in the other host, and anyone can fill the
+/// records with such leases for nothing. The image stays: it says whether the lease was a home.
+pub fn forget_args(l: &mut Lease) {
+    l.job.args = Vec::new();
+}
+
+/// Why the lease has to be closed now, if it has to.
+pub fn due(l: &Lease, now: u64) -> Option<CloseReason> {
+    let (since, grace) = match l.state {
+        State::AwaitingFirstTick => (l.booted_at, FIRST_TICK_GRACE_MS),
+        State::Running => (l.paid_through, GRACE_MS),
+        _ => return None,
+    };
+    if now > since?.saturating_add(grace) { Some(CloseReason::MissedTick) } else { None }
+}

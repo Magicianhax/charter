@@ -1,0 +1,219 @@
+//! `charter-host ask`: answers questions about the pure rules, one after another, so that a test can compare them with the
+//! TypeScript host on the same bytes (src/rattle-host/ask.ts). It reads no setting. Only `l`, `t`, `O`, `d` and those about channel
+//! records open files, the last in the data folder that the program is given, and only `0` opens a socket: one for tests, which it has
+//! to be given too (main.rt). What a question and an answer are is in base/src/framed.rt.
+//!
+//! A new operation goes in `answer`. Those about payments are in ask/paid.rt. The refusal of any other is `op`, and of
+//! a question of another shape `shape`.
+
+/// Questions about payments and the channel records.
+mod paid;
+
+use crate::admit::{Refusal, admit};
+use crate::base::framed;
+use crate::base::http::head::{cut, read_request};
+use crate::base::json::{self, Json};
+use crate::base::sha256::hex;
+use crate::base::signer::parse_address;
+use crate::channels::Place;
+use crate::config::{self, Config, Home, WebNames};
+use crate::offer::{self, add, number, text, texts};
+use crate::tries::{After, Tries};
+
+/// Answers until the input ends. 2 if it ends in a question, or can't be read, or an answer can't be written.
+#[unconfined]
+pub fn serve(place: Option<Place>, socket: Option<&str>) -> u8 {
+    loop {
+        let (operation, bytes) = match framed::question() {
+            Ok(Some(it)) => it,
+            Ok(None) => return 0,
+            Err(_) => return 2,
+        };
+        let is_sent = match answer(operation, bytes.as_slice(), place.as_ref(), socket) {
+            Ok(v) => {
+                let mut out: Vec<u8> = Vec::new();
+                json::write(&v, &mut out);
+                framed::reply(0, out.as_slice())
+            }
+            Err(name) => framed::reply(1, name.as_bytes()),
+        };
+        if !is_sent {
+            return 2;
+        }
+    }
+}
+
+#[unconfined]
+fn answer(operation: u8, bytes: &[u8], place: Option<&Place>, socket: Option<&str>) -> Result<Json, String> {
+    match operation {
+        b'p' | b'c' | b'v' | b'g' | b'A'..=b'M' => paid::answer(operation, bytes, place),
+        b'o' => {
+            let (c, free, now) = settings(bytes)?;
+            Ok(offer::json(&c, free, now))
+        }
+        b's' => {
+            let (c, _, _) = settings(bytes)?;
+            Ok(written(&c))
+        }
+        b'a' => request(bytes),
+        b'R' | b'S' | b'N' | b'l' | b't' => crate::ask_rules::answer(operation, bytes),
+        b'd' => crate::ask_disks::answer(bytes),
+        b'u' => tries(bytes),
+        b'w' | b'W' => crate::ask_site::answer(operation, bytes),
+        b'P' | b'Q' | b'X' | b'O' | b'0' => crate::ask_boxes::answer(operation, bytes, socket),
+        _ => Err("op".to_string()),
+    }
+}
+
+/// For `[[what, index], ..]`, whether each step says that the interval is to be taken back. `added` and `found` begin a try, which gave the interval or
+/// found it there, and `charged` and `failed` end one.
+fn tries(bytes: &[u8]) -> Result<Json, String> {
+    let Ok(Json::Arr(steps)) = json::read(bytes) else { return Err(shape()); };
+    let mut tries = Tries::new();
+    let mut out: Vec<Json> = Vec::new();
+    for step in steps {
+        let Json::Arr(step) = step else { return Err(shape()); };
+        let [Json::Str(what), index] = step.as_slice() else { return Err(shape()); };
+        let index = count(index)?;
+        let mut is_back = false;
+        match what.as_str() {
+            "added" => tries.begin("a", index, true),
+            "found" => tries.begin("a", index, false),
+            "charged" => tries.charged("a", index),
+            "failed" => is_back = matches!(tries.failed("a", index), After::TakeBack),
+            _ => return Err(shape()),
+        }
+        out.push(Json::Bool(is_back));
+    }
+    Ok(Json::Arr(out))
+}
+
+pub fn shape() -> String {
+    "shape".to_string()
+}
+
+/// For `[[[name, value], ..], free, now]`, the settings that the variables say, the free homes, a number or null, and the time.
+/// What the settings refuse is the refusal.
+fn settings(bytes: &[u8]) -> Result<(Config, Option<u64>, u64), String> {
+    let Ok(Json::Arr(items)) = json::read(bytes) else { return Err(shape()); };
+    let [pairs, free, now] = items.as_slice() else { return Err(shape()); };
+    let free = match free {
+        Json::Null => None,
+        _ => Some(count(free)?),
+    };
+    let now = count(now)?;
+    Ok((read_settings(pairs)?, free, now))
+}
+
+/// The settings for a list of variables, with each home's web port published or not, whatever they say.
+pub fn home_flag(pairs: &Json, has_web: bool) -> Result<Config, String> {
+    let mut c = read_settings(pairs)?;
+    if let Some(it) = &mut c.home {
+        it.web = if has_web { Some(WebNames { domain: "homes.example.net".to_string(), port: 7402 }) } else { None };
+    }
+    Ok(c)
+}
+
+fn read_settings(pairs: &Json) -> Result<Config, String> {
+    let Json::Arr(pairs) = pairs else { return Err(shape()); };
+    let mut env: Vec<(String, String)> = Vec::new();
+    for pair in pairs {
+        let Json::Arr(pair) = pair else { return Err(shape()); };
+        let [Json::Str(name), Json::Str(value)] = pair.as_slice() else { return Err(shape()); };
+        env.push((name.as_str().to_string(), value.as_str().to_string()));
+    }
+    config::read(env.as_slice())
+}
+
+pub fn count(v: &Json) -> Result<u64, String> {
+    let Json::Int(n) = v else { return Err(shape()); };
+    match u64::try_from(*n) {
+        Ok(n) => Ok(n),
+        Err(_) => Err(shape()),
+    }
+}
+
+/// The settings with the names that `HostConfig` of src/host/config.ts has for them, but for what is in the offer alone.
+fn written(c: &Config) -> Json {
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "hostUrl", text(&c.host_url));
+    add(&mut out, "payTo", text(&c.pay_to));
+    add(&mut out, "port", number(c.port as u64));
+    add(&mut out, "doorUrl", text(&c.door_url));
+    let mut address = "0x".to_string();
+    address.push_str(hex(&c.claim_address).as_str());
+    add(&mut out, "claimAddress", Json::Str(address));
+    add(&mut out, "egressDoorPort", number(c.egress_door_port as u64));
+    add(&mut out, "egressFacilitatorPort", number(c.egress_facilitator_port as u64));
+    add(&mut out, "dataDir", text(&c.data_dir));
+    add(&mut out, "allowImages", texts(c.allow_images.as_slice()));
+    for (name, value) in [("proxy", &c.proxy), ("jobDns", &c.job_dns), ("runtime", &c.runtime)] {
+        if let Some(value) = value {
+            add(&mut out, name, text(value));
+        }
+    }
+    add(&mut out, "maxLeases", number(c.max_leases));
+    let (places, sleepers) = match &c.home {
+        Some(it) => (it.places, it.sleepers),
+        None => (0, 0),
+    };
+    add(&mut out, "maxHomes", number(places));
+    add(&mut out, "maxSleepers", number(sleepers));
+    if let Some(it) = &c.home {
+        add(&mut out, "home", home(it));
+    }
+    Json::Obj(out)
+}
+
+fn home(it: &Home) -> Json {
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "dir", text(&it.dir));
+    add(&mut out, "network", text(&it.network));
+    add(&mut out, "gateway", text(&it.gateway));
+    add(&mut out, "socksPort", number(it.socks_port as u64));
+    add(&mut out, "httpPort", number(it.http_port as u64));
+    add(&mut out, "diskGib", number(it.disk_gib));
+    add(&mut out, "root", Json::Bool(it.is_root));
+    add(&mut out, "publicHost", text(&it.public_host));
+    if let Some(web) = &it.web {
+        add(&mut out, "webDomain", text(&web.domain));
+        add(&mut out, "webListenPort", number(web.port as u64));
+    }
+    Json::Obj(out)
+}
+
+/// What `admit` says of a request. First comes a line, `[origin, door, now]`, where `door` is an address or null, and after it the
+/// head of the request, to the end of its blank line, and then the body.
+fn request(bytes: &[u8]) -> Result<Json, String> {
+    let Some((line, request)) = cut(bytes, b'\n') else { return Err(shape()); };
+    let Ok(Json::Arr(items)) = json::read(line) else { return Err(shape()); };
+    let [Json::Str(origin), door, now] = items.as_slice() else { return Err(shape()); };
+    let door = match door {
+        Json::Null => None,
+        Json::Str(address) => {
+            let Some(address) = parse_address(address.as_str()) else { return Err(shape()); };
+            Some(address)
+        }
+        _ => return Err(shape()),
+    };
+    let Some((head, body)) = parted(request) else { return Err(shape()); };
+    let Ok(request) = read_request(head) else { return Err("head".to_string()); };
+    match admit(&request, body, origin.as_str(), door, count(now)?) {
+        Ok(v) => Ok(v),
+        Err(Refusal::BadRequest) => Err("bad_request".to_string()),
+        Err(Refusal::NotDoor) => Err("not_door".to_string()),
+    }
+}
+
+/// The head of a request with its blank line, and what follows it.
+fn parted(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut at: usize = 0;
+    while at < bytes.len() {
+        let (_, rest) = bytes.split_at(at);
+        if rest.starts_with(b"\r\n\r\n") {
+            return bytes.split_at_checked(at.saturating_add(4));
+        }
+        at += 1;
+    }
+    None
+}

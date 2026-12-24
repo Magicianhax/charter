@@ -1,0 +1,130 @@
+//! Who is let in: whether a request came from the door, by its signature. What `rawJson` and `requireDoor` of src/door-auth.ts
+//! say of the same bytes, or stricter: src/rattle-host/admit.test.ts compares the two, and rattle/README.md lists where they
+//! differ. That a yes is right is tested, and no contract says it.
+//!
+//! **A request that this lets in may command the host.** So whatever could be read in two ways is refused.
+
+use crate::base::door_message::door_message;
+use crate::base::http::head::{Request, cut, is_called, trim};
+use crate::base::json::{self, Json};
+use crate::base::signer::{Address, of_message};
+use crate::config::digits;
+
+/// How far the door's time may be from this machine's, either way.
+const WINDOW_MS: u64 = 60000;
+/// The characters of a signature: `0x` and 65 bytes in hex.
+const SIGNATURE: usize = 132;
+
+#[derive(Clone, Copy)]
+pub enum Refusal {
+    /// 400 `bad_request`: a method or a body that the door does not send.
+    BadRequest,
+    /// 401 `not_door`.
+    NotDoor,
+}
+
+/// The body of a request that the door signed, at most a minute from `now`, for this host. A GET and a HEAD have none, and give
+/// `Json::Null`. `origin` is that of this host, as `Config::host_url` has it. Nobody is let in while `door` is not known.
+///
+/// The signature covers the method, the target as it came, the body's bytes and the time.
+pub fn admit(request: &Request, body: &[u8], origin: &str, door: Option<Address>, now: u64) -> Result<Json, Refusal> {
+    let headers = request.headers.as_slice();
+    // The TypeScript host reads the body before it looks at the signature too, so the two refuse with the same status.
+    let said = read_body(request, body)?;
+    let Some(door) = door else { return Err(Refusal::NotDoor); };
+    let Some(signature) = only(headers, b"x-charter-door-sig") else { return Err(Refusal::NotDoor); };
+    let Some(time) = only(headers, b"x-charter-door-ts") else { return Err(Refusal::NotDoor); };
+    let Some(time) = digits(time) else { return Err(Refusal::NotDoor); };
+    if time.abs_diff(now) > WINDOW_MS {
+        return Err(Refusal::NotDoor);
+    }
+    let message = door_message(origin, request.method.as_str(), request.target.as_str(), body, time);
+    let Some(signer) = of_message(message.as_str(), signature) else { return Err(Refusal::NotDoor); };
+    // Anyone can make a signature that gives some address. Only this one is the door's.
+    if signer != door {
+        return Err(Refusal::NotDoor);
+    }
+    Ok(said)
+}
+
+/// What can be said of a request whose body is still to come: `admit` would refuse it whatever the body is. A yes says nothing of who sent it.
+///
+/// A body that is no JSON would get 400 from `admit`. Here nobody waits to see that.
+pub fn without_body(request: &Request) -> Result<(), Refusal> {
+    let headers = request.headers.as_slice();
+    read_head(request)?;
+    if let (Some(signature), Some(time)) = (only(headers, b"x-charter-door-sig"), only(headers, b"x-charter-door-ts")) {
+        if signature.len() == SIGNATURE && signature.starts_with("0x") && digits(time).is_some() {
+            return Ok(());
+        }
+    }
+    Err(if is_get(request) { Refusal::BadRequest } else { Refusal::NotDoor })
+}
+
+/// What the headers say of the body.
+fn read_head(request: &Request) -> Result<(), Refusal> {
+    let headers = request.headers.as_slice();
+    if count(headers, b"content-encoding") > 0 || count(headers, b"content-type") > 1 {
+        return Err(Refusal::BadRequest);
+    }
+    if is_get(request) {
+        return Ok(());
+    }
+    // What is signed is the method in capitals, so `post` must not pass for it.
+    if request.method.as_str() != "POST" {
+        return Err(Refusal::BadRequest);
+    }
+    let Some(kind) = only(headers, b"content-type") else { return Err(Refusal::BadRequest); };
+    if is_json(kind.as_bytes()) { Ok(()) } else { Err(Refusal::BadRequest) }
+}
+
+/// What the body says: an object or an array, as `express.json()` wants it.
+fn read_body(request: &Request, body: &[u8]) -> Result<Json, Refusal> {
+    read_head(request)?;
+    if is_get(request) {
+        return if body.len() == 0 { Ok(Json::Null) } else { Err(Refusal::BadRequest) };
+    }
+    match json::read(body) {
+        Ok(Json::Obj(members)) => Ok(Json::Obj(members)),
+        Ok(Json::Arr(items)) => Ok(Json::Arr(items)),
+        _ => Err(Refusal::BadRequest),
+    }
+}
+
+/// Whether the method is GET, or HEAD, which is answered as GET is.
+pub fn is_get(request: &Request) -> bool {
+    request.method.as_str() == "GET" || request.method.as_str() == "HEAD"
+}
+
+/// `application/json`, and no parameter but `charset=utf-8`.
+fn is_json(kind: &[u8]) -> bool {
+    match cut(kind, b';') {
+        None => is_called(kind, b"application/json"),
+        Some((kind, parameter)) => is_called(trim(kind), b"application/json") && is_called(trim(parameter), b"charset=utf-8"),
+    }
+}
+
+/// The value of a header that came once. None if it did not come, or came more often, also with the same value.
+pub fn only<'a>(headers: &'a [(String, String)], key: &[u8]) -> Option<&'a str> {
+    let mut found: Option<&'a str> = None;
+    for (name, value) in headers {
+        if is_called(name.as_bytes(), key) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(value.as_str());
+        }
+    }
+    found
+}
+
+/// How often a header came.
+pub fn count(headers: &[(String, String)], key: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for (name, _) in headers {
+        if is_called(name.as_bytes(), key) {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}

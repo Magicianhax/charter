@@ -1,0 +1,798 @@
+//! The boxes: what each lease's container is given, and what a job left behind. It is `create`, `containerName` and `output` of
+//! src/host/runner.ts. The way to Docker is docker.rt.
+//!
+//! **What a box is given holds a stranger's code.** `spec` writes each limit out, and Docker's defaults, which its command would fill
+//! in and its socket does not. src/rattle-host/inspect.test.ts makes each kind both ways on a real Docker and compares all that
+//! `docker inspect` says.
+//!
+//! `spec`, `seed_spec` and the names open nothing. No contract speaks of any of this: that it does not panic is proved.
+
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::io::Read;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+use crate::base::base64;
+use crate::base::json::Json;
+use crate::base::sha256::{hex, sha256};
+use crate::config::{self, Config, Home, LARGEST};
+use crate::docker::{self, DockerBad};
+use crate::kept::HomeRecord;
+use crate::lease::{Job, Lease, arg, is_home_image};
+use crate::offer::{add, number, text};
+use crate::shapes::is_hex;
+
+/// The most bytes of `result.json`: 8 MiB.
+const LONGEST_OUTPUT: u64 = 8388608;
+/// The most keys of a home, and the most bytes of one line of them.
+const MOST_KEYS: u32 = 8;
+const LONGEST_KEY: usize = 1024;
+/// The wrapper in a job's image ends it after this. The paid time does that, so it is far past any lease: 30 days.
+const WALL_SECONDS: &str = "CHARTER_WALL_SECONDS=2592000";
+/// The port in a home that its web name reaches.
+const WEB_PORT: &str = "8080/tcp";
+/// How far the port of the host for `WEB_PORT` is above the home's port for SSH.
+const WEB_PORT_OFFSET: u32 = 1000;
+/// How long the copy of an image's system folders may take. It is about 3 seconds.
+const SEED_MS: u64 = 120000;
+
+/// What root in a root home may do: what apt, dpkg and sshd need. With no raw socket, no mount, no device and no say over the network.
+const ROOT_CAPS: [&str; 8] =
+    ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SYS_CHROOT"];
+/// What `docker create` sends as empty lists. They change nothing, and with them `docker inspect` says the same of both hosts' boxes to the letter.
+const EMPTY: [&str; 8] = [
+    "BlkioWeightDevice",
+    "BlkioDeviceReadBps",
+    "BlkioDeviceWriteBps",
+    "BlkioDeviceReadIOps",
+    "BlkioDeviceWriteIOps",
+    "Devices",
+    "DnsOptions",
+    "DnsSearch",
+];
+/// The seed only copies files, and sets their owners and modes.
+const SEED_CAPS: [&str; 4] = ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID"];
+
+/// The codes of `RunnerErrorCode`.
+#[derive(Clone, Copy)]
+pub enum BoxCode {
+    ImageNotAllowed,
+    ArgNotAllowed,
+    BadInput,
+    BadOutput,
+    NoBoot,
+    /// No room for a new home's disk.
+    NoDisk,
+    /// The disk of a home that was paid for is not where it should be. The door does not know this code: a route says `boot_failed`.
+    DiskMissing,
+    /// Docker did not answer: nothing can be said of any box.
+    NoDocker,
+}
+
+/// Why there is no box, or no output.
+#[derive(Drop)]
+pub struct BoxBad {
+    pub code: BoxCode,
+    /// For the log.
+    pub why: String,
+    /// The same may work later, and nobody has to change a record for it: Docker gave no answer, a file could not be written, or a disk that was paid for
+    /// is out of sight. A home that is paid for is not closed for it.
+    pub may_pass: bool,
+}
+
+/// As records and answers have it.
+pub fn code_name(code: BoxCode) -> &'static str {
+    match code {
+        BoxCode::ImageNotAllowed => "image_not_allowed",
+        BoxCode::ArgNotAllowed => "arg_not_allowed",
+        BoxCode::BadInput => "bad_input",
+        BoxCode::BadOutput => "bad_output",
+        BoxCode::NoBoot => "boot_failed",
+        BoxCode::NoDisk => "no_disk",
+        BoxCode::DiskMissing => "disk_missing",
+        BoxCode::NoDocker => "docker_unavailable",
+    }
+}
+
+pub fn bad(code: BoxCode, why: &str) -> BoxBad {
+    BoxBad { code, why: why.to_string(), may_pass: false }
+}
+
+/// `boot_failed` for a fault of this machine's files, devices or clock. It may pass, so a home that is paid for is not closed for it.
+pub fn local(why: &str) -> BoxBad {
+    BoxBad { code: BoxCode::NoBoot, why: why.to_string(), may_pass: true }
+}
+
+/// `boot_failed`, which is what the other host says of anything that goes wrong while a box is made or started. `what` was being done.
+pub fn no_boot(what: &str, from: DockerBad) -> BoxBad {
+    let mut why = what.to_string();
+    why.push_str(": ");
+    why.push_str(match &from {
+        DockerBad::Unavailable(it) => it.as_str(),
+        DockerBad::Refused(it) => it.as_str(),
+        DockerBad::Missing => "it is not there",
+    });
+    BoxBad { code: BoxCode::NoBoot, why, may_pass: matches!(&from, DockerBad::Unavailable(_)) }
+}
+
+// ---- Names
+
+/// The name of a lease's box. An id is 32 digits of lower-case hex.
+pub fn container_name(lease_id: &str) -> Result<String, BoxBad> {
+    if !is_hex(lease_id, 32) {
+        return Err(bad(BoxCode::BadInput, "lease id"));
+    }
+    Ok(joined("charter-", lease_id))
+}
+
+/// The name of the volume with a home's disk. An id is 16 digits of lower-case hex.
+pub fn volume_name(home_id: &str) -> Result<String, BoxBad> {
+    if !is_hex(home_id, 16) {
+        return Err(bad(BoxCode::BadInput, "home id"));
+    }
+    Ok(joined("charter-home-", home_id))
+}
+
+pub fn joined(a: &str, b: &str) -> String {
+    let mut out = a.to_string();
+    out.push_str(b);
+    out
+}
+
+/// A name in a folder of the settings, as `path.join` writes it.
+pub fn below(folder: &str, name: &str) -> String {
+    let mut out = folder.trim_end_matches('/').to_string();
+    out.push('/');
+    out.push_str(name);
+    out
+}
+
+// ---- What each kind of box is given
+
+#[derive(Clone, Copy)]
+enum Net {
+    /// The default bridge, with the host's proxy handed in.
+    Proxied,
+    /// No network at all.
+    Closed,
+    /// The homes bridge, whose only way out is the proxies on it.
+    Homes,
+}
+
+/// `JobProfile`. The names of the arguments that a renter may set, and the most bytes of each value.
+#[derive(Clone, Copy)]
+struct Profile {
+    args: [&'static str; 2],
+    longest: usize,
+    net: Net,
+    pids: u64,
+    /// No swap past the memory, a limit on the size of each file, and `WALL_SECONDS`. None for a box that has none of the three.
+    file_limit: Option<u64>,
+    /// The options of `/tmp`.
+    tmp: &'static str,
+}
+
+/// An image that is allowed and not known is given what a fetch job is, as by the other host.
+fn profile_of(image: &str) -> Profile {
+    // A script of the renter: no network, and nothing that it writes can outgrow the limits.
+    if image == "charter-job-python" {
+        return Profile { args: ["SCRIPT", ""], longest: 8192, net: Net::Closed, pids: 256, file_limit: Some(8388608), tmp: "size=64m" };
+    }
+    // The build writes under /tmp, which is memory and counts as such.
+    if image == "charter-job-rattle" {
+        return Profile {
+            args: ["FILES", "PROVE"],
+            longest: 65536,
+            net: Net::Closed,
+            pids: 1024,
+            file_limit: Some(2147483648),
+            tmp: "size=4g,exec",
+        };
+    }
+    if is_home_image(image) {
+        return Profile { args: ["SSH_KEYS", ""], longest: 9216, net: Net::Homes, pids: 512, file_limit: None, tmp: "size=256m" };
+    }
+    Profile { args: ["URLS", ""], longest: 16384, net: Net::Proxied, pids: 256, file_limit: None, tmp: "" }
+}
+
+/// What Docker is to make for a lease: the body of its call to create a container. `home` is the record of the lease's home, and
+/// is not looked at for a job.
+pub fn spec(lease: &Lease, home: Option<&HomeRecord>, c: &Config) -> Result<Json, BoxBad> {
+    let image = lease.job.image.as_str();
+    if !has(c.allow_images.as_slice(), image) {
+        return Err(bad(BoxCode::ImageNotAllowed, docker::clean(image.as_bytes()).as_str()));
+    }
+    container_name(lease.id.as_str())?;
+    let profile = profile_of(image);
+    let settings = match (profile.net, &c.home) {
+        (Net::Homes, Some(it)) => Some(it),
+        (Net::Homes, None) => return Err(bad(BoxCode::ImageNotAllowed, "a home image")),
+        _ => None,
+    };
+    let args = arguments(&lease.job, &profile, settings.is_some())?;
+
+    let mut top: Members = Vec::new();
+    let mut host: Members = Vec::new();
+    let mut env: Vec<Json> = Vec::new();
+    let mut ports: Members = Vec::new();
+    let mut dns = Json::Null;
+    if profile.file_limit.is_some() {
+        env.push(word(WALL_SECONDS));
+    }
+    let mut tmpfs: Members = Vec::new();
+    add(&mut tmpfs, "/tmp", word(profile.tmp));
+    let mut restart = "no";
+    let mut caps = Json::Null;
+    let mut mounts: Vec<Json> = Vec::new();
+    let mut binds: Vec<Json> = Vec::new();
+    let mut hosts = Json::Null;
+    let network = match settings {
+        Some(it) => {
+            let record = home_of(&lease.job, home)?;
+            if record.is_root {
+                // The setting asks for it when a root home is made. This holds for one that was made before the setting changed.
+                if c.runtime.as_ref().map(|it| it.as_str()) != Some("runsc") {
+                    return Err(bad(BoxCode::NoBoot, "root homes need gVisor (runtime runsc)"));
+                }
+                if !is_seeded(record, image) {
+                    return Err(bad(BoxCode::NoBoot, "the home has no copy of the image's system folders"));
+                }
+                add(&mut top, "User", word("0"));
+                caps = words(&ROOT_CAPS);
+            }
+            mounts = disk(record, image)?;
+            add(&mut tmpfs, "/run", word(""));
+            // A home outlives its process: Docker starts the box again after a crash, or when the host starts.
+            restart = "unless-stopped";
+            ports = published(record, it);
+            dns = list(text(&it.gateway));
+            let folder = below(below(it.dir.as_str(), record.home_id.as_str()).as_str(), "charter");
+            binds.push(Json::Str(joined(folder.as_str(), ":/charter:ro")));
+            // gVisor can't reach the resolver that Docker puts in a box, so names are looked up at the gateway.
+            binds.push(Json::Str(joined(folder.as_str(), "/resolv.conf:/etc/resolv.conf:ro")));
+            home_env(&mut env, lease, record, it, c);
+            it.network.as_str()
+        }
+        None => {
+            let out = out_folder(c.data_dir.as_str(), lease.id.as_str());
+            binds.push(Json::Str(joined(out.as_str(), ":/out")));
+            match (profile.net, &c.proxy) {
+                (Net::Closed, _) => "none",
+                (_, Some(proxy)) => {
+                    let Some(proxy) = proxy_in_box(proxy.as_str()) else { return Err(bad(BoxCode::BadInput, "CHARTER_PROXY")); };
+                    hosts = list(word("host.docker.internal:host-gateway"));
+                    env.push(Json::Str(joined("CHARTER_PROXY=", proxy.as_str())));
+                    if let Some(address) = &c.job_dns {
+                        dns = list(text(address));
+                    }
+                    "default"
+                }
+                _ => "default",
+            }
+        }
+    };
+    for arg in args {
+        env.push(arg);
+    }
+
+    add(&mut top, "Image", word(image));
+    add(&mut top, "Env", Json::Arr(env));
+    if ports.len() > 0 {
+        let mut exposed: Members = Vec::new();
+        for (name, _) in ports.as_slice() {
+            add(&mut exposed, name.as_str(), Json::Obj(Vec::new()));
+        }
+        add(&mut top, "ExposedPorts", Json::Obj(exposed));
+        add(&mut host, "PortBindings", Json::Obj(ports));
+    }
+
+    let size = if settings.is_some() { c.home_size } else { c.job_size };
+    let (Some(cpus), Some(memory)) = (bounded(size.cpu, 1000000000), bounded(size.memory_mib, 1048576)) else {
+        return Err(bad(BoxCode::NoBoot, "CHARTER_CPU or CHARTER_MEMORY_MIB is too large"));
+    };
+    limits(&mut host, cpus, memory, profile.pids);
+    // The same as the memory: no swap. Docker gives as much swap as memory to a box for which nothing is said.
+    if let Some(limit) = profile.file_limit {
+        add(&mut host, "MemorySwap", number(memory));
+        let mut ulimit: Members = Vec::new();
+        add(&mut ulimit, "Name", word("fsize"));
+        add(&mut ulimit, "Hard", number(limit));
+        add(&mut ulimit, "Soft", number(limit));
+        add(&mut host, "Ulimits", list(Json::Obj(ulimit)));
+    }
+    add(&mut host, "CapAdd", caps);
+    if let Some(runtime) = &c.runtime {
+        add(&mut host, "Runtime", text(runtime));
+    }
+    add(&mut host, "NetworkMode", word(network));
+    add(&mut host, "Dns", dns);
+    add(&mut host, "ExtraHosts", hosts);
+    add(&mut host, "Tmpfs", Json::Obj(tmpfs));
+    add(&mut host, "Binds", Json::Arr(binds));
+    if mounts.len() > 0 {
+        add(&mut host, "Mounts", Json::Arr(mounts));
+    }
+    add(&mut host, "RestartPolicy", named(restart));
+    Ok(finished(top, host))
+}
+
+/// The box that copies an image's own /usr, /etc and /var to a root home's disk, once for each image, with the image's own script. It
+/// runs under Docker's own runtime, which is five times quicker at it than gVisor: nothing of a renter runs in it, it has no network, and
+/// the folders that it writes are the top of the disk, which no renter reaches, or are mount roots, which none can replace.
+pub fn seed_spec(home_id: &str, image: &str) -> Result<Json, BoxBad> {
+    let volume = volume_name(home_id)?;
+    if !is_home_image(image) {
+        return Err(bad(BoxCode::ImageNotAllowed, docker::clean(image.as_bytes()).as_str()));
+    }
+    let mut top: Members = Vec::new();
+    add(&mut top, "Image", word(image));
+    add(&mut top, "User", word("0"));
+    add(&mut top, "Entrypoint", list(word("/app/seed.sh")));
+    add(&mut top, "Cmd", list(word(image)));
+    let mut host: Members = Vec::new();
+    limits(&mut host, 1000000000, 1073741824, 256);
+    add(&mut host, "CapAdd", words(&SEED_CAPS));
+    add(&mut host, "NetworkMode", word("none"));
+    add(&mut host, "Mounts", list(mount(volume.as_str(), "/disk", None)));
+    // `run_once` reads what it wrote from the log, whatever log Docker is set to keep.
+    let mut log: Members = Vec::new();
+    add(&mut log, "Type", word("json-file"));
+    add(&mut host, "LogConfig", Json::Obj(log));
+    add(&mut host, "RestartPolicy", named("no"));
+    Ok(finished(top, host))
+}
+
+/// What every box has.
+fn limits(host: &mut Members, cpus: u64, memory: u64, pids: u64) {
+    add(host, "NanoCpus", number(cpus));
+    add(host, "Memory", number(memory));
+    add(host, "PidsLimit", number(pids));
+    add(host, "ReadonlyRootfs", Json::Bool(true));
+    add(host, "CapDrop", list(word("ALL")));
+    add(host, "SecurityOpt", list(word("no-new-privileges")));
+}
+
+/// The whole body, with what `docker create` says besides, though it changes nothing.
+fn finished(mut top: Members, mut host: Members) -> Json {
+    add(&mut top, "AttachStdout", Json::Bool(true));
+    add(&mut top, "AttachStderr", Json::Bool(true));
+    for name in EMPTY {
+        add(&mut host, name, Json::Arr(Vec::new()));
+    }
+    add(&mut top, "HostConfig", Json::Obj(host));
+    Json::Obj(top)
+}
+
+/// The variables that the renter's arguments become, in their order.
+fn arguments(job: &Job, profile: &Profile, is_home: bool) -> Result<Vec<Json>, BoxBad> {
+    let mut out: Vec<Json> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for (name, _) in job.args.as_slice() {
+        let name = name.as_str();
+        // Of two with one name the last counts, in the place of the first.
+        if seen.as_slice().contains(&name) {
+            continue;
+        }
+        seen.push(name);
+        let Some(value) = arg(job, name) else { continue; };
+        // The door's word to this host about the web address, and not the renter's: the box is never handed it.
+        if is_home && name == "WEB" && (value == "0" || value == "static") {
+            continue;
+        }
+        if name.len() == 0 || !profile.args.contains(&name) {
+            return Err(bad(BoxCode::ArgNotAllowed, docker::clean(name.as_bytes()).as_str()));
+        }
+        if value.as_bytes().contains(&0) {
+            return Err(bad(BoxCode::BadInput, joined(name, " has a NUL").as_str()));
+        }
+        if value.len() > profile.longest {
+            return Err(bad(BoxCode::BadInput, joined(name, " too large").as_str()));
+        }
+        let mut one = joined(name, "=");
+        one.push_str(value);
+        out.push(Json::Str(one));
+    }
+    Ok(out)
+}
+
+/// `CHARTER_CPU` and `CHARTER_MEMORY_MIB` in the units of Docker. None over 2^53 - 1.
+fn bounded(count: u64, unit: u64) -> Option<u64> {
+    let it = count.checked_mul(unit)?;
+    if it > LARGEST { None } else { Some(it) }
+}
+
+// ---- Homes
+
+/// The record of the home that these keys are for.
+fn home_of<'a>(job: &Job, home: Option<&'a HomeRecord>) -> Result<&'a HomeRecord, BoxBad> {
+    let Some(id) = home_id_of(arg(job, "SSH_KEYS").unwrap_or("")) else { return Err(bad(BoxCode::BadInput, "SSH_KEYS")); };
+    match home {
+        Some(it) if it.home_id.as_str() == id.as_str() => Ok(it),
+        _ => Err(bad(BoxCode::BadInput, "no home record")),
+    }
+}
+
+/// The id of the home for these lines of keys: `homeIdOf(normalizeSshKeys(lines, { checkBlob: false }))` of src/jobs.ts. None if one is
+/// no key, or there are none or over 8. As there, whether the key inside is whole is not looked at: the door did when the home was
+/// opened, and one from before the door did must not close.
+pub fn home_id_of(lines: &str) -> Option<String> {
+    let mut keys: Vec<&str> = Vec::new();
+    let mut count: u32 = 0;
+    let mut rest = lines;
+    loop {
+        let (line, after) = match rest.split_once('\n') {
+            Some((line, after)) => (line, Some(after)),
+            None => (rest, None),
+        };
+        count = count.saturating_add(1);
+        if count > MOST_KEYS {
+            return None;
+        }
+        let key = key_of(line.trim_matches(is_space))?;
+        if !keys.as_slice().contains(&key) {
+            keys.push(key);
+        }
+        let Some(after) = after else { break; };
+        rest = after;
+    }
+    // Sorted by their bytes. There are at most 8.
+    let mut all = String::new();
+    while keys.len() > 0 {
+        let mut least = "";
+        for &key in keys.as_slice() {
+            if least.len() == 0 || key.as_bytes() < least.as_bytes() {
+                least = key;
+            }
+        }
+        if all.len() > 0 {
+            all.push('\n');
+        }
+        all.push_str(least);
+        let mut left: Vec<&str> = Vec::new();
+        for &key in keys.as_slice() {
+            if key != least {
+                left.push(key);
+            }
+        }
+        keys = left;
+    }
+    let digest = hex(&sha256(all.as_bytes()));
+    Some(digest.as_str().split_at_checked(16)?.0.to_string())
+}
+
+/// Whether each of these lines, which `home_id_of` took, has a whole key of the type that it names: `isSshKeyBlob` of src/jobs.ts. It is asked
+/// when a home is opened, and not of one that is there.
+pub fn are_whole_keys(lines: &str) -> bool {
+    for line in lines.split('\n') {
+        let Some(key) = key_of(line.trim_matches(is_space)) else { return false; };
+        let Some((kind, text)) = key.split_once(' ') else { return false; };
+        let Some(bytes) = base64::decode(text) else { return false; };
+        if !is_key(kind, bytes.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The parts of a key each have their length before them, in four bytes. The first is the type.
+fn is_key(kind: &str, bytes: &[u8]) -> bool {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        let Some((length, after)) = rest.split_first_chunk::<4>() else { return false; };
+        let Some((part, after)) = after.split_at_checked(u32::from_be_bytes(*length) as usize) else { return false; };
+        parts.push(part);
+        rest = after;
+    }
+    let (curve, length) = match (kind, parts.as_slice()) {
+        (_, [first, ..]) if *first != kind.as_bytes() => return false,
+        ("ssh-ed25519", [_, key]) => return key.len() == 32,
+        ("ssh-rsa", [_, exponent, modulus]) => return exponent.len() > 0 && modulus.len() > 0,
+        ("ecdsa-sha2-nistp256", _) => ("nistp256", 65),
+        ("ecdsa-sha2-nistp384", _) => ("nistp384", 97),
+        ("ecdsa-sha2-nistp521", _) => ("nistp521", 133),
+        _ => return false,
+    };
+    // The name of the curve, and a point that is not compressed.
+    match parts.as_slice() {
+        [_, name, point] => *name == curve.as_bytes() && point.len() == length && point.starts_with(&[4]),
+        _ => false,
+    }
+}
+
+/// What `trim` of JavaScript takes off.
+fn is_space(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
+}
+
+/// The type and the key of a line, without the comment that may follow them.
+fn key_of(line: &str) -> Option<&str> {
+    if line.len() > LONGEST_KEY {
+        return None;
+    }
+    let (kind, rest) = line.split_once(' ')?;
+    if !matches!(kind, "ssh-ed25519" | "ssh-rsa" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521") {
+        return None;
+    }
+    let (key, comment) = rest.split_once(' ').unwrap_or((rest, ""));
+    for &byte in comment.as_bytes() {
+        if byte < b' ' || byte > b'~' {
+            return None;
+        }
+    }
+    let digits = key.trim_end_matches('=');
+    if digits.len() == 0 || key.len().saturating_sub(digits.len()) > 2 {
+        return None;
+    }
+    for &byte in digits.as_bytes() {
+        if !byte.is_ascii_alphanumeric() && byte != b'+' && byte != b'/' {
+            return None;
+        }
+    }
+    Some(line.split_at_checked(kind.len().saturating_add(1).saturating_add(key.len()))?.0)
+}
+
+/// Whether the image's system folders are on the disk of this root home.
+fn is_seeded(home: &HomeRecord, image: &str) -> bool {
+    match &home.sys {
+        Some(images) => has(images.as_slice(), image),
+        None => false,
+    }
+}
+
+/// Whether `seed` has to run before a box of this image is made: for a root home, once for each image.
+pub fn needs_seed(home: &HomeRecord, image: &str) -> bool {
+    home.is_root && !is_seeded(home, image)
+}
+
+/// The mounts of the home's disk. Of a root home they are five folders of it, and the image's own /usr, /etc and /var are hidden under
+/// the disk's copy.
+fn disk(home: &HomeRecord, image: &str) -> Result<Vec<Json>, BoxBad> {
+    let volume = volume_name(home.home_id.as_str())?;
+    let volume = volume.as_str();
+    let mut out: Vec<Json> = Vec::new();
+    if !home.is_root {
+        out.push(mount(volume, "/home/tenant", None));
+        return Ok(out);
+    }
+    out.push(mount(volume, "/home/tenant", Some("home")));
+    out.push(mount(volume, "/root", Some("root")));
+    for name in ["/usr", "/etc", "/var"] {
+        let mut path = joined("sys/", image);
+        path.push_str(name);
+        out.push(mount(volume, name, Some(path.as_str())));
+    }
+    Ok(out)
+}
+
+fn mount(volume: &str, target: &str, folder: Option<&str>) -> Json {
+    let mut out: Members = Vec::new();
+    add(&mut out, "Type", word("volume"));
+    add(&mut out, "Source", word(volume));
+    add(&mut out, "Target", word(target));
+    if let Some(folder) = folder {
+        let mut options: Members = Vec::new();
+        add(&mut options, "Subpath", word(folder));
+        add(&mut out, "VolumeOptions", Json::Obj(options));
+    }
+    Json::Obj(out)
+}
+
+/// The ports of the host that reach the home: SSH on its public address, and its web server on 127.0.0.1 if it has a web name.
+fn published(home: &HomeRecord, it: &Home) -> Members {
+    let port = home.port as u32;
+    let mut out: Members = Vec::new();
+    add(&mut out, "2222/tcp", at_port(it.public_host.as_str(), port));
+    if it.web.is_some() {
+        add(&mut out, WEB_PORT, at_port("127.0.0.1", port.saturating_add(WEB_PORT_OFFSET)));
+    }
+    out
+}
+
+fn at_port(address: &str, port: u32) -> Json {
+    let mut out: Members = Vec::new();
+    add(&mut out, "HostIp", word(address));
+    add(&mut out, "HostPort", Json::Str(port.to_string()));
+    list(Json::Obj(out))
+}
+
+fn home_env(env: &mut Vec<Json>, lease: &Lease, home: &HomeRecord, it: &Home, c: &Config) {
+    let http = address_of("http://", it.gateway.as_str(), it.http_port);
+    env.push(Json::Str(joined("HTTP_PROXY=", http.as_str())));
+    env.push(Json::Str(joined("HTTPS_PROXY=", http.as_str())));
+    env.push(Json::Str(joined("ALL_PROXY=", address_of("socks5h://", it.gateway.as_str(), it.socks_port).as_str())));
+    env.push(word("NO_PROXY=127.0.0.1,localhost"));
+    env.push(word("NODE_USE_ENV_PROXY=1"));
+    env.push(Json::Str(joined("CHARTER_LEASE_ID=", lease.id.as_str())));
+    env.push(Json::Str(joined("CHARTER_HOME_ID=", home.home_id.as_str())));
+    env.push(Json::Str(joined("CHARTER_DOOR_URL=", c.door_url.as_str())));
+    env.push(word("CHARTER_PAID_THROUGH_FILE=/charter/paid-through"));
+    if home.is_root {
+        env.push(word("CHARTER_HOME_ROOT=1"));
+    }
+}
+
+fn address_of(scheme: &str, host: &str, port: u16) -> String {
+    let mut out = joined(scheme, host);
+    out.push(':');
+    out.push_str(port.to_string().as_str());
+    out
+}
+
+// ---- The proxy of a fetch job
+
+/// The proxy as a box reaches it: one on the host's own loopback is `host.docker.internal` there. None for an address that this host does
+/// not take, which the settings refuse: the other host reads it with `URL`, and only for these forms is it known here what that gives.
+pub fn proxy_in_box(proxy: &str) -> Option<String> {
+    let (scheme, rest) = proxy.split_once("://")?;
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
+        return None;
+    }
+    let rest = rest.strip_suffix("/").unwrap_or(rest);
+    let (host, port) = match rest.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (rest, None),
+    };
+    if !is_plain_host(host) {
+        return None;
+    }
+    if let Some(port) = port {
+        if port.starts_with("0") || port.len() == 0 || port.len() > 5 || config::digits(port)? > 65535 {
+            return None;
+        }
+    }
+    if host != "127.0.0.1" && host != "localhost" {
+        return Some(proxy.to_string());
+    }
+    let mut out = scheme.to_string();
+    out.push_str("://host.docker.internal");
+    if let Some(port) = port {
+        // `URL` leaves out the one that the scheme has anyway.
+        if !(scheme == "http" && port == "80") && !(scheme == "https" && port == "443") {
+            out.push(':');
+            out.push_str(port);
+        }
+    }
+    Some(out)
+}
+
+/// A name in lower case, or an IPv4 address as four plain numbers.
+fn is_plain_host(host: &str) -> bool {
+    let mut rest = host;
+    loop {
+        let (label, after) = match rest.split_once('.') {
+            Some((label, after)) => (label, Some(after)),
+            None => (rest, None),
+        };
+        if !config::is_label(label) || label.to_ascii_lowercase().as_str() != label {
+            return false;
+        }
+        let Some(after) = after else { break; };
+        rest = after;
+    }
+    // A name whose last label is a number is an address to `URL`.
+    if rest.starts_with("0x") || config::is_digits(rest) {
+        return config::is_plain(host) && config::octets(host).is_some();
+    }
+    true
+}
+
+// ---- What needs Docker or a file
+
+/// Makes the box of a lease, and does not start it. First comes the folder that a job writes its result in.
+///
+/// For a root home `needs_seed` is asked before this, and if so `seed` is run and the image added to the record's `sys`, and saved.
+/// After an error there may be a box all the same: remove it. **One removal is not enough after a call that ran out of time**: Docker can still
+/// be at it, so the removal finds nothing, and the box comes after it. So remove it again before the next try with this lease.
+#[unconfined]
+pub fn create(socket: &str, lease: &Lease, home: Option<&HomeRecord>, c: &Config) -> Result<(), BoxBad> {
+    let body = spec(lease, home, c)?;
+    let name = container_name(lease.id.as_str())?;
+    if !is_home_image(lease.job.image.as_str()) {
+        let folder = out_folder(c.data_dir.as_str(), lease.id.as_str());
+        if DirBuilder::new().recursive(true).create(folder.as_str()).is_err()
+            // The job runs as a user of its own in the box, and has to write here.
+            || fs::set_permissions(folder.as_str(), Permissions::from_mode(0o777)).is_err()
+        {
+            return Err(local("can't make the folder for the result"));
+        }
+    }
+    match docker::create(socket, name.as_str(), &body) {
+        Ok(()) => Ok(()),
+        Err(from) => Err(no_boot("create", from)),
+    }
+}
+
+/// Copies the system folders of an image to the disk of a root home (`seed_spec`). The caller then writes down that it did.
+#[unconfined]
+pub fn seed(socket: &str, home_id: &str, image: &str) -> Result<(), BoxBad> {
+    let body = seed_spec(home_id, image)?;
+    let name = joined("charter-seed-", home_id);
+    let done = match docker::run_once(socket, name.as_str(), &body, SEED_MS) {
+        Ok(it) => it,
+        Err(from) => return Err(no_boot("seed", from)),
+    };
+    if done.code == 0 {
+        return Ok(());
+    }
+    Err(local(joined("seed: ", docker::clean(done.err.as_slice()).as_str()).as_str()))
+}
+
+/// Where the job of a lease writes its result.
+fn out_folder(data_dir: &str, lease_id: &str) -> String {
+    below(below(data_dir, "out").as_str(), lease_id)
+}
+
+/// What a job left in `result.json`, from the host's own folder, so also when its box is gone. The job had that folder to itself: anything
+/// but a plain file of at most 8 MiB is refused, and no link is followed. Any failure is `bad_output`.
+#[unconfined]
+pub fn output(data_dir: &str, lease_id: &str) -> Result<Vec<u8>, BoxBad> {
+    container_name(lease_id)?;
+    let path = below(out_folder(data_dir, lease_id).as_str(), "result.json");
+    let path = path.as_str();
+    match fs::symlink_metadata(path) {
+        Ok(it) if it.is_file() => {}
+        Ok(_) => return Err(bad(BoxCode::BadOutput, "not a regular file")),
+        Err(_) => return Err(bad(BoxCode::BadOutput, "there is none")),
+    }
+    // O_NOFOLLOW, and O_NONBLOCK, with which a pipe that came in between stops nobody.
+    let Ok(mut file) = OpenOptions::new().read(true).custom_flags(0x20800).open(path) else {
+        return Err(bad(BoxCode::BadOutput, "can't be opened"));
+    };
+    let Ok(about) = file.metadata() else { return Err(bad(BoxCode::BadOutput, "can't be read")); };
+    if !about.is_file() {
+        return Err(bad(BoxCode::BadOutput, "not a regular file"));
+    }
+    if about.len() > LONGEST_OUTPUT {
+        return Err(bad(BoxCode::BadOutput, "too large"));
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut room = [0; 8192];
+    loop {
+        let Ok(count) = file.read(&mut room) else { return Err(bad(BoxCode::BadOutput, "can't be read")); };
+        if count == 0 {
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(room.split_at(count).0);
+        // It may have grown since.
+        if bytes.len() as u64 > LONGEST_OUTPUT {
+            return Err(bad(BoxCode::BadOutput, "too large"));
+        }
+    }
+}
+
+// ---- JSON
+
+type Members = Vec<(String, Json)>;
+
+fn word(it: &str) -> Json {
+    Json::Str(it.to_string())
+}
+
+fn list(it: Json) -> Json {
+    let mut out: Vec<Json> = Vec::new();
+    out.push(it);
+    Json::Arr(out)
+}
+
+fn words(items: &[&str]) -> Json {
+    let mut out: Vec<Json> = Vec::new();
+    for &item in items {
+        out.push(word(item));
+    }
+    Json::Arr(out)
+}
+
+fn named(name: &str) -> Json {
+    let mut out: Members = Vec::new();
+    add(&mut out, "Name", word(name));
+    Json::Obj(out)
+}
+
+fn has(items: &[String], wanted: &str) -> bool {
+    for item in items {
+        if item.as_str() == wanted {
+            return true;
+        }
+    }
+    false
+}

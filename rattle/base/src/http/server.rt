@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 use super::body::{BodyBad, Length, length_of};
 use super::head::{LONGEST, Request, cut, is_called, read_request, trim, write_response};
 use super::socket::{Stop, after, read_some, take, take_chunks, take_head, write_by};
+use super::wide::{Values, narrow};
 use crate::base::json::{self, Json};
 
 /// The stack of a connection's thread. The handler runs on it.
-const STACK: usize = 1048576;
+pub const STACK: usize = 1048576;
 
 /// How long, and for how many bytes, a connection that is closing still reads. Closing with bytes unread resets the
 /// connection, and that can destroy an answer which the client has not read.
@@ -90,7 +91,7 @@ impl Answer {
 
 /// Why no request can be taken from a connection.
 #[derive(Clone, Copy)]
-enum Bad {
+pub enum Bad {
     /// The client left or was too slow. It gets no answer.
     Gone,
     Request,
@@ -107,7 +108,9 @@ impl From<Stop> for Bad {
     }
 }
 
-/// Answers every request with what `handler` makes of it and its body. It does not return: when `accept` fails it waits
+/// Answers every request with what `handler` makes of it and its body. If a body is still to be read, the handler is asked first with None in its place: an
+/// answer to that is sent at once, and the connection closes, so that a request which nobody wants does not hold its place while its body
+/// comes. With None it gives, the body is read and it is asked again. To that it has to give an answer, or 500 is sent. It does not return: when `accept` fails it waits
 /// and goes on. An answer to `HEAD` keeps the length of its body, and the body is not sent.
 ///
 /// The handler runs on many threads at once, and has to be proved never to panic, since a panic ends the process.
@@ -115,7 +118,7 @@ impl From<Stop> for Bad {
 #[unconfined]
 pub fn serve<H>(listener: TcpListener, limits: Limits, handler: Arc<H>) -> io::Result<()>
 where
-    H: Fn(&Request, &[u8]) -> Answer + Unconditional + Send + Sync + Drop + 'static,
+    H: Fn(&Request, Option<&[u8]>) -> Option<Answer> + Unconditional + Send + Sync + Drop + 'static,
     requires never_panics { (call self it : _) → H-Fn.call-allows call self it panic → ⊥ }
     requires drops { (call it : _) → H-Drop.drop-allows call it panic → ⊥ }
     panics_only_if { ⊥ }
@@ -155,11 +158,11 @@ where
 }
 
 /// One of a number of places, which is free again when this is dropped.
-struct Place(Arc<AtomicUsize>);
+pub struct Place(Arc<AtomicUsize>);
 
 impl Place {
     /// None if all are taken. Only the thread that accepts takes one, so no two take the last.
-    fn take(taken: &Arc<AtomicUsize>, most: usize) -> Option<Place> {
+    pub fn take(taken: &Arc<AtomicUsize>, most: usize) -> Option<Place> {
         if taken.load(Ordering::Relaxed) >= most {
             return None;
         }
@@ -178,7 +181,7 @@ impl Drop for Place {
 #[unconfined]
 fn converse<H>(stream: &TcpStream, limits: Limits, handler: &H) -> Result<(), Bad>
 where
-    H: Fn(&Request, &[u8]) -> Answer + Unconditional,
+    H: Fn(&Request, Option<&[u8]>) -> Option<Answer> + Unconditional,
     panics_only_if { (call it : _) × H-Fn.call-allows call handler it panic }
 {
     if stream.set_nodelay(true).is_err() {
@@ -193,11 +196,23 @@ where
             Err(bad) => return refuse(stream, bad, false, limits),
         };
         let is_head = request.method.as_str() == "HEAD";
-        let body = match read_body(stream, &mut buffer, &request, limits) {
+        let length = match length_of(request.headers.as_slice(), limits.body) {
+            Ok(length) => length,
+            Err(bad) => return refuse(stream, refused(bad), is_head, limits),
+        };
+        if !matches!(length, Length::None | Length::Fixed(0)) {
+            if let Some(answer) = handler(&request, None) {
+                return send_last(stream, &answer, is_head, limits.body_ms);
+            }
+        }
+        let body = match read_body(stream, &mut buffer, &request, length, limits) {
             Ok(body) => body,
             Err(bad) => return refuse(stream, bad, is_head, limits),
         };
-        let answer = handler(&request, body.as_slice());
+        let answer = match handler(&request, Some(body.as_slice())) {
+            Some(answer) => answer,
+            None => Answer::error(500, "internal"),
+        };
         left = left.saturating_sub(1);
         if left == 0 || request.is_old || says(request.headers.as_slice(), b"connection", b"close") {
             return send_last(stream, &answer, is_head, limits.body_ms);
@@ -207,6 +222,8 @@ where
         drop(request);
         drop(body);
         drop(answer);
+        // Nor what the allocator kept of it for this thread. Without this the memory of a host grew for as long as it was watched, though it used no more.
+        std::alloc::release_kept();
         if buffer.len() == 0 {
             read_some(stream, &mut buffer, after(limits.idle_ms)?)?;
         }
@@ -215,11 +232,21 @@ where
 
 // ---- Reading
 
+/// The same for a server of another kind, with the time that the head may take. Its values may have bytes from 0x80 up, which `Values` has.
+#[unconfined]
+pub fn next_request(stream: &TcpStream, buffer: &mut Vec<u8>, ms: u64) -> Result<(Request, Values), Bad> {
+    let (head, values) = narrow(take_head(stream, buffer, LONGEST, after(ms)?)?.as_slice());
+    Ok((judged(head.as_slice())?, values))
+}
+
 /// Takes the head of the next request from `buffer`, and from the connection until it is whole.
 #[unconfined]
 fn read_head(stream: &TcpStream, buffer: &mut Vec<u8>, until: Instant) -> Result<Request, Bad> {
-    let head = take_head(stream, buffer, LONGEST, until)?;
-    let Ok(request) = read_request(head.as_slice()) else { return Err(Bad::Request); };
+    judged(take_head(stream, buffer, LONGEST, until)?.as_slice())
+}
+
+fn judged(head: &[u8]) -> Result<Request, Bad> {
+    let Ok(request) = read_request(head) else { return Err(Bad::Request); };
     if !has_host(&request) {
         return Err(Bad::Request);
     }
@@ -242,12 +269,10 @@ fn has_host(request: &Request) -> bool {
 
 /// Takes the body of a request whose head was taken. No memory is taken for a length that is only said.
 #[unconfined]
-fn read_body(stream: &TcpStream, buffer: &mut Vec<u8>, request: &Request, limits: Limits) -> Result<Vec<u8>, Bad> {
-    let length = match length_of(request.headers.as_slice(), limits.body) {
-        Ok(Length::None) | Ok(Length::Fixed(0)) => return Ok(Vec::new()),
-        Ok(length) => length,
-        Err(bad) => return Err(refused(bad)),
-    };
+fn read_body(stream: &TcpStream, buffer: &mut Vec<u8>, request: &Request, length: Length, limits: Limits) -> Result<Vec<u8>, Bad> {
+    if matches!(length, Length::None | Length::Fixed(0)) {
+        return Ok(Vec::new());
+    }
     let until = after(limits.body_ms)?;
     // A client that has sent some of the body does not wait to be asked for it.
     if buffer.len() == 0 && !request.is_old && says(request.headers.as_slice(), b"expect", b"100-continue") {
@@ -270,7 +295,7 @@ fn refused(bad: BodyBad) -> Bad {
 }
 
 /// Whether a header of this name has this option, among those that a comma parts. Both are in lower case.
-fn says(headers: &[(String, String)], key: &[u8], option: &[u8]) -> bool {
+pub fn says(headers: &[(String, String)], key: &[u8], option: &[u8]) -> bool {
     for (name, value) in headers {
         if is_called(name.as_bytes(), key) && lists(value.as_bytes(), option) {
             return true;
@@ -307,6 +332,17 @@ fn refuse(stream: &TcpStream, bad: Bad, is_head: bool, limits: Limits) -> Result
 #[unconfined]
 fn send_last(stream: &TcpStream, answer: &Answer, is_head: bool, ms: u64) -> Result<(), Bad> {
     send(stream, answer, is_head, true, ms)?;
+    read_on(stream)
+}
+
+/// Gives the client a while to read the last answer, which was sent.
+#[unconfined]
+pub fn linger(stream: &TcpStream) {
+    let _ = read_on(stream);
+}
+
+#[unconfined]
+fn read_on(stream: &TcpStream) -> Result<(), Bad> {
     if stream.shutdown(Shutdown::Write).is_err() {
         return Ok(());
     }

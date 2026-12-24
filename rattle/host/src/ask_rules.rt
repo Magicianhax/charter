@@ -1,0 +1,478 @@
+//! The questions of `charter-host ask` about leases, homes and their records: `R`, `S`, `N`, `l` and `t` (rattle/README.md, "Questions").
+//! The rules have the names here that they have in TypeScript, so that a test has one name for both.
+
+use std::io::ErrorKind;
+use std::thread;
+
+use crate::ask::{count, shape};
+use crate::base::json::{self, Json};
+use crate::base::store;
+use crate::kept::{self, HomeRecord};
+use crate::lease::{self, CloseReason, Lease, Refused, Tick};
+use crate::offer::number;
+use crate::records::{Contents, Records, Unsaved};
+use crate::shapes::{Record, lease_json, read_home, read_lease, reason_name, whole_pairs};
+use crate::sleep::{self, Repeat, Schedule};
+use crate::slots;
+
+#[unconfined]
+pub fn answer(operation: u8, bytes: &[u8]) -> Result<Json, String> {
+    if operation == b'N' {
+        return match json::read(whole_pairs(bytes).as_slice()) {
+            Ok(v) => Ok(v),
+            Err(_) => Err("not_json".to_string()),
+        };
+    }
+    let Ok(Json::Arr(items)) = json::read(bytes) else { return Err(shape()); };
+    match operation {
+        b'R' => {
+            let [lease, Json::Arr(steps)] = items.as_slice() else { return Err(shape()); };
+            let mut l = read_lease(lease.clone())?;
+            let mut out: Vec<Json> = Vec::new();
+            for step in steps {
+                let Json::Arr(step) = step else { return Err(shape()); };
+                let said = rule(&mut l, step.as_slice())?;
+                out.push(pair(said, lease_json(&l).unwrap_or(Json::Null)));
+            }
+            Ok(Json::Arr(out))
+        }
+        b'S' => place(items.as_slice()),
+        b'l' => {
+            let [Json::Str(dir), Json::Bool(has_homes), Json::Arr(steps)] = items.as_slice() else { return Err(shape()); };
+            let records = Records::open(dir.as_str(), *has_homes)?;
+            let mut out: Vec<Json> = Vec::new();
+            for step in steps {
+                let Json::Arr(step) = step else { return Err(shape()); };
+                out.push(record_step(&records, dir.as_str(), step.as_slice())?);
+            }
+            Ok(Json::Arr(out))
+        }
+        _ => {
+            let [Json::Str(dir), threads, changes] = items.as_slice() else { return Err(shape()); };
+            at_once(dir.as_str(), count(threads)?, count(changes)?)
+        }
+    }
+}
+
+fn pair(a: Json, b: Json) -> Json {
+    let mut out: Vec<Json> = Vec::new();
+    out.push(a);
+    out.push(b);
+    Json::Arr(out)
+}
+
+fn word(it: &str) -> Json {
+    Json::Str(it.to_string())
+}
+
+fn reason(it: Option<CloseReason>) -> Json {
+    match it {
+        Some(it) => word(reason_name(it)),
+        None => Json::Null,
+    }
+}
+
+fn or_null(n: Option<u64>) -> Json {
+    match n {
+        Some(n) => number(n),
+        None => Json::Null,
+    }
+}
+
+/// A price, which is text since it may be over 2^53.
+fn price(v: &Json) -> Result<u64, String> {
+    let Json::Str(it) = v else { return Err(shape()); };
+    match it.as_str().parse::<u64>() {
+        Ok(n) => Ok(n),
+        Err(_) => Err(shape()),
+    }
+}
+
+/// `[wakeAt or null, everyMinutes or null, awakeMinutes or null]`.
+fn schedule(v: &Json) -> Result<Schedule, String> {
+    let Json::Arr(items) = v else { return Err(shape()); };
+    let [wake_at, every, awake] = items.as_slice() else { return Err(shape()); };
+    let wake_at = match wake_at {
+        Json::Null => None,
+        _ => Some(count(wake_at)?),
+    };
+    let repeat = match every {
+        Json::Null => None,
+        _ => Some(Repeat { every_minutes: count(every)?, awake_minutes: count(awake)? }),
+    };
+    Ok(Schedule { wake_at, repeat })
+}
+
+fn schedule_json(it: Schedule) -> Json {
+    let mut out: Vec<Json> = Vec::new();
+    out.push(or_null(it.wake_at));
+    out.push(match it.repeat { Some(repeat) => number(repeat.every_minutes), None => Json::Null });
+    out.push(match it.repeat { Some(repeat) => number(repeat.awake_minutes), None => Json::Null });
+    Json::Arr(out)
+}
+
+/// One rule of lease.rt or sleep.rt, on this lease. The step is the name of the rule and what it takes besides the lease.
+fn rule(l: &mut Lease, step: &[Json]) -> Result<Json, String> {
+    let Some((Json::Str(name), args)) = step.split_first() else { return Err(shape()); };
+    let name = name.as_str();
+    Ok(match args {
+        [] => match name {
+            "onBootFailed" => { lease::on_boot_failed(l); Json::Null }
+            "onHomeRestarted" => { lease::on_home_restarted(l); Json::Null }
+            "isLive" => Json::Bool(lease::is_live(l)),
+            "isHome" => Json::Bool(lease::is_home(l)),
+            "webOff" => Json::Bool(lease::web_off(l)),
+            "webStatic" => Json::Bool(lease::web_static(l)),
+            "asleep" => Json::Bool(sleep::asleep(l)),
+            "hoursPerPaidHour" => number(sleep::hours_per_paid_hour(l)),
+            "boxLeft" => Json::Bool(sleep::box_left(l)),
+            "holdsBox" => Json::Bool(sleep::holds_box(l)),
+            _ => return Err(shape()),
+        },
+        [a] => match name {
+            "onBooted" => { lease::on_booted(l, count(a)?); Json::Null }
+            "onJobExit" => { lease::on_job_exit(l, count(a)?); Json::Null }
+            "due" => reason(lease::due(l, count(a)?)),
+            "leaseTickPrice" => Json::Str(lease::lease_tick_price(l, price(a)?).to_string()),
+            "windowEnded" => Json::Bool(sleep::window_ended(l, count(a)?)),
+            "reschedule" => { sleep::reschedule(l, schedule(a)?); Json::Null }
+            "awakeMsLeft" => number(sleep::awake_ms_left(l, count(a)?)),
+            "wokeUp" => { sleep::woke_up(l, count(a)?); Json::Null }
+            "withoutInterval" => Json::Bool(sleep::without_interval(l, count(a)?)),
+            "wakeDue" => Json::Bool(sleep::wake_due(l, count(a)?)),
+            "parseSleep" => match sleep::parse_sleep(a) {
+                Some(it) => schedule_json(it),
+                None => Json::Null,
+            },
+            _ => return Err(shape()),
+        },
+        [a, b] => match name {
+            "fallAsleep" => {
+                let schedule = match b {
+                    Json::Null => None,
+                    _ => Some(schedule(b)?),
+                };
+                sleep::fall_asleep(l, count(a)?, schedule);
+                Json::Null
+            }
+            "nextWake" => or_null(sleep::next_wake(schedule(a)?, count(b)?)),
+            "ticksNeeded" => number(sleep::ticks_needed(l, count(a)?, count(b)?)),
+            _ => return Err(shape()),
+        },
+        [index, now, interval] => {
+            if name != "onTick" {
+                return Err(shape());
+            }
+            word(match lease::on_tick(l, count(index)?, count(now)?, count(interval)?) {
+                Ok(Tick::Added) => "added",
+                Ok(Tick::Counted) => "counted",
+                Err(Refused::NotRunning) => "not_running",
+                Err(Refused::OutOfOrder) => "out_of_order",
+                Err(Refused::NoTime) => "no_time",
+            })
+        }
+        _ => return Err(shape()),
+    })
+}
+
+fn read_all<T: Record + Drop>(v: &Json) -> Result<Vec<T>, String> {
+    let Json::Arr(items) = v else { return Err(shape()); };
+    let mut out: Vec<T> = Vec::new();
+    for item in items.as_slice() {
+        out.push(T::read(item.clone())?);
+    }
+    Ok(out)
+}
+
+fn all_json<T: Record>(items: &[T]) -> Json {
+    let mut out: Vec<Json> = Vec::new();
+    for item in items {
+        out.push(item.json().unwrap_or(Json::Null));
+    }
+    Json::Arr(out)
+}
+
+/// A rule of slots.rt or kept.rt, or one of lease.rt that takes no lease or many. The first item is its name.
+fn place(items: &[Json]) -> Result<Json, String> {
+    let Some((Json::Str(name), args)) = items.split_first() else { return Err(shape()); };
+    Ok(match (name.as_str(), args) {
+        ("mayOpen", [live, max, homes, max_homes, Json::Bool(is_home)]) => {
+            Json::Bool(slots::may_open(count(live)?, count(max)?, count(homes)?, count(max_homes)?, *is_home))
+        }
+        ("refusal", [leases, new, now, max, max_homes]) => {
+            let leases = read_all::<Lease>(leases)?;
+            reason(slots::refusal(leases.as_slice(), &read_lease(new.clone())?, count(now)?, count(max)?, count(max_homes)?))
+        }
+        ("homesFree", [leases, max_homes, fit, now]) => {
+            let fit = match fit {
+                Json::Null => None,
+                _ => Some(count(fit)?),
+            };
+            number(slots::homes_free(read_all::<Lease>(leases)?.as_slice(), count(max_homes)?, fit, count(now)?))
+        }
+        ("isHomeHeld", [leases, Json::Str(home_id), except]) => {
+            let except = match except {
+                Json::Str(id) => Some(id.as_str()),
+                _ => None,
+            };
+            Json::Bool(slots::is_home_held(read_all::<Lease>(leases)?.as_slice(), home_id.as_str(), except))
+        }
+        ("allocatePort", [homes]) => match slots::allocate_port(read_all::<HomeRecord>(homes)?.as_slice()) {
+            Some(port) => number(port as u64),
+            None => Json::Null,
+        },
+        ("retentionMsOf", [home]) => number(kept::retention_ms_of(&read_home(home.clone())?)),
+        ("isSweepDue", [home, Json::Bool(is_held), now]) => {
+            Json::Bool(kept::is_sweep_due(&read_home(home.clone())?, *is_held, count(now)?))
+        }
+        ("markPaidClosed", [homes, leases, Json::Str(home_id), interval, now]) => {
+            let mut homes = read_all::<HomeRecord>(homes)?;
+            let leases = read_all::<Lease>(leases)?;
+            let is_known = kept::mark_paid_closed(&mut homes, leases.as_slice(), home_id.as_str(), count(interval)?, count(now)?);
+            pair(Json::Bool(is_known), all_json(homes.as_slice()))
+        }
+        // A lease brings the job.
+        ("newLease", [Json::Str(id), Json::Str(offer_id), current, like, now, home_id]) => {
+            let home_id = match home_id {
+                Json::Str(id) => Some(id.as_str().to_string()),
+                _ => None,
+            };
+            let job = read_lease(like.clone())?.job.clone();
+            match lease::new_lease(id.as_str().to_string(), offer_id.as_str(), price(current)?, job, count(now)?, home_id) {
+                Some(l) => lease_json(&l).unwrap_or(Json::Null),
+                None => Json::Null,
+            }
+        }
+        _ => return Err(shape()),
+    })
+}
+
+// ---- The files
+
+/// One step with the records of a folder. A change says `ok`, or the kind of the error.
+#[unconfined]
+fn record_step(records: &Records, dir: &str, step: &[Json]) -> Result<Json, String> {
+    let Some((Json::Str(name), args)) = step.split_first() else { return Err(shape()); };
+    Ok(match (name.as_str(), args) {
+        ("read", []) => {
+            records.with(|r| pair(all_json(r.leases()), all_json(r.homes())))
+        }
+        // The texts of the two files on the disk, or null for one that is not there.
+        ("files", []) => pair(file_text(dir, "/leases.json")?, file_text(dir, "/homes.json")?),
+        // The text that each file would have if all of its records were written as one value.
+        ("asOne", []) => records.with(|r| pair(as_one(r.leases()), as_one(r.homes()))),
+        // What the host does at its start.
+        ("fixTickPrices", [current]) => {
+            let current = price(current)?;
+            changed(records.change(move |r| done(r.each_lease(lease::has_no_price, |l| lease::fix_tick_price(l, current)))))
+        }
+        ("putLease", [l]) => {
+            let l = read_lease(l.clone())?;
+            changed(records.change(move |r| done(r.put_lease(l))))
+        }
+        ("putHome", [home]) => {
+            let home = read_home(home.clone())?;
+            changed(records.change(move |r| done(r.put_home(home))))
+        }
+        ("removeHome", [Json::Str(id)]) => changed(records.change(|r| done(r.remove_home(id.as_str())))),
+        ("putBoth", [l, home]) => {
+            let (l, home) = (read_lease(l.clone())?, read_home(home.clone())?);
+            changed(records.change(move |r| {
+                r.put_lease(l);
+                r.put_home(home);
+                done(())
+            }))
+        }
+        ("putBothAndRefuse", [l, home]) => {
+            let (l, home) = (read_lease(l.clone())?, read_home(home.clone())?);
+            changed(records.change(move |r| {
+                r.put_lease(l);
+                r.put_home(home);
+                Err(())
+            }))
+        }
+        // One change of many steps, which is then saved, refused, or given a number that can't be saved.
+        ("many", [Json::Arr(steps), Json::Str(end)]) => {
+            let mut all: Vec<Step> = Vec::new();
+            for it in steps {
+                all.push(step_of(it)?);
+            }
+            changed(records.change(move |r| {
+                for it in all {
+                    match it {
+                        Step::PutLease(l) => r.put_lease(l),
+                        Step::Restart(id) => {
+                            if let Some(l) = r.lease_mut(id.as_str()) {
+                                lease::on_home_restarted(l);
+                            }
+                        }
+                        Step::RestartAll => r.each_lease(lease::is_live, |l| lease::on_home_restarted(l)),
+                        Step::PutHome(home) => r.put_home(home),
+                        Step::MarkHome(id) => {
+                            if let Some(home) = r.home_mut(id.as_str()) {
+                                home.paid_ms = Some(7);
+                            }
+                        }
+                        Step::RemoveHome(id) => r.remove_home(id.as_str()),
+                    }
+                }
+                if end.as_str() == "tooLate" {
+                    r.each_lease(|_| true, |l| l.paid_through = Some(crate::config::LARGEST.saturating_add(1)));
+                }
+                if end.as_str() == "refuse" { Err(()) } else { done(()) }
+            }))
+        }
+        // The first number that no record may have.
+        ("tooLate", [Json::Str(id)]) => changed(records.change(|r| {
+            if let Some(l) = r.lease_mut(id.as_str()) {
+                l.paid_through = Some(crate::config::LARGEST.saturating_add(1));
+            }
+            done(())
+        })),
+        ("warning", [now]) => match records.warning(count(now)?) {
+            Some(line) => Json::Str(line),
+            None => Json::Null,
+        },
+        _ => return Err(shape()),
+    })
+}
+
+#[unconfined]
+fn file_text(dir: &str, name: &str) -> Result<Json, String> {
+    let mut path = dir.to_string();
+    path.push_str(name);
+    match store::load_bytes(path.as_str()) {
+        Ok(Some(bytes)) => Ok(Json::Str(String::from_utf8(bytes).map_err(|_| shape())?)),
+        Ok(None) => Ok(Json::Null),
+        Err(_) => Err("can't read a file".to_string()),
+    }
+}
+
+fn as_one<T: Record>(items: &[T]) -> Json {
+    let mut out: Vec<u8> = Vec::new();
+    json::write(&all_json(items), &mut out);
+    Json::Str(String::from_utf8(out).unwrap_or(String::new()))
+}
+
+#[derive(Drop)]
+enum Step {
+    PutLease(Lease),
+    Restart(String),
+    RestartAll,
+    PutHome(HomeRecord),
+    MarkHome(String),
+    RemoveHome(String),
+}
+
+fn step_of(v: &Json) -> Result<Step, String> {
+    let Json::Arr(it) = v else { return Err(shape()); };
+    let Some((Json::Str(name), args)) = it.split_first() else { return Err(shape()); };
+    Ok(match (name.as_str(), args) {
+        ("putLease", [l]) => Step::PutLease(read_lease(l.clone())?),
+        ("restart", [Json::Str(id)]) => Step::Restart(id.clone()),
+        ("restartAll", []) => Step::RestartAll,
+        ("putHome", [home]) => Step::PutHome(read_home(home.clone())?),
+        ("markHome", [Json::Str(id)]) => Step::MarkHome(id.clone()),
+        ("removeHome", [Json::Str(id)]) => Step::RemoveHome(id.clone()),
+        _ => return Err(shape()),
+    })
+}
+
+fn done(_: ()) -> Result<(), ()> {
+    Ok(())
+}
+
+fn changed(it: Result<(), Unsaved<()>>) -> Json {
+    word(match it {
+        Ok(()) => "ok",
+        Err(Unsaved::Declined(())) => "refused",
+        Err(Unsaved::Unwritten(error)) => match error.kind() {
+            ErrorKind::InvalidInput => "InvalidInput",
+            ErrorKind::Unsupported => "Unsupported",
+            ErrorKind::NotFound => "NotFound",
+            ErrorKind::PermissionDenied => "PermissionDenied",
+            ErrorKind::IsADirectory => "IsADirectory",
+            ErrorKind::StorageFull => "StorageFull",
+            ErrorKind::FileTooLarge => "FileTooLarge",
+            _ => "io",
+        },
+    })
+}
+
+/// Many threads add 1 to the restarts of the first lease at once, some of them in a change that can't be saved, while as many read. For
+/// `[changes that were saved, reads that saw anything but what the file had]`.
+#[unconfined]
+fn at_once(dir: &str, threads: u64, changes: u64) -> Result<Json, String> {
+    let records = Records::open(dir, true)?;
+    let mut path = dir.to_string();
+    path.push_str("/leases.json");
+    let (records, path) = (&records, path.as_str());
+    let (saved, wrong) = thread::scope(|scope| {
+        let mut writers = Vec::new();
+        let mut readers = Vec::new();
+        let mut n: u64 = 0;
+        while n < threads {
+            writers.push(scope.spawn(move || write_often(records, changes)));
+            readers.push(scope.spawn(move || read_often(records, path, changes)));
+            n = n.saturating_add(1);
+        }
+        let mut saved: u64 = 0;
+        for writer in writers {
+            saved = saved.saturating_add(writer.join());
+        }
+        let mut wrong: u64 = 0;
+        for reader in readers {
+            wrong = wrong.saturating_add(reader.join());
+        }
+        (saved, wrong)
+    });
+    Ok(pair(number(saved), number(wrong)))
+}
+
+/// Every third change has a number that no record may have, so it fails.
+#[unconfined]
+fn write_often(records: &Records, changes: u64) -> u64 {
+    let mut saved: u64 = 0;
+    let mut n: u64 = 0;
+    while n < changes {
+        let is_bad = n % 3 == 2;
+        let it = records.change(|r| {
+            let first = r.leases().first().map(|l| l.id.clone());
+            if let Some(l) = first.and_then(|id| r.lease_mut(id.as_str())) {
+                lease::on_home_restarted(l);
+                if is_bad {
+                    l.paid_through = Some(u64::MAX);
+                }
+            }
+            done(())
+        });
+        if it.is_ok() {
+            saved = saved.saturating_add(1);
+        }
+        n = n.saturating_add(1);
+    }
+    saved
+}
+
+/// The file is read while the lock is held, so nothing may have come between the two.
+#[unconfined]
+fn read_often(records: &Records, path: &str, reads: u64) -> u64 {
+    let mut wrong: u64 = 0;
+    let mut n: u64 = 0;
+    while n < reads {
+        if !records.with(|r| is_as_saved(r, path)) {
+            wrong = wrong.saturating_add(1);
+        }
+        n = n.saturating_add(1);
+    }
+    wrong
+}
+
+#[unconfined]
+fn is_as_saved(r: &Contents, path: &str) -> bool {
+    let Ok(Some(saved)) = store::load(path) else { return false; };
+    let (mut a, mut b): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+    json::write(&saved, &mut a);
+    json::write(&all_json(r.leases()), &mut b);
+    a.as_slice() == b.as_slice()
+}

@@ -1,0 +1,23 @@
+-- Charging a voucher.
+--
+-- A door pays a host on one channel, and signs each voucher for a running total: what was charged before, and one price more
+-- (src/payment.rt). What was charged before comes from the channel's record. When there is none it comes from the voucher itself,
+-- and then this says nothing about earlier charges.
+
+from RattleGenerated.Prelude use cond, eqb, leb, ltb, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.job.types use BelowClaimed, Mismatch, OverBalance, To, payment-Charge as Charge
+
+-- The first of the three that is wrong is the answer.
+abbrev pub decide_charge : (old price signed balance claimed : ℕ) → Charge
+decide_charge old price signed balance claimed =
+    cond (eqb signed (old + price))
+      (cond (leb signed balance)
+        (cond (ltb claimed signed) (To signed) BelowClaimed)
+        OverBalance)
+      Mismatch
+
+-- The rule itself: the new total is one price over the old one, it is the number that was signed, the channel holds that much, and
+-- it is more than what the host has collected already.
+abbrev pub Charges : (old price signed balance claimed total : ℕ) → Type 0
+Charges old price signed balance claimed total =
+    (total ≡ old + price) × (total ≡ signed) × (signed ≤ balance) × (claimed < signed)

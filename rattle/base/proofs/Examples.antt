@@ -2,7 +2,7 @@
 
 from Rattle.job.crate.proofs.Base.Numbers use integer_has_no_point
 from Rattle.job.specs.Base.Http use Header, Says, head, header_line, joined, length_lines, lines, status_line
-from Rattle.job.specs.Base.Json use WellFormed, steps, written
+from Rattle.job.specs.Base.Json use HasNone, IsLast, WellFormed, members, steps, written
 from Rattle.job.specs.Base.Lines use joined as joined_lines
 from Rattle.job.types use
     Arr, Chunked, Fixed, Int, Null, Obj, Raw, Start, Str, Bool as Truth, None as NotSaid,
@@ -10,7 +10,7 @@ from Rattle.job.types use
     base-json-Json-Obj-pair-list-cons as Members-cons,
     base-json-Json-Obj-pair-list-nil as Members-nil, base-json-Json-Obj-pair-make as Member-make,
     base-json-Json-list-cons as Items-cons, base-json-Json-list-nil as Items-nil
-from RattleGenerated.Prelude use List, [], inl, pos, refl, true, ℕ, ◌∷◌, ◌≡◌
+from RattleGenerated.Prelude use List, [], inl, inr, pos, refl, true, ℕ, ◌∷◌, ◌≡◌
 from RattleIntegers.Integer use negsuc
 from std.Path use ap, sym
 from text.TextBytes use bytes
@@ -40,6 +40,21 @@ some_object = Obj (Members-cons (Member-make (bytes "a") (Raw (bytes "1.50"))) M
 it_is_well_formed_too : WellFormed some_object
 it_is_well_formed_too =
     (omega, (((97 ∷ [], (inl omega, tt), refl), (refl, λ n _ is. integer_has_no_point n (sym (ap (steps Start) is)))), tt))
+
+-- Of the two members with the key `a`, `get` may give the last alone, and it may not say that there is none.
+the_last : IsLast (bytes "a") (Str (34 ∷ 10 ∷ 31 ∷ 47 ∷ [])) (members everything)
+the_last = inr (inl (refl, refl, tt))
+
+not_the_first : (it : Json) → IsLast (bytes "a") it (members everything) → it ≡ Str (34 ∷ 10 ∷ 31 ∷ 47 ∷ [])
+not_the_first it (inl (_, _, none)) = absurd (none.0 refl)
+not_the_first it (inr (inl (_, is, _))) = sym is
+not_the_first it (inr (inr never)) = absurd never
+
+there_is_one : HasNone (bytes "a") (members everything) → ⊥
+there_is_one none = none.0 refl
+
+another_key : HasNone (bytes "b") (members everything)
+another_key = ((λ is. absurd (cc only is)), ((λ is. absurd (cc only is)), tt))
 
 -- ---- http
 

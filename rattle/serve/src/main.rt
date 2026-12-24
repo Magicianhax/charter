@@ -36,12 +36,13 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Errno};
+use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::{Arc, Mutex};
 
 mod base;
 
+use base::framed::{OUTPUT, write_all};
 use base::http::client::{CallBad, To, call, sign_with};
 use base::http::head::{Request, cut};
 use base::http::server::{Answer, Limits, serve};
@@ -50,7 +51,6 @@ use base::sha256::hex;
 use base::store;
 
 const INPUT: u32 = 0;
-const OUTPUT: u32 = 1;
 
 /// The most bytes of input: 16 MiB.
 const LONGEST: usize = 16777216;
@@ -178,12 +178,12 @@ fn listen(folder: Option<String>, port: u16, limits: Limits) {
     let Ok(address) = listener.local_addr() else { return; };
     let mut line = address.port().to_string();
     line.push('\n');
-    if write_all(line.as_bytes()).is_ok() {
+    if write_all(OUTPUT, line.as_bytes()).is_ok() {
         let keeper = match folder {
             Some(folder) => Some(Keeper::new(folder.as_str())),
             None => None,
         };
-        let handler = move |request: &Request, body: &[u8]| answer(request, body, keeper.as_ref());
+        let handler = move |request: &Request, body: Option<&[u8]>| body.map(|body| answer(request, body, keeper.as_ref()));
         let _ = serve(listener, limits, Arc::new(handler));
     }
 }
@@ -295,6 +295,7 @@ fn failed(bad: CallBad) -> Json {
         CallBad::NoAnswer => "NoAnswer",
         CallBad::Head => "Head",
         CallBad::Body => "Body",
+        CallBad::Over => "Over",
     })
 }
 
@@ -342,16 +343,6 @@ fn read_input() -> Option<Vec<u8>> {
     }
 }
 
-/// A write may take only some of the bytes.
-#[unconfined]
-fn write_all(mut bytes: &[u8]) -> Result<(), Errno> {
-    while bytes.len() > 0 {
-        let written = io::write(OUTPUT, bytes)?;
-        bytes = bytes.split_at(written).1;
-    }
-    Ok(())
-}
-
 /// Runs the command of this name, and says whether it wrote an answer. None if there is no such command.
 #[unconfined]
 fn ask(name: &[u8]) -> Option<bool> {
@@ -371,7 +362,7 @@ fn ask(name: &[u8]) -> Option<bool> {
     let mut out: Vec<u8> = Vec::new();
     json::write(&it, &mut out);
     out.push(b'\n');
-    Some(write_all(out.as_slice()).is_ok())
+    Some(write_all(OUTPUT, out.as_slice()).is_ok())
 }
 
 /// The argument, if there is only one. The program's own name is the first.

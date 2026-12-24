@@ -1,0 +1,81 @@
+//! Who signed: the address whose key made a signature, as viem's `recoverAddress` and `recoverMessageAddress` find it. No
+//! contract says that it is right: src/rattle-base/signer.test.ts compares the two.
+//!
+//! A signature is taken in the one form that viem writes: `0x`, then r, s and v as 65 bytes in lower-case hex, with v as 27
+//! or 28 and s in the lower half. None is the answer to any other text, and to one that no key can have made. **An address
+//! says only whose key it was.** About half of all r and s in that form give some address, so the caller has to compare it
+//! with the one that it expects.
+
+use super::keccak::keccak256;
+use super::secp256k1::{number, recover};
+use super::sha256::{hex, unhex};
+
+pub type Address = [u8; 20];
+
+/// The address that `0x` and 40 hex digits write: all in lower case, or with the capitals that are its checksum (EIP-55).
+/// None for any other text, as viem's `isAddress` says.
+pub fn parse_address(text: &str) -> Option<Address> {
+    // Before any memory is taken for it, as below.
+    if text.len() != 42 {
+        return None;
+    }
+    let digits = text.strip_prefix("0x")?;
+    let lower = digits.to_ascii_lowercase();
+    let bytes = unhex(lower.as_str())?;
+    let &[a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t] = bytes.as_slice() else { return None; };
+    if digits != lower.as_str() && digits != capitals(lower.as_str()).as_str() {
+        return None;
+    }
+    Some([a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t])
+}
+
+/// The address as `0x` and 40 hex digits, with the capitals that are its checksum, as viem's `getAddress` writes it.
+pub fn checksummed(address: &Address) -> String {
+    let mut out = "0x".to_string();
+    out.push_str(capitals(hex(address).as_str()).as_str());
+    out
+}
+
+/// The digits of an address with a capital wherever the digest of them has a digit over 7.
+fn capitals(lower: &str) -> String {
+    let digest = hex(&keccak256(lower.as_bytes()));
+    let mut out = String::new();
+    for (&byte, &over) in lower.as_bytes().iter().zip(digest.as_bytes()) {
+        out.push((if over > b'7' { byte.to_ascii_uppercase() } else { byte }) as char);
+    }
+    out
+}
+
+/// Who signed a digest, such as that of typed data.
+pub fn of_digest(digest: &[u8; 32], signature: &str) -> Option<Address> {
+    if signature.len() != 132 {
+        return None;
+    }
+    let bytes = unhex(signature.strip_prefix("0x")?)?;
+    let (r, rest) = bytes.as_slice().split_first_chunk::<32>()?;
+    let (s, rest) = rest.split_first_chunk::<32>()?;
+    let odd = match rest {
+        [27] => false,
+        [28] => true,
+        _ => return None,
+    };
+    let (x, y) = recover(digest, &number(r), &number(s), odd)?;
+    let mut key: Vec<u8> = Vec::new();
+    for part in [x, y] {
+        let [w0, w1, w2, w3] = part;
+        for word in [w3, w2, w1, w0] {
+            key.extend_from_slice(&word.to_be_bytes());
+        }
+    }
+    let hash = keccak256(key.as_slice());
+    let (address, _) = hash.as_slice().split_at(12).1.split_first_chunk::<20>()?;
+    Some(*address)
+}
+
+/// Who signed a message, as `personal_sign` does it (EIP-191).
+pub fn of_message(message: &str, signature: &str) -> Option<Address> {
+    let mut whole = "\x19Ethereum Signed Message:\n".to_string();
+    whole.push_str(message.len().to_string().as_str());
+    whole.push_str(message);
+    of_digest(&keccak256(whole.as_bytes()), signature)
+}

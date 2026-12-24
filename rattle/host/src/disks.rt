@@ -1,0 +1,558 @@
+//! The disks of homes: a file with an ext4 file system in each home's folder, a loop device that shows the file as a disk, and what of it
+//! fits on the machine. It is `createDisk`, `attachDisk`, `detachDisk`, `freeBytes`, `pendingGrowthBytes` and `homeDisksFit` of src/host/homes.ts.
+//!
+//! This program can't start another, so mkfs.ext4 and losetup run in containers of the image `charter-disk` (jobs/disk).
+//!
+//! **A disk is never formatted twice.** `make` formats a file that it has just made itself, in a folder that it has just made itself, and only
+//! then gives the file the name `disk.img`, by a link, which is refused if there is such a file. mkfs is only ever given that new folder. So
+//! no retry, no crash and no second host can bring it to a file that was a disk before, and a `disk.img` of this host is a whole one.
+//! What a stopped host left of a making is deleted, unless it is the only copy of a disk that was ever mounted.
+//!
+//! **A device is known by the device and inode number of the file behind it**, and never by a path, which losetup shows as its
+//! container saw it, nor by its own number, which goes to another file once it is free.
+//!
+//! Callers take turns (homes.rt). No contract speaks of any of this: that it does not panic is proved, and the rest is tested, with a
+//! stand-in (src/rattle-host/homes.test.ts) and with real devices (disks.test.ts).
+
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::linux;
+use std::os::unix::fs::MetadataExt;
+use std::time::SystemTime;
+
+use crate::base::json::Json;
+use crate::boxes::{BoxBad, BoxCode, below, joined, local, no_boot, volume_name};
+use crate::config::digits;
+use crate::docker::{self, DockerBad};
+use crate::offer::{add, number};
+use crate::shapes::is_hex;
+
+/// The image with the two tools. It is not a setting.
+pub const IMAGE: &str = "charter-disk";
+
+pub const GIB: u64 = 1073741824;
+/// What stays free on the machine once every disk is full: 3 GiB.
+const FLOOR: u64 = 3221225472;
+/// How long a tool may run. Each takes a fraction of a second.
+const TOOL_MS: u64 = 60000;
+
+/// The name of a home's disk in its folder.
+const DISK: &str = "disk.img";
+/// How the name of a folder starts in which a disk is being made.
+const UNFINISHED: &str = "new-";
+
+/// What losetup is to say of each device, and nothing else.
+const COLUMNS: &str = "NAME,BACK-MAJ:MIN,BACK-INO,RO,OFFSET,SIZELIMIT,AUTOCLEAR";
+
+/// A loop device, such as `/dev/loop3`.
+#[derive(Drop)]
+pub struct Device {
+    pub name: String,
+}
+
+// ---- What fits
+
+/// How many more disks of `gib` GiB fit in `free` bytes, once those that are there have grown by `pending`, with the floor left.
+pub fn fit(free: u64, pending: u64, gib: u64) -> u64 {
+    let Some(size) = gib.checked_mul(GIB) else { return 0; };
+    free.saturating_sub(pending).saturating_sub(FLOOR).checked_div(size).unwrap_or(0)
+}
+
+/// The bytes that this user may still write in the file system of a folder.
+#[unconfined]
+pub fn free_bytes(folder: &str) -> Option<u64> {
+    let file = File::open(folder).ok()?;
+    let mut about = [0; 120];
+    if linux::fstatfs(file.as_fd().as_raw_fd().cast_unsigned(), &mut about) != 0 {
+        return None;
+    }
+    // f_bsize and f_bavail of `struct statfs`.
+    let size = u64::from_le_bytes(*about.as_slice().get(8..16)?.first_chunk::<8>()?);
+    let blocks = u64::from_le_bytes(*about.as_slice().get(32..40)?.first_chunk::<8>()?);
+    Some(blocks.saturating_mul(size))
+}
+
+/// The bytes by which the disks in the folder of the homes may still grow. A disk is sparse: a renter can fill what it does not hold yet without
+/// asking. A folder that is not there has none, and one that can't be read is an error.
+#[unconfined]
+pub fn pending_growth(homes: &str) -> io::Result<u64> {
+    let entries = match fs::read_dir(homes) {
+        Ok(it) => it,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound) => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut sum: u64 = 0;
+    for entry in entries {
+        // As in the other host, what has no disk that can be looked at counts nothing.
+        let Ok(about) = fs::metadata(entry?.path().join(DISK)) else { continue; };
+        if about.is_file() {
+            sum = sum.saturating_add(about.len().saturating_sub(about.blocks().saturating_mul(512)));
+        }
+    }
+    Ok(sum)
+}
+
+// ---- The file
+
+/// The folder of a home. Every way to one goes through here, and an id is 16 digits of lower-case hex.
+pub fn folder_of(homes: &str, home_id: &str) -> Result<String, BoxBad> {
+    volume_name(home_id)?;
+    Ok(below(homes, home_id))
+}
+
+/// Whether there is a disk. Anything else with its name, or a failure to look, is an error: a disk that can't be seen is not one that is missing.
+#[unconfined]
+pub fn is_there(homes: &str, home_id: &str) -> Result<bool, BoxBad> {
+    Ok(identity(homes, home_id)?.is_some())
+}
+
+/// Which file it is, for as long as it is there or a device has it.
+#[derive(Clone, Copy)]
+pub struct Identity {
+    device: u64,
+    inode: u64,
+}
+
+/// Whether the disk of a home is this very file.
+#[unconfined]
+pub fn is_it(homes: &str, home_id: &str, file: Identity) -> bool {
+    match identity(homes, home_id) {
+        Ok(Some(it)) => is_same(it, file),
+        _ => false,
+    }
+}
+
+fn is_same(a: Identity, b: Identity) -> bool {
+    a.device == b.device && a.inode == b.inode
+}
+
+#[unconfined]
+fn identity(homes: &str, home_id: &str) -> Result<Option<Identity>, BoxBad> {
+    identity_at(below(folder_of(homes, home_id)?.as_str(), DISK).as_str())
+}
+
+#[unconfined]
+fn identity_at(path: &str) -> Result<Option<Identity>, BoxBad> {
+    match fs::symlink_metadata(path) {
+        Ok(about) if about.is_file() => Ok(Some(Identity { device: about.dev(), inode: about.ino() })),
+        Ok(_) => Err(local("disk.img is not a file")),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound) => Ok(None),
+        Err(_) => Err(local("can't look at disk.img")),
+    }
+}
+
+/// Makes the disk of a home, whose folder is there: `bytes` long, with a file system whose top folder is `owner`'s (`<user>:<group>`). It is
+/// an error if there is one. After any error there is no `disk.img` that was not there before. It gives the file that it made.
+#[unconfined]
+pub fn make(socket: &str, homes: &str, home_id: &str, bytes: u64, owner: &str) -> Result<Identity, BoxBad> {
+    let folder = folder_of(homes, home_id)?;
+    if is_there(homes, home_id)? {
+        return Err(local("there is a disk already"));
+    }
+    if let Some(left) = clear_unfinished(socket, homes, home_id)? {
+        let mut why = joined("home ", home_id);
+        why.push_str(" has no disk.img, but a disk that may have been used is in ");
+        why.push_str(left.as_str());
+        return Err(BoxBad { code: BoxCode::DiskMissing, why, may_pass: true });
+    }
+    let moment = moment();
+    let unfinished = below(folder.as_str(), joined(UNFINISHED, moment.as_str()).as_str());
+    // Not one that is there.
+    if DirBuilder::new().create(unfinished.as_str()).is_err() {
+        return Err(local("can't make a folder for a new disk"));
+    }
+    let done = make_in(socket, unfinished.as_str(), folder.as_str(), maker(home_id, moment.as_str()).as_str(), bytes, owner);
+    // Once the disk has its name, this takes away the first of two.
+    let _ = fs::remove_dir_all(unfinished.as_str());
+    done
+}
+
+#[unconfined]
+fn make_in(socket: &str, unfinished: &str, folder: &str, container: &str, bytes: u64, owner: &str) -> Result<Identity, BoxBad> {
+    let failed = |what: &str| local(what);
+    let path = below(unfinished, DISK);
+    let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(path.as_str()) else {
+        return Err(failed("can't make the file of a new disk"));
+    };
+    let Ok(bytes) = usize::try_from(bytes) else { return Err(failed("a disk of this size can't be made")); };
+    if linux::ftruncate(file.as_fd().as_raw_fd().cast_unsigned(), bytes) != 0 {
+        return Err(failed("a disk of this size can't be made"));
+    }
+    let Ok(about) = file.metadata() else { return Err(failed("can't look at the file of a new disk")); };
+    // The user of this host, whose file it is.
+    let mut user = about.uid().to_string();
+    user.push(':');
+    user.push_str(about.gid().to_string().as_str());
+    let owner = joined("root_owner=", owner);
+    let command = ["mkfs.ext4", "-F", "-q", "-m", "0", "-E", owner.as_str(), "/new/disk.img"];
+    run_as(socket, container, &command, Rights::Of(user.as_str(), unfinished))?;
+    if file.sync_all().is_err() {
+        return Err(failed("can't write the new disk"));
+    }
+    let disk = below(folder, DISK);
+    match fs::hard_link(path.as_str(), disk.as_str()) {
+        Ok(()) => {}
+        // One came meanwhile.
+        Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) => return Err(failed("there is a disk already")),
+        Err(_) => return Err(failed("can't give the new disk its name")),
+    }
+    let made = Identity { device: about.dev(), inode: about.ino() };
+    if !sync_folder(folder) {
+        // Nobody has it yet, if it is the one that was linked just now.
+        if matches!(identity_at(disk.as_str()), Ok(Some(it)) if is_same(it, made)) {
+            let _ = fs::remove_file(disk.as_str());
+        }
+        return Err(failed("can't write the folder of the new disk"));
+    }
+    Ok(made)
+}
+
+/// Puts on the disk of the machine which names are in a folder. False if that failed.
+#[unconfined]
+pub fn sync_folder(folder: &str) -> bool {
+    match File::open(folder) {
+        Ok(mut it) => it.sync_all().is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// The container that formats in the folder of this moment. It has a name of its own, so that no other call can start or stop it by mistake.
+fn maker(home_id: &str, moment: &str) -> String {
+    let mut out = joined("charter-disk-", home_id);
+    out.push('-');
+    out.push_str(moment);
+    out
+}
+
+/// Takes away the folders in which a host that was stopped was making a disk, each after its container, which may still be at it.
+///
+/// The file in one is a half-made disk, or a whole one that never got its name, or `disk.img` itself by a second name. All of these
+/// may go. But if `disk.img` was lost since, that second name is the only one of a disk that a renter may have used. So a file stays, with its folder, if it
+/// is not `disk.img` and was ever mounted, or if that can't be told. It gives the folder of one that stays.
+#[unconfined]
+pub fn clear_unfinished(socket: &str, homes: &str, home_id: &str) -> Result<Option<String>, BoxBad> {
+    let failed = || local("can't clear the folder of the home");
+    let folder = folder_of(homes, home_id)?;
+    let disk = identity(homes, home_id)?;
+    let mut left = None;
+    let Ok(entries) = fs::read_dir(folder.as_str()) else { return Err(failed()); };
+    for entry in entries {
+        let Ok(entry) = entry else { return Err(failed()); };
+        let name = entry.file_name();
+        let Some(moment) = name.as_encoded_bytes().strip_prefix(UNFINISHED.as_bytes()) else { continue; };
+        let Ok(moment) = str::from_utf8(moment) else { continue; };
+        if !is_hex(moment, 16) {
+            continue;
+        }
+        if let Err(from) = docker::remove(socket, maker(home_id, moment).as_str()) {
+            return Err(no_boot("clear", from));
+        }
+        let unfinished = below(folder.as_str(), joined(UNFINISHED, moment).as_str());
+        let path = below(unfinished.as_str(), DISK);
+        let may_go = match (identity_at(path.as_str()), disk) {
+            (Ok(None), _) => true,
+            (Ok(Some(it)), Some(disk)) if is_same(it, disk) => true,
+            (Ok(Some(_)), _) => matches!(was_mounted(path.as_str()), Ok(false)),
+            (Err(_), _) => false,
+        };
+        if may_go {
+            let _ = fs::remove_dir_all(unfinished.as_str());
+        } else {
+            left = Some(unfinished);
+        }
+    }
+    Ok(left)
+}
+
+/// The path of a disk that a making left in the folder of a home, if there is one, for the log. It changes nothing.
+#[unconfined]
+pub fn unfinished_disk(homes: &str, home_id: &str) -> Option<String> {
+    let folder = folder_of(homes, home_id).ok()?;
+    let entries = fs::read_dir(folder.as_str()).ok()?;
+    for entry in entries {
+        let Ok(entry) = entry else { continue; };
+        let name = entry.file_name();
+        let Ok(name) = str::from_utf8(name.as_encoded_bytes()) else { continue; };
+        let Some(moment) = name.strip_prefix(UNFINISHED) else { continue; };
+        if !is_hex(moment, 16) {
+            continue;
+        }
+        let path = below(below(folder.as_str(), name).as_str(), DISK);
+        if matches!(identity_at(path.as_str()), Ok(Some(_))) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Whether Linux ever mounted the file system in this file to write to it: it then puts down the time and counts it, and mkfs leaves both 0. A file that
+/// has no file system was never a disk.
+#[unconfined]
+fn was_mounted(path: &str) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(1024))?;
+    let mut block = [0; 64];
+    match file.read_exact(&mut block) {
+        Ok(()) => {}
+        Err(error) if matches!(error.kind(), ErrorKind::UnexpectedEof) => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    // s_mtime, s_mnt_count and s_magic of `struct ext4_super_block`.
+    let (time, count, magic) = (block.as_slice().get(44..48), block.as_slice().get(52..54), block.as_slice().get(56..58));
+    if magic != Some(&[0x53, 0xef]) {
+        return Ok(false);
+    }
+    Ok(time != Some(&[0, 0, 0, 0]) || count != Some(&[0, 0]))
+}
+
+/// The time in nanoseconds, in hex, for a name that no other has. What is made with it is made only if there is none of the name.
+#[unconfined]
+pub fn moment() -> String {
+    let since = match SystemTime::UNIX_EPOCH.try_elapsed() {
+        Ok(it) => u64::try_from(it.as_nanos()).unwrap_or(0),
+        Err(_) => 0,
+    };
+    crate::base::sha256::hex(&since.to_be_bytes())
+}
+
+// ---- The device
+
+/// The device that the disk of a home is on, attached if it was on none. It is an error if there are two, since their file systems would know
+/// nothing of each other, or if it is not a device for the whole file, to read and to write, that stays.
+#[unconfined]
+pub fn attach(socket: &str, homes: &str, home_id: &str) -> Result<Device, BoxBad> {
+    let Some(file) = identity(homes, home_id)? else { return Err(local("there is no disk")); };
+    let mut found = devices_of(socket, home_id, file)?;
+    if found.len() == 0 {
+        let folder = folder_of(homes, home_id)?;
+        // What it prints is not asked for: the list says which device has the file. With --nooverlap it takes the one that has it, if one came meanwhile.
+        run(socket, home_id, &["losetup", "--find", "--show", "--nooverlap", "/disk/disk.img"], Rights::All(Some(folder.as_str())))?;
+        found = devices_of(socket, home_id, file)?;
+    }
+    whole(found)
+}
+
+/// Stops unless the disk of a home is on this device now, and as it should be. A device may have been let go, and its number given to
+/// another disk, since `attach` looked.
+#[unconfined]
+pub fn check(socket: &str, homes: &str, home_id: &str, device: &Device) -> Result<(), BoxBad> {
+    let Some(file) = identity(homes, home_id)? else { return Err(local("there is no disk")); };
+    let now = whole(devices_of(socket, home_id, file)?)?;
+    if now.name.as_str() == device.name.as_str() {
+        return Ok(());
+    }
+    let mut why = "the disk is on ".to_string();
+    why.push_str(now.name.as_str());
+    why.push_str(", and its volume on ");
+    why.push_str(device.name.as_str());
+    Err(local(why.as_str()))
+}
+
+/// The one device of a list, if it is for the whole file, to read and to write, and stays.
+fn whole(mut found: Vec<Loop>) -> Result<Device, BoxBad> {
+    let count = found.len();
+    let (Some(it), None) = (found.pop(), found.pop()) else {
+        let mut why = "the disk is attached ".to_string();
+        why.push_str((count as u64).to_string().as_str());
+        why.push_str(" times");
+        return Err(local(why.as_str()));
+    };
+    let wrong = if it.is_read_only {
+        "read-only"
+    } else if it.is_part {
+        "as a part of it"
+    } else if it.is_let_go {
+        "and being let go"
+    } else {
+        return Ok(Device { name: it.name });
+    };
+    let mut why = "the disk is attached ".to_string();
+    why.push_str(wrong);
+    why.push_str(", as ");
+    why.push_str(it.name.as_str());
+    Err(local(why.as_str()))
+}
+
+/// Lets go of every device that has the disk of a home. Linux keeps one that is in use until it is not, and then this is an error.
+#[unconfined]
+pub fn detach(socket: &str, homes: &str, home_id: &str) -> Result<(), BoxBad> {
+    let Some(file) = identity(homes, home_id)? else { return Ok(()); };
+    let found = devices_of(socket, home_id, file)?;
+    if found.len() == 0 {
+        return Ok(());
+    }
+    for it in found.as_slice() {
+        run(socket, home_id, &["losetup", "-d", it.name.as_str()], Rights::All(None))?;
+    }
+    if devices_of(socket, home_id, file)?.len() > 0 {
+        return Err(local("the device of the disk is in use"));
+    }
+    Ok(())
+}
+
+/// A line of losetup's list.
+#[derive(Drop)]
+struct Loop {
+    name: String,
+    is_read_only: bool,
+    /// It starts after the start of the file, or ends before its end.
+    is_part: bool,
+    /// It goes when its last user does.
+    is_let_go: bool,
+}
+
+/// The devices that have this file.
+#[unconfined]
+fn devices_of(socket: &str, home_id: &str, file: Identity) -> Result<Vec<Loop>, BoxBad> {
+    let list = run(socket, home_id, &["losetup", "--noheadings", "--raw", "--output", COLUMNS], Rights::All(None))?;
+    match listed(list.as_slice(), file) {
+        Some(it) => Ok(it),
+        None => Err(local("the list of loop devices is not understood")),
+    }
+}
+
+/// None if any line is not as it should be, also one of a device that is not ours: it may be ours.
+fn listed(list: &[u8], file: Identity) -> Option<Vec<Loop>> {
+    let Ok(mut rest) = str::from_utf8(list) else { return None; };
+    let mut out: Vec<Loop> = Vec::new();
+    while rest.len() > 0 {
+        let (line, after) = rest.split_once('\n')?;
+        rest = after;
+        let mut parts: Vec<&str> = Vec::new();
+        for part in line.split(' ') {
+            parts.push(part);
+        }
+        let &[name, behind, inode, read_only, offset, limit, let_go] = parts.as_slice() else { return None; };
+        digits(name.strip_prefix("/dev/loop")?)?;
+        let (major, minor) = behind.split_once(':')?;
+        let (major, minor, inode) = (digits(major)?, digits(minor)?, digits(inode)?);
+        let is_part = digits(offset)? != 0 || digits(limit)? != 0;
+        if (major, minor) == numbers_of(file.device) && inode == file.inode {
+            out.push(Loop { name: name.to_string(), is_read_only: flag(read_only)?, is_part, is_let_go: flag(let_go)? });
+        }
+    }
+    Some(out)
+}
+
+fn flag(text: &str) -> Option<bool> {
+    match text {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+/// The major and the minor number of a device, as Linux puts them in one.
+fn numbers_of(device: u64) -> (u64, u64) {
+    (((device >> 8) & 0xfff) | ((device >> 32) & 0xfffff000), (device & 0xff) | ((device >> 12) & 0xffffff00))
+}
+
+// ---- The tools
+
+/// What a tool may do.
+#[derive(Clone, Copy)]
+enum Rights<'a> {
+    /// Nothing, but for this user's files in one folder, which is /new.
+    Of(&'a str, &'a str),
+    /// All, with the devices of the machine, and with the folder of the home as /disk if there is one here.
+    All(Option<&'a str>),
+}
+
+/// Runs losetup for a home. These containers all have the home's one name, so what a stopped host left goes before the next.
+#[unconfined]
+fn run(socket: &str, home_id: &str, command: &[&str], rights: Rights<'_>) -> Result<Vec<u8>, BoxBad> {
+    volume_name(home_id)?;
+    run_as(socket, joined("charter-disk-", home_id).as_str(), command, rights)
+}
+
+/// Runs a tool to its end and gives what it wrote.
+#[unconfined]
+fn run_as(socket: &str, container: &str, command: &[&str], rights: Rights<'_>) -> Result<Vec<u8>, BoxBad> {
+    let what = command.first().copied().unwrap_or("");
+    let done = match docker::run_once(socket, container, &tool(command, rights), TOOL_MS) {
+        Ok(it) => it,
+        Err(from) => return Err(no_boot(what, from)),
+    };
+    if done.code == 0 {
+        return Ok(done.out);
+    }
+    Err(local(joined(joined(what, ": ").as_str(), docker::clean(done.err.as_slice()).as_str()).as_str()))
+}
+
+fn tool(command: &[&str], rights: Rights<'_>) -> Json {
+    let word = |it: &str| Json::Str(it.to_string());
+    let one = |it: Json| {
+        let mut out: Vec<Json> = Vec::new();
+        out.push(it);
+        Json::Arr(out)
+    };
+    let mut words: Vec<Json> = Vec::new();
+    for &it in command {
+        words.push(word(it));
+    }
+    let mut mounts: Vec<Json> = Vec::new();
+    let mut host: Vec<(String, Json)> = Vec::new();
+    let (user, memory) = match rights {
+        Rights::Of(user, folder) => {
+            add(&mut host, "CapDrop", one(word("ALL")));
+            add(&mut host, "SecurityOpt", one(word("no-new-privileges")));
+            mounts.push(shared(folder, "/new"));
+            (user, 536870912)
+        }
+        Rights::All(folder) => {
+            add(&mut host, "Privileged", Json::Bool(true));
+            // The machine's own, where a device that comes while the tool runs is seen too.
+            mounts.push(shared("/dev", "/dev"));
+            if let Some(folder) = folder {
+                mounts.push(shared(folder, "/disk"));
+            }
+            ("0", 268435456)
+        }
+    };
+    add(&mut host, "Mounts", Json::Arr(mounts));
+    add(&mut host, "NetworkMode", word("none"));
+    add(&mut host, "ReadonlyRootfs", Json::Bool(true));
+    add(&mut host, "NanoCpus", number(1000000000));
+    add(&mut host, "Memory", number(memory));
+    add(&mut host, "MemorySwap", number(memory));
+    add(&mut host, "PidsLimit", number(64));
+    let mut log: Vec<(String, Json)> = Vec::new();
+    add(&mut log, "Type", word("json-file"));
+    add(&mut host, "LogConfig", Json::Obj(log));
+    let mut restart: Vec<(String, Json)> = Vec::new();
+    add(&mut restart, "Name", word("no"));
+    add(&mut host, "RestartPolicy", Json::Obj(restart));
+
+    let mut top: Vec<(String, Json)> = Vec::new();
+    add(&mut top, "Image", word(IMAGE));
+    add(&mut top, "User", word(user));
+    add(&mut top, "Cmd", Json::Arr(words));
+    add(&mut top, "AttachStdout", Json::Bool(true));
+    add(&mut top, "AttachStderr", Json::Bool(true));
+    add(&mut top, "HostConfig", Json::Obj(host));
+    Json::Obj(top)
+}
+
+/// A folder of the machine in the container. Unlike a bind by its text, one that is not there is an error, and is not made by Docker as root.
+fn shared(source: &str, target: &str) -> Json {
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "Type", Json::Str("bind".to_string()));
+    add(&mut out, "Source", Json::Str(source.to_string()));
+    add(&mut out, "Target", Json::Str(target.to_string()));
+    Json::Obj(out)
+}
+
+/// A line for the log if Docker says that the image is not on the machine. Nothing pulls it, so no home could be made, or attached after a start.
+#[unconfined]
+pub fn missing_image(socket: &str) -> Option<String> {
+    match docker::has_image(socket, IMAGE) {
+        Err(DockerBad::Missing) => {
+            let mut line = "there is no image ".to_string();
+            line.push_str(IMAGE);
+            line.push_str(": no home can be made, removed or started again until it is built from jobs/disk (docs/ops.md)");
+            Some(line)
+        }
+        _ => None,
+    }
+}

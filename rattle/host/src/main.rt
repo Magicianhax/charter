@@ -1,0 +1,542 @@
+//! charter-host: the host in Rattle. It can take the place of src/host/main.ts, on the same folder (docs/ops.md, "Switching a server to the
+//! Rattle host").
+//!
+//!     charter-host run
+//!
+//! Sees to what an earlier host left, serves on 127.0.0.1, at `CHARTER_HOST_PORT`, and registers with the door, until it is stopped. Its settings are
+//! variables (config.rt). With `CHARTER_HOME_WEB_DOMAIN` it also answers the web names of its homes, at `CHARTER_HOME_WEB_LISTEN_PORT` (web.rt). It exits with 1 when one is wrong, which it names, when a file of its records can't be read, when Docker is of another
+//! version, or when it can't listen.
+//!
+//!     charter-host check [data folder]
+//!
+//! Reads the settings, or the records in a folder, as `run` does, and says whether it can and how many there are (check.rt).
+//!
+//!     charter-host ask [data folder [wait held abandoned]]
+//!
+//! Answers questions about the rules, for tests (ask.rt). Those about channel records need the folder, and take other times for the locks of the
+//! channel records than `run` has, in milliseconds (`Times` of channels.rt).
+//!
+//! These options are for tests. **`run` refuses each unless the name in `CHARTER_HOST_URL` ends with `.example`**, which no one can have (RFC 2606). The
+//! door signs for that name, so no host that a door can reach can run like this.
+//!
+//!     --test-docker <path>
+//!
+//! right after `run` or `ask`, gives another socket for Docker. Its name has to end with `.test.sock`, which Docker's own does not. `ask` speaks to no
+//! Docker without it.
+//!
+//!     --test-door <address>
+//!
+//! gives the door's address, and then the host neither asks the door for it nor registers.
+//!
+//!     --test-times <wait> <held> <abandoned>
+//!
+//! gives the times of the locks, as for `ask`.
+//!
+//!     --test-gib <bytes>
+//!
+//! is how many bytes of a new disk count as a GiB, so that tests with real disks need little space.
+//!
+//!     --test-every <door> <sweep>
+//!
+//! is how often the door's address is read again, and how often homes that are done with are removed, in milliseconds.
+//!
+//!     --test-web <answer> <request> <taken> <rate> <fresh> <idle>
+//!
+//! is how long the web names wait for the head of a home's answer, for a whole request, and for a client to take what waits for it, how many bytes a second a client has to take
+//! of a published file, and how long a copy of these is fresh, and kept that nobody asks for. The times are in milliseconds.
+//!
+//! It exits with 2 for any other arguments. No contract speaks of any of this.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::env;
+use std::io;
+use std::net::{Ipv4Addr, TcpListener};
+use std::sync::Arc;
+use std::thread::{self, Builder};
+use std::time::{Duration, SystemTime};
+
+mod base;
+
+/// Who is let in.
+mod admit;
+
+/// `charter-host ask`.
+mod ask;
+
+/// The channel records, on disk.
+mod channels;
+
+/// `charter-host check`.
+mod check;
+
+/// The settings.
+mod config;
+
+/// What is asked of the payment facilitator.
+mod facilitator;
+
+/// The offer.
+mod offer;
+
+/// Kind 10 of charter-core: paid time. rattle/build.sh copies this file from core/src/rules, and specs/Paid.antt from core/specs.
+mod paid;
+
+/// What a payment says, and whether it may be charged.
+mod payment;
+
+/// What each path answers.
+mod routes;
+
+/// The host, and what is asked of it.
+mod host;
+mod leasing;
+mod link;
+mod rounds;
+mod tries;
+
+/// Boxes: what each is given, and the way to Docker.
+mod ask_boxes;
+mod boxes;
+mod docker;
+
+/// Homes: their disks, and all else of them on the machine.
+mod ask_disks;
+mod disks;
+mod homes;
+
+/// The web names of homes, and the files that they publish.
+mod ask_site;
+mod copies;
+mod site;
+mod web;
+
+/// Leases and homes: their rules, their records, and the questions of tests about them.
+mod ask_rules;
+mod kept;
+mod lease;
+mod records;
+mod shapes;
+mod sleep;
+mod slots;
+
+use base::framed::{ERRORS, OUTPUT, write_all};
+use base::http::head::Request;
+use base::http::relay::Waits;
+use base::http::server::{Answer, Limits, serve};
+use base::json::get;
+use base::signer::{Address, checksummed, parse_address};
+use channels::{Place, Record, Times};
+use config::Config;
+use docker::DockerBad;
+use homes::Homes;
+use host::Host;
+use link::Link;
+use rounds::Rounds;
+use web::Web;
+
+/// What `paid::decide` answers. It is here since that file and its specs look for it at the root, as in charter-core.
+#[derive(Clone, Copy)]
+pub enum Credited {
+    /// The paid time after the tick: this number and no other.
+    Until(u64),
+    /// The rate is 0.
+    NoRate,
+    /// The interval at the rate, or the paid time with it, is over 64 bits.
+    UntilBig,
+}
+
+const USAGE: &str = "usage: charter-host run [--test-docker <socket>] [--test-door <address>] [--test-times <wait> <held> <abandoned>] [--test-gib <bytes>] [--test-every <door> <sweep>] [--test-web <answer> <request> <taken> <rate> <fresh> <idle>] | check [data folder] | ask [--test-docker <socket>] [data folder [wait held abandoned]]\n";
+
+/// How long the host waits at start for Docker to say its version.
+const VERSION_MS: u64 = 5000;
+
+const SECOND_MS: u64 = 1000;
+/// How often the size of the records is looked at, and the free disk space of a host that does not register.
+const LOOK_MS: u64 = 60000;
+/// How often the homes that are done with are removed, and how the host is, is said again.
+const SWEEP_MS: u64 = 3600000;
+
+/// What the arguments ask for.
+#[derive(Drop)]
+enum Command {
+    Run(Tests),
+    /// The folder.
+    Check(Option<String>),
+    /// The data folder, and the socket.
+    Ask(Option<Place>, Option<String>),
+}
+
+/// What only tests give to `run`.
+#[derive(Drop)]
+struct Tests {
+    door: Option<Address>,
+    docker: Option<String>,
+    times: Option<Times>,
+    gib: Option<u64>,
+    every: Option<(u64, u64)>,
+    web: Option<(Waits, copies::Times)>,
+}
+
+/// None if the arguments are not those above. The program's own name is the first.
+fn read_arguments() -> Option<Command> {
+    let mut arguments = env::args();
+    let _ = arguments.next_bytes()?;
+    let name = arguments.next_bytes()?;
+    if name == b"check" {
+        return match arguments.next_bytes() {
+            None => Some(Command::Check(None)),
+            Some(folder) => match str::from_utf8(folder) {
+                Ok(folder) if !folder.starts_with("--") && arguments.next_bytes().is_none() => Some(Command::Check(Some(folder.to_string()))),
+                _ => None,
+            },
+        };
+    }
+    let is_run = name == b"run";
+    if !is_run && name != b"ask" {
+        return None;
+    }
+    let mut tests = Tests { door: None, docker: None, times: None, gib: None, every: None, web: None };
+    while let Some(option) = arguments.next_bytes() {
+        if !is_run && !option.starts_with(b"--") {
+            let Ok(folder) = str::from_utf8(option) else { return None; };
+            let place = match read_times(&mut arguments)? {
+                Some(times) => Place::with_times(folder, times),
+                None => Place::new(folder),
+            };
+            return Some(Command::Ask(Some(place), tests.docker));
+        }
+        let value = arguments.next_bytes()?;
+        if option == b"--test-times" && is_run && tests.times.is_none() {
+            tests.times = Some(Times { wait: milliseconds(value)?, held: milliseconds(arguments.next_bytes()?)?, abandoned: milliseconds(arguments.next_bytes()?)? });
+            continue;
+        }
+        if option == b"--test-gib" && is_run && tests.gib.is_none() {
+            tests.gib = Some(milliseconds(value)?);
+            continue;
+        }
+        if option == b"--test-every" && is_run && tests.every.is_none() {
+            tests.every = Some((milliseconds(value)?, milliseconds(arguments.next_bytes()?)?));
+            continue;
+        }
+        if option == b"--test-web" && is_run && tests.web.is_none() {
+            let waits = Waits {
+                answer_ms: milliseconds(value)?,
+                request_ms: milliseconds(arguments.next_bytes()?)?,
+                taken_ms: milliseconds(arguments.next_bytes()?)?,
+                least_rate: milliseconds(arguments.next_bytes()?)?,
+                ..web::WAITS
+            };
+            tests.web = Some((waits, copies::Times { fresh_ms: milliseconds(arguments.next_bytes()?)?, idle_ms: milliseconds(arguments.next_bytes()?)? }));
+            continue;
+        }
+        let Ok(value) = str::from_utf8(value) else { return None; };
+        if option == b"--test-door" && is_run && tests.door.is_none() {
+            tests.door = Some(parse_address(value)?);
+        } else if option == b"--test-docker" && tests.docker.is_none() && value.ends_with(".test.sock") {
+            tests.docker = Some(value.to_string());
+        } else {
+            return None;
+        }
+    }
+    Some(if is_run { Command::Run(tests) } else { Command::Ask(None, tests.docker) })
+}
+
+/// The times that the last arguments give, or Some(None) if there are no more. None if they are not three.
+fn read_times(arguments: &mut env::Args) -> Option<Option<Times>> {
+    let Some(wait) = arguments.next_bytes() else { return Some(None); };
+    let times = Times { wait: milliseconds(wait)?, held: milliseconds(arguments.next_bytes()?)?, abandoned: milliseconds(arguments.next_bytes()?)? };
+    if arguments.next_bytes().is_some() { None } else { Some(Some(times)) }
+}
+
+fn milliseconds(text: &[u8]) -> Option<u64> {
+    let Ok(text) = str::from_utf8(text) else { return None; };
+    payment::amount(text)
+}
+
+/// The variables, with U+FFFD for what is not UTF-8. `config::read` refuses that where it matters.
+pub fn variables() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (name, value) in env::vars_os() {
+        out.push((name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()));
+    }
+    out
+}
+
+/// Milliseconds since 1970. None if Linux does not say.
+#[unconfined]
+fn now() -> Option<u64> {
+    let Ok(since) = SystemTime::UNIX_EPOCH.try_elapsed() else { return None; };
+    u64::try_from(since.as_millis()).ok()
+}
+
+/// Serves until it is stopped. It returns only when it can't, with why.
+#[unconfined]
+fn run(tests: Tests) -> String {
+    let Tests { door: test_door, docker: test_docker, times, gib, every, web: web_times } = tests;
+    let c = match config::read(variables().as_slice()) {
+        Ok(c) => c,
+        Err(why) => return why,
+    };
+    let is_any_given = test_door.is_some() || test_docker.is_some() || times.is_some() || gib.is_some() || every.is_some() || web_times.is_some();
+    if is_any_given && !is_for_tests(&c) {
+        return "the options --test-.. are for tests: the name in CHARTER_HOST_URL has to end with .example".to_string();
+    }
+    let socket = match test_docker {
+        Some(path) => path,
+        None => docker::SOCKET.to_string(),
+    };
+    // Docker may start after this host, so only its own word that it is another version counts here. `docker::ready` asks again.
+    let is_up = match docker::speaks(socket.as_str(), VERSION_MS) {
+        Err(DockerBad::Refused(why)) => return why,
+        said => said.is_ok(),
+    };
+    if is_up && c.home.is_some() {
+        if let Some(why) = disks::missing_image(socket.as_str()) {
+            host::log(why.as_str());
+        }
+    }
+    // A file that can't be read stops the host here, before it touches a box or answers anyone.
+    let records = match records::Records::open(c.data_dir.as_str(), c.home.is_some()) {
+        Ok(it) => it,
+        Err(why) => return why,
+    };
+    let times = times.unwrap_or(channels::TIMES);
+    let place = Place::with_times(c.data_dir.as_str(), times);
+    if let Err(why) = check_claim_address(&place, &c.claim_address) {
+        return why;
+    }
+    if let Err(why) = look_after_channels(Place::with_times(c.data_dir.as_str(), times), times.abandoned / 6) {
+        return why;
+    }
+    let homes = match gib {
+        Some(bytes) => Homes::with_small_disks(bytes),
+        None => Homes::new(),
+    };
+    let mut host = Host::new(c, socket, place, records, homes, test_door);
+    let (read_every, sweep_every) = every.unwrap_or((link::READ_EVERY_MS, SWEEP_MS));
+    host.read_every = read_every;
+    host.say_every = sweep_every;
+    let host = Arc::new(host);
+    let mut rounds = Rounds::new();
+    if let Err(why) = rounds::at_start(&host, &mut rounds) {
+        return why;
+    }
+    host.look_at_room();
+    if test_door.is_none() {
+        link::door_address(&host, true);
+    }
+    let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, host.c.port)) else {
+        let mut why = "can't listen on 127.0.0.1:".to_string();
+        why.push_str(host.c.port.to_string().as_str());
+        return why;
+    };
+    if let Err(why) = start_web(&host, web_times.unwrap_or((web::WAITS, copies::TIMES))) {
+        return why;
+    }
+    if start_rounds(&host, rounds, sweep_every, test_door.is_none()).is_err() {
+        return "can't start a thread".to_string();
+    }
+    let mut line = "charter-host listening on 127.0.0.1:".to_string();
+    line.push_str(host.c.port.to_string().as_str());
+    line.push_str(" as ");
+    line.push_str(host.c.host_url.as_str());
+    line.push_str(if test_door.is_some() { ", with a door for tests\n" } else { "\n" });
+    // Whether anybody reads it does not matter.
+    let _ = write_all(OUTPUT, line.as_bytes());
+
+    let handler = move |request: &Request, body: Option<&[u8]>| match (now(), body) {
+        (Some(now), Some(body)) => Some(routes::answer(&host, request, body, now)),
+        (Some(now), None) => routes::refuse(&host, request, now),
+        (None, _) => Some(Answer::error(500, "internal")),
+    };
+    let _ = serve(listener, Limits::usual(), Arc::new(handler));
+    "can't serve".to_string()
+}
+
+/// Answers the web names of homes, on threads of its own, if there are any.
+#[unconfined]
+fn start_web(host: &Arc<Host>, (waits, times): (Waits, copies::Times)) -> Result<(), String> {
+    let Some(home) = &host.c.home else { return Ok(()); };
+    let Some(names) = &home.web else { return Ok(()); };
+    let mut at = "127.0.0.1:".to_string();
+    at.push_str(names.port.to_string().as_str());
+    let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, names.port)) else {
+        let mut why = "can't listen on ".to_string();
+        why.push_str(at.as_str());
+        return Err(why);
+    };
+    if web::start(Arc::new(Web::new(host.clone(), names.domain.as_str(), waits, times)), listener).is_err() {
+        return Err("can't start a thread".to_string());
+    }
+    let mut line = "web names on ".to_string();
+    line.push_str(at.as_str());
+    line.push_str(" for *.");
+    line.push_str(names.domain.as_str());
+    host::log(line.as_str());
+    Ok(())
+}
+
+/// The threads that run as long as the host: the rounds, the sweep of the homes, and the link to the door, which a host with a door for tests has not.
+/// Without a link the free disk space is still looked at.
+#[unconfined]
+fn start_rounds(host: &Arc<Host>, rounds: Rounds, sweep_every: u64, has_link: bool) -> io::Result<()> {
+    let of = host.clone();
+    let mut rounds = rounds;
+    Builder::new().spawn(move || {
+        let mut look_at: u64 = 0;
+        loop {
+            rounds::every_second(&of, &mut rounds);
+            // As the threads of connections do between two requests (base/http/server.rt).
+            std::alloc::release_kept();
+            if let Some(now) = now() {
+                if now >= look_at {
+                    look_at = now.saturating_add(LOOK_MS);
+                    if let Some(line) = of.records.warning(now) {
+                        host::log(line.as_str());
+                    }
+                    if !has_link {
+                        of.look_at_room();
+                    }
+                }
+            }
+            let _ = thread::try_sleep(Duration::from_millis(SECOND_MS));
+        }
+    })?;
+    if host.c.home.is_some() {
+        let of = host.clone();
+        Builder::new().spawn(move || {
+            loop {
+                let _ = thread::try_sleep(Duration::from_millis(sweep_every));
+                rounds::sweep_homes(&of);
+            }
+        })?;
+    }
+    if has_link {
+        let of = host.clone();
+        let mut link = Link::new(host, now().unwrap_or(0));
+        Builder::new().spawn(move || {
+            loop {
+                link.every_second(&of);
+                let _ = thread::try_sleep(Duration::from_millis(SECOND_MS));
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// The error is that a channel on record is collected with another key than the one that this host names to the door: then one of the two is
+/// wrong, and what the door pays might never be collected. A record that can't be read says nothing, and takes no payment.
+#[unconfined]
+fn check_claim_address(place: &Place, claim: &Address) -> Result<(), String> {
+    let Ok(all) = channels::list(place) else { return Err("can't read the channel records in CHARTER_DATA_DIR".to_string()); };
+    for (id, record) in all {
+        let Some(record) = record else { continue; };
+        let named = claim_of(&record);
+        if parse_address(named) != Some(*claim) {
+            let mut why = "the record of channel ".to_string();
+            why.push_str(payment::write_id(&id).as_str());
+            why.push_str(" names the claim address ");
+            why.push_str(named);
+            why.push_str(", and CHARTER_CLAIM_ADDRESS is ");
+            why.push_str(checksummed(claim).as_str());
+            return Err(why);
+        }
+    }
+    Ok(())
+}
+
+/// Who collects on this channel, as its record says it.
+pub fn claim_of(record: &Record) -> &str {
+    match get(&record.whole, "channelConfig") {
+        Some(config) => payment::text(config, "receiverAuthorizer").unwrap_or("nobody"),
+        None => "nobody",
+    }
+}
+
+/// Gets the channel records ready, before anybody is answered: a reservation there is of a host that has ended. From then on abandoned
+/// locks are looked at every 10 seconds, or as often as `every` says, in milliseconds.
+#[unconfined]
+fn look_after_channels(place: Place, every: u64) -> Result<(), String> {
+    remove_locks(&place);
+    let cleared = match now() {
+        Some(now) => channels::clear_all_at_start(&place, now),
+        None => return Err("can't read the clock".to_string()),
+    };
+    match cleared {
+        Ok(it) => {
+            for id in it.unreadable {
+                say("can't read the record of channel ", &id, ", so no payment on it is taken");
+            }
+        }
+        // One that a program left less than a minute ago goes with the sweep of a later start.
+        Err(channels::Trouble::Locked) => return Err("a channel record in CHARTER_DATA_DIR stayed locked: a lock is removed once it is a minute old".to_string()),
+        Err(_) => return Err("can't clear the channel records in CHARTER_DATA_DIR".to_string()),
+    }
+    let sweeper = Builder::new().spawn(move || {
+        loop {
+            let _ = thread::try_sleep(Duration::from_millis(every));
+            remove_locks(&place);
+        }
+    });
+    if sweeper.is_err() { Err("can't start a thread".to_string()) } else { Ok(()) }
+}
+
+#[unconfined]
+fn remove_locks(place: &Place) {
+    let Some(now) = now() else { return; };
+    match channels::sweep(place, now) {
+        Ok(it) => {
+            for id in it.removed {
+                say("removed an abandoned lock of channel ", &id, "");
+            }
+            for id in it.failed {
+                say("can't remove an abandoned lock of channel ", &id, ", so no payment on it is taken");
+            }
+        }
+        Err(_) => {
+            host::log("can't look for abandoned locks in CHARTER_DATA_DIR");
+        }
+    }
+}
+
+/// A line of the log about a channel.
+#[unconfined]
+fn say(before: &str, id: &[u8; 32], after: &str) {
+    let mut line = before.to_string();
+    line.push_str(payment::write_id(id).as_str());
+    line.push_str(after);
+    host::log(line.as_str());
+}
+
+fn is_for_tests(c: &Config) -> bool {
+    let url = c.host_url.as_str();
+    let name = match url.strip_prefix("https://") {
+        Some(rest) => match rest.split_once(':') {
+            Some((name, _)) => name,
+            None => rest,
+        },
+        None => url,
+    };
+    name.ends_with(".example")
+}
+
+#[unconfined]
+fn main() -> u8 {
+    match read_arguments() {
+        Some(Command::Ask(place, socket)) => ask::serve(place, match &socket {
+            Some(path) => Some(path.as_str()),
+            None => None,
+        }),
+        Some(Command::Check(folder)) => check::check(folder),
+        Some(Command::Run(tests)) => {
+            host::log(run(tests).as_str());
+            1
+        }
+        None => {
+            let _ = write_all(ERRORS, USAGE.as_bytes());
+            2
+        }
+    }
+}

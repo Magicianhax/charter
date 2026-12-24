@@ -382,7 +382,7 @@ top for renters.
      that is never listed.
 4. **Start**: `mkdir -p ~/.config/systemd/user && cp deploy/host/charter-host.service ~/.config/systemd/user/`
    (a new user has no such folder), then
-   `systemctl --user daemon-reload && systemctl --user enable --now charter-host`.
+   `systemctl --user daemon-reload && systemctl --user enable --now charter-host`. (On a server that was switched to the host in Rattle, see `docs/ops.md`, "On a switched server".)
    The host registers itself with the door (`POST /v1/hosts`) at boot, again every minute until accepted,
    and whenever its free home slots change. `charter-host offer --print` shows what it serves.
 5. **The probe.** The door opens a small paid python job on your host (it deposits 0.10 USDC into a channel

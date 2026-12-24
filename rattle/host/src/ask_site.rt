@@ -1,0 +1,66 @@
+//! Questions of tests about published files (site.rt).
+
+use crate::ask::shape;
+use crate::base::base64::encode;
+use crate::base::http::head::cut;
+use crate::base::json::{self, Json};
+use crate::site::{self, Published, SiteBad, answer as answer_from};
+
+/// `w`: the files in an archive, `[[name, base64], ..]`, or why there are none. `W`: a line `[method, target, state]`, where the state is `files`, `none` or `too_big`,
+/// and after it the archive. It gives `[status, headers, base64]`.
+pub fn answer(operation: u8, bytes: &[u8]) -> Result<Json, String> {
+    if operation == b'w' {
+        let site = match site::read(bytes) {
+            Ok(site) => site,
+            Err(bad) => return Err(name_of(bad)),
+        };
+        let mut out: Vec<Json> = Vec::new();
+        for (name, data) in site.all(bytes) {
+            let mut one: Vec<Json> = Vec::new();
+            one.push(Json::Str(name));
+            one.push(Json::Str(encode(data)));
+            out.push(Json::Arr(one));
+        }
+        return Ok(Json::Arr(out));
+    }
+    let Some((line, tar)) = cut(bytes, b'\n') else { return Err(shape()); };
+    let Ok(Json::Arr(items)) = json::read(line) else { return Err(shape()); };
+    let [Json::Str(method), Json::Str(target), Json::Str(state)] = items.as_slice() else { return Err(shape()); };
+    let site;
+    let published = match state.as_str() {
+        "none" => Published::Nothing,
+        "too_big" => Published::TooBig,
+        _ => {
+            site = match site::read(tar) {
+                Ok(site) => site,
+                Err(bad) => return Err(name_of(bad)),
+            };
+            Published::Files(tar, &site)
+        }
+    };
+    let given = answer_from(published, method.as_str(), target.as_str());
+    let mut headers: Vec<Json> = Vec::new();
+    for (name, value) in given.headers.as_slice() {
+        headers.push(pair(*name, value.as_str()));
+    }
+    headers.push(pair("content-length", given.body.bytes().len().to_string().as_str()));
+    let mut out: Vec<Json> = Vec::new();
+    out.push(Json::Int(given.status as i64));
+    out.push(Json::Arr(headers));
+    out.push(Json::Str(if method.as_str() == "HEAD" { String::new() } else { encode(given.body.bytes()) }));
+    Ok(Json::Arr(out))
+}
+
+fn name_of(bad: SiteBad) -> String {
+    match bad {
+        SiteBad::TooBig => "too_big".to_string(),
+        SiteBad::Broken => "bad".to_string(),
+    }
+}
+
+fn pair(name: &str, value: &str) -> Json {
+    let mut out: Vec<Json> = Vec::new();
+    out.push(Json::Str(name.to_string()));
+    out.push(Json::Str(value.to_string()));
+    Json::Arr(out)
+}
