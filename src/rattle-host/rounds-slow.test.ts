@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { renameSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { coreRunsHere } from '../door/test-core.js';
 import { homeJob } from '../jobs.js';
 import { KEYS } from './leases.js';
 import { ORIGIN } from './programs.js';
+import { plantBox } from './town.js';
 import { World } from './world.js';
 
 /** What takes a host a minute or more. All of it waits, so it runs side by side. */
@@ -34,13 +35,19 @@ test('side by side', { skip, concurrency: true, timeout: 400_000 }, async (t) =>
       await w.start('ours');
       assert.deepEqual([w.lease(a).state, w.lease(b).state, w.town.names(true)], ['running', 'running', [box(b)]]);
       assert.match(w.errors, new RegExp(`lease ${a}: its home is not brought back: home ${w.lease(a).homeId} in .*: its disk is not there, and it was paid for`));
-      // It is still paid for, and can be paid on.
-      assert.equal((await w.tick(a, 1)).status, 200);
+      // It is still paid for. No more of it is sold while it is down: nobody is asked for money, and the same tick is good later.
+      const asked = w.facilitator.calls.length;
+      const no = [await w.tick(a, 1), await w.ask('POST', `/v1/leases/${a}/ticks`, { index: 1 })];
+      assert.deepEqual(no.map((it) => [it.status, it.json]), Array(2).fill([503, { error: 'not_up' }]));
+      assert.deepEqual([w.charged(), w.facilitator.calls.length, w.lease(a).paidIntervals], [2, asked, 1]);
+      assert.equal((await w.tick(b, 1)).status, 200, 'the other home is up');
       await sleep(5_000);
       assert.equal(w.lease(a).state, 'running');
       renameSync(`${disk}.away`, disk);
       await w.until('A is back', () => w.town.names(true).includes(box(a)), 75_000);
-      assert.deepEqual([w.lease(a).paidIntervals, w.lease(a).restarts, w.wrongDisks(), w.town.twice], [2, 1, [], []]);
+      await w.until('it is on record as up', () => w.lease(a).restarts === 1);
+      await w.until('it can be paid on', async () => (await w.tick(a, 1)).status === 200, 5_000);
+      assert.deepEqual([w.lease(a).paidIntervals, w.charged(), w.wrongDisks(), w.town.twice], [2, 4, [], []]);
     }),
     t.test('a paid home that can\'t be brought back at a start: the TypeScript host closes its lease', async (t) => {
       const w = await World.make(t, LONG);
@@ -65,12 +72,14 @@ test('side by side', { skip, concurrency: true, timeout: 400_000 }, async (t) =>
       const took = Date.now() - began;
       assert.ok(took > 110_000 && took < 135_000, `${took} ms`);
       assert.match(w.errors, /Docker did not answer in 120 s: no lease is judged until it does/);
-      assert.deepEqual([w.lease(a).state, w.lease(b).state], ['running', 'awaiting_first_tick']);
-      assert.equal((await w.tick(a, 1)).status, 200);
+      assert.equal(w.lease(a).state, 'running');
+      assert.deepEqual([(await w.tick(a, 1)).status, w.charged(), w.lease(a).paidIntervals], [503, 1, 1]);
       assert.equal((await w.open(homeJob(KEYS[2]!))).json.error, 'boot_failed');
       w.town.isSilent = false;
       await w.until('A is back', () => w.town.names(true).includes(box(a)));
-      assert.deepEqual([w.lease(a).state, w.lease(a).paidIntervals, w.lease(b).closedReason], ['running', 2, 'missed_tick'], 'the one that was never paid for ran out of time meanwhile');
+      assert.deepEqual([w.lease(a).state, w.lease(b).closedReason], ['running', 'missed_tick'], 'the one that was never paid for ran out of time meanwhile');
+      await w.until('A can be paid on', async () => (await w.tick(a, 1)).status === 200, 5_000);
+      assert.deepEqual([w.lease(a).paidIntervals, w.charged()], [2, 2]);
       assert.deepEqual(w.wrongDisks(), []);
     }),
     t.test('a create that got no answer: the box that Docker made afterwards goes too', async (t) => {
@@ -98,6 +107,99 @@ test('side by side', { skip, concurrency: true, timeout: 400_000 }, async (t) =>
       await w.open({ image: 'charter-job-python', args: { SCRIPT: 'a' } });
       await w.until('the second is made all the same', () => late !== first && w.town.names().includes(late));
       await w.until('it goes', () => !w.town.names().includes(late), 70_000);
+    }),
+    t.test('two boxes that should be gone, and the first removal hangs: the box that the second home got meanwhile is not taken for its old one', async (t) => {
+      const w = await World.make(t, LONG);
+      await w.start('ours');
+      const a = await paidHome(w, 0);
+      await w.kill();
+      const over = 'c'.repeat(32);
+      writeFileSync(join(w.dataDir, 'leases.json'), JSON.stringify([w.lease(a), { ...w.lease(a), id: over, homeId: 'c'.repeat(16), state: 'closed', closedReason: 'missed_tick' }]));
+      w.town.reboot();
+      plantBox(w.town, over, false);
+      // The start of A gets no answer, so its box goes, and goes once more after 60 s. That is also when A is tried again.
+      let failedAt = 0;
+      w.town.before = (it) => {
+        if (failedAt || !it.path.endsWith(`${box(a)}/start`)) return undefined;
+        failedAt = Date.now();
+        return { text: '' };
+      };
+      // The box that is over does not go at the start. The next removal of it ends without success right in time for the one after, 5 s later, to come in
+      // the same round as A's. That one hangs until A is back.
+      let tries = 0;
+      let go!: () => void;
+      const held = new Promise<void>((resolve) => { go = resolve; });
+      w.town.hook = async (call, name) => {
+        if (call !== 'remove' || name !== box(over)) return undefined;
+        tries++;
+        if (tries === 2) await sleep(failedAt + 55_050 - Date.now());
+        if (tries < 3) return 'device or resource busy';
+        await held;
+        return undefined;
+      };
+      await w.start('ours');
+      assert.deepEqual([w.town.names(true), failedAt > 0], [[], true]);
+      await w.until('A is back', () => w.lease(a).restarts === 1, 75_000);
+      assert.equal(tries, 3, 'the other removal hangs');
+      w.town.calls.length = 0;
+      go();
+      await w.until('the other box is gone', () => !w.town.names().includes(box(over)));
+      await sleep(3_000);
+      assert.deepEqual([w.town.calls.filter((c) => c.includes(a)), w.town.names(true)], [[], [box(a)]]);
+    }),
+    t.test('a removal that hangs at a start: the host serves after 2 minutes, and the other home is back', async (t) => {
+      const w = await World.make(t, LONG);
+      await w.start('ours');
+      const [a, b] = [await paidHome(w, 0), await paidHome(w, 1)];
+      await w.kill();
+      w.town.reboot();
+      // Somebody else has the first device by now, so B's disk is on none that the old box of A may be on.
+      const other = join(w.dataDir, 'other.img');
+      writeFileSync(other, Buffer.alloc(1 << 20));
+      w.town.attach(other);
+      w.town.hook = (call, name) => (call === 'remove' && name === box(a) ? new Promise(() => undefined) : undefined);
+      const began = Date.now();
+      await w.start('ours');
+      assert.ok(Date.now() - began < 135_000, `${Date.now() - began} ms`);
+      await w.until('B is back', () => w.town.names(true).includes(box(b)), 10_000);
+      assert.deepEqual([w.lease(a).state, (await w.tick(a, 1)).status], ['running', 503]);
+    }),
+    t.test('a wake whose create got no answer: the box that Docker makes afterwards goes, though a removal before that found nothing', async (t) => {
+      const w = await World.make(t, LONG);
+      await w.start('ours');
+      const a = await paidHome(w, 0);
+      await w.ask('POST', `/v1/leases/${a}/sleep`, {});
+      await w.until('it sleeps', () => w.lease(a).sleep?.phase === 'asleep');
+      let isLate = false;
+      w.town.before = (it) => {
+        if (isLate || !it.path.endsWith(`create?name=${box(a)}`)) return undefined;
+        isLate = true;
+        setTimeout(() => void w.town.create(box(a), it.body as never), 10_000);
+        return { text: '' };
+      };
+      await w.ask('POST', `/v1/leases/${a}/wake`, {});
+      await w.until('the wake failed', () => w.lease(a).sleep?.phase === 'asleep' && w.lease(a).sleep?.failures === 1);
+      // So that no other wake comes to remove it.
+      assert.equal((await w.ask('POST', `/v1/leases/${a}/sleep`, { wakeAt: Date.now() + 20 * 3_600_000, allowShort: true })).status, 200);
+      await w.until('it is made all the same', () => w.town.names().includes(box(a)));
+      await w.until('it goes', () => !w.town.names().includes(box(a)), 70_000);
+      assert.equal(w.lease(a).sleep?.phase, 'asleep');
+    }),
+    t.test('a home waits for its disk until its paid time is over: then its lease ends, and its record is kept', async (t) => {
+      const w = await World.make(t, { ...LONG, CHARTER_INTERVAL_SECONDS: '20' });
+      await w.start('ours');
+      const a = await paidHome(w, 0);
+      await w.kill();
+      w.town.reboot();
+      const disk = join(w.homesDir, w.lease(a).homeId!, 'disk.img');
+      renameSync(disk, `${disk}.away`);
+      const { paidThrough } = w.lease(a);
+      await w.start('ours');
+      await w.until('it is over', () => w.lease(a).state === 'closed', 45_000);
+      assert.ok(Date.now() >= paidThrough! + 10_000);
+      assert.deepEqual([w.lease(a).closedReason, w.lease(a).paidIntervals, w.homes().map((h) => h.paidOnce)], ['missed_tick', 1, [true]]);
+      assert.equal((await w.tick(a, 1)).status, 409);
+      assert.equal(w.charged(), 1);
     }),
     t.test('registering is tried again after 60 seconds, whatever the door said, and when the free places change', async (t) => {
       const w = await World.make(t, LONG);

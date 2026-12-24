@@ -11,7 +11,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::Mutex;
 
-use crate::boxes::{BoxBad, BoxCode, bad, below, joined, no_boot, volume_name};
+use crate::boxes::{BoxBad, BoxCode, bad, below, joined, local, no_boot, volume_name};
 use crate::config::{Config, Home};
 use crate::disks::{self, Identity};
 use crate::docker::{self, DockerBad};
@@ -86,17 +86,17 @@ impl Homes {
             match room(it) {
                 Some(0) => return Err(bad(BoxCode::NoDisk, "a new disk would not leave 3 GiB free")),
                 Some(_) => {}
-                None => return Err(bad(BoxCode::NoBoot, "can't tell how much free space there is")),
+                None => return Err(local("can't tell how much free space there is")),
             }
             // Before there is a disk that it could be wrong about.
             no_images(records, home_id)?;
             is_new_folder = match DirBuilder::new().create(folder) {
                 Ok(()) => true,
                 Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) => false,
-                Err(_) => return Err(bad(BoxCode::NoBoot, "can't make the folder of the home")),
+                Err(_) => return Err(local("can't make the folder of the home")),
             };
             let done = if is_new_folder && !disks::sync_folder(homes) {
-                Err(bad(BoxCode::NoBoot, "can't write the folder of the homes"))
+                Err(local("can't write the folder of the homes"))
             } else {
                 self.make_disk(socket, it, home_id, is_root)
             };
@@ -184,10 +184,10 @@ impl Homes {
         match begun {
             Ok(()) => {}
             Err(Unsaved::Declined(())) => return Ok(false),
-            Err(Unsaved::Unwritten(_)) => return Err(bad(BoxCode::NoBoot, "can't save that the home is being removed")),
+            Err(Unsaved::Unwritten(_)) => return Err(local("can't save that the home is being removed")),
         }
         match fs::remove_dir_all(disks::folder_of(homes, home_id)?) {
-            Err(error) if !matches!(error.kind(), ErrorKind::NotFound) => return Err(bad(BoxCode::NoBoot, "can't remove the folder of the home")),
+            Err(error) if !matches!(error.kind(), ErrorKind::NotFound) => return Err(local("can't remove the folder of the home")),
             _ => {}
         }
         let saved: Result<(), Unsaved<()>> = records.change(|r| {
@@ -195,7 +195,7 @@ impl Homes {
             Ok(())
         });
         if saved.is_err() {
-            return Err(bad(BoxCode::NoBoot, "can't save that the home is removed"));
+            return Err(local("can't save that the home is removed"));
         }
         Ok(true)
     }
@@ -243,9 +243,9 @@ fn missing(home_id: &str, homes: &str, what: &str) -> BoxBad {
 fn is_folder(path: &str) -> Result<bool, BoxBad> {
     match fs::metadata(path) {
         Ok(about) if about.is_dir() => Ok(true),
-        Ok(_) => Err(bad(BoxCode::NoBoot, "the folder of the homes is not a folder")),
+        Ok(_) => Err(local("the folder of the homes is not a folder")),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound) => Ok(false),
-        Err(_) => Err(bad(BoxCode::NoBoot, "can't look at the folder of the homes")),
+        Err(_) => Err(local("can't look at the folder of the homes")),
     }
 }
 
@@ -263,7 +263,7 @@ fn no_images(records: &Records, home_id: &str) -> Result<(), BoxBad> {
     });
     match done {
         Ok(()) => Ok(()),
-        Err(_) => Err(bad(BoxCode::NoBoot, "can't save the record of the home")),
+        Err(_) => Err(local("can't save the record of the home")),
     }
 }
 
@@ -306,7 +306,7 @@ pub fn make_place(it: &Home) {
 #[unconfined]
 fn make_folder(path: &str) -> Result<(), BoxBad> {
     if DirBuilder::new().recursive(true).create(path).is_err() {
-        return Err(bad(BoxCode::NoBoot, "can't make the folder of the homes"));
+        return Err(local("can't make the folder of the homes"));
     }
     Ok(())
 }
@@ -317,7 +317,7 @@ fn make_charter(path: &str) -> Result<(), BoxBad> {
     match DirBuilder::new().create(path) {
         Ok(()) => Ok(()),
         Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) => Ok(()),
-        Err(_) => Err(bad(BoxCode::NoBoot, "can't make the folder charter of the home")),
+        Err(_) => Err(local("can't make the folder charter of the home")),
     }
 }
 
@@ -340,7 +340,7 @@ fn outfit(socket: &str, it: &Home, home_id: &str, volume: &str, folder: &str) ->
         Err(_) => false,
     };
     if !is_written || fs::set_permissions(path.as_str(), Permissions::from_mode(0o644)).is_err() {
-        return Err(bad(BoxCode::NoBoot, "can't write resolv.conf"));
+        return Err(local("can't write resolv.conf"));
     }
     Ok(())
 }
@@ -364,7 +364,7 @@ fn put_on(socket: &str, volume: &str, device: &str) -> Result<(), BoxBad> {
         why.push_str(docker::clean(on.as_bytes()).as_str());
         why.push_str(" and not on ");
         why.push_str(device);
-        return Err(bad(BoxCode::NoBoot, why.as_str()));
+        return Err(local(why.as_str()));
     }
     Ok(())
 }
@@ -397,7 +397,7 @@ fn saved(records: &Records, home_id: &str, is_root: bool, now: u64) -> Result<Ho
     match done {
         Ok(home) => Ok(home),
         Err(Unsaved::Declined(())) => Err(no_port()),
-        Err(Unsaved::Unwritten(_)) => Err(bad(BoxCode::NoBoot, "can't save the record of the home")),
+        Err(Unsaved::Unwritten(_)) => Err(local("can't save the record of the home")),
     }
 }
 
@@ -443,7 +443,7 @@ pub fn write_paid_through(c: &Config, home_id: &str, paid_through: u64) -> Resul
     let temporary = temporary.as_str();
     let mut text = paid_through.to_string();
     text.push('\n');
-    let failed = || bad(BoxCode::NoBoot, "can't write the paid time");
+    let failed = || local("can't write the paid time");
     // The tenant's user has to be able to read it, so it has the usual mode.
     let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(temporary) else { return Err(failed()); };
     if file.write_all(text.as_bytes()).is_err() || fs::rename(temporary, path.as_str()).is_err() {

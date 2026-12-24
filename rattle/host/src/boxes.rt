@@ -74,8 +74,8 @@ pub struct BoxBad {
     pub code: BoxCode,
     /// For the log.
     pub why: String,
-    /// The same may work later, and nobody has to change a record for it: Docker gave no answer, or a disk that was paid for is out of
-    /// sight. A home that is paid for is not closed for it.
+    /// The same may work later, and nobody has to change a record for it: Docker gave no answer, a file could not be written, or a disk that was paid for
+    /// is out of sight. A home that is paid for is not closed for it.
     pub may_pass: bool,
 }
 
@@ -95,6 +95,11 @@ pub fn code_name(code: BoxCode) -> &'static str {
 
 pub fn bad(code: BoxCode, why: &str) -> BoxBad {
     BoxBad { code, why: why.to_string(), may_pass: false }
+}
+
+/// `boot_failed` for a fault of this machine's files, devices or clock. It may pass, so a home that is paid for is not closed for it.
+pub fn local(why: &str) -> BoxBad {
+    BoxBad { code: BoxCode::NoBoot, why: why.to_string(), may_pass: true }
 }
 
 /// `boot_failed`, which is what the other host says of anything that goes wrong while a box is made or started. `what` was being done.
@@ -688,7 +693,7 @@ pub fn create(socket: &str, lease: &Lease, home: Option<&HomeRecord>, c: &Config
             // The job runs as a user of its own in the box, and has to write here.
             || fs::set_permissions(folder.as_str(), Permissions::from_mode(0o777)).is_err()
         {
-            return Err(bad(BoxCode::NoBoot, "can't make the folder for the result"));
+            return Err(local("can't make the folder for the result"));
         }
     }
     match docker::create(socket, name.as_str(), &body) {
@@ -709,7 +714,7 @@ pub fn seed(socket: &str, home_id: &str, image: &str) -> Result<(), BoxBad> {
     if done.code == 0 {
         return Ok(());
     }
-    Err(bad(BoxCode::NoBoot, joined("seed: ", docker::clean(done.err.as_slice()).as_str()).as_str()))
+    Err(local(joined("seed: ", docker::clean(done.err.as_slice()).as_str()).as_str()))
 }
 
 /// Where the job of a lease writes its result.

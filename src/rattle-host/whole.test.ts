@@ -227,13 +227,15 @@ test('two ticks at once with one index: one is credited, and none is charged for
   await w.start('ours');
   const id = await withHome(w);
   for (let index = 1; index <= 20; index++) {
-    const before = w.lease(id).paidThrough!;
+    const [before, charged] = [w.lease(id).paidThrough!, w.charged()];
     // Two of the door at once, which signs the same total twice. The loser is told that the channel is busy, or that this total is old.
-    const said = await Promise.all([0, 1, 2].map(() => w.tick(id, index).then((it) => it.status, () => 402)));
-    assert.ok(said.includes(200), said.join());
+    const said = await Promise.all([0, 1, 2].map(() => w.tick(id, index).then((it) => [it.status, it.json.duplicate], () => [402, undefined])));
+    const good = said.filter(([status]) => status === 200);
     const { paidIntervals, paidThrough } = w.lease(id);
     assert.deepEqual([paidIntervals, paidThrough], [index + 1, before + 3_600_000]);
-    assert.ok(w.charged() >= index + 1);
+    // Each yes is one charge, and nothing else is. One of them counted the index, and any other found it counted.
+    assert.equal(w.charged(), charged + good.length, JSON.stringify(said));
+    assert.equal(good.filter(([, isDuplicate]) => !isDuplicate).length, 1, JSON.stringify(said));
   }
 });
 

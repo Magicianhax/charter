@@ -81,6 +81,9 @@ pub fn answer(host: &Host, request: &Request, body: &[u8], now: u64) -> Answer {
     match name {
         b"" => leasing::status(host, id),
         b"ticks" => {
+            if let Some(answer) = leasing::refuse_tick(host, id) {
+                return answer;
+            }
             let index = leasing::index_of(&said);
             paid(
                 &host.c,

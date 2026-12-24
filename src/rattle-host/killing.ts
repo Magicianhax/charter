@@ -19,9 +19,11 @@ const HOUR = 3_600_000;
 export const ENV = { CHARTER_INTERVAL_SECONDS: '3600', CHARTER_MAX_LEASES: '4', CHARTER_MAX_HOMES: '3', CHARTER_HOME_SLEEP_MAX: '2' };
 const box = (id: string): string => `charter-${id}`;
 
-export const OPS = ['open', 'first tick', 'tick', 'tick with a deposit', 'sleep', 'wake', 'close'] as const;
+export const OPS = ['open', 'first tick', 'first tick of a job', 'tick', 'tick with a deposit', 'sleep', 'wake', 'close'] as const;
 export type Op = (typeof OPS)[number];
-/** Home A was paid for before all of this. B is the one that is opened, ticked first, or closed. */
+/** How long a job runs: a host starts on what a dead one left before it is over. */
+const JOB_MS = 8_000;
+/** Home A was paid for before all of this. B is the one that is opened, ticked first, or closed, and is a job for the first tick of one. */
 interface Scene { w: World; a: string; b?: string; index: number; remaining: number }
 
 async function paidHome(w: World, key: number): Promise<string> {
@@ -32,10 +34,12 @@ async function paidHome(w: World, key: number): Promise<string> {
 }
 
 export async function prepare(w: World, kind: Kind, op: Op): Promise<Scene> {
+  w.town.work = () => ({ ms: JOB_MS, code: 0, result: Buffer.from('{}') });
   await w.start(kind);
   const a = await paidHome(w, 0);
   const scene: Scene = { w, a, index: 1, remaining: 0 };
   if (op === 'first tick') scene.b = (await w.open(homeJob(KEYS[1]!))).json.leaseId as string;
+  if (op === 'first tick of a job') scene.b = (await w.open({ image: 'charter-job-python', args: { SCRIPT: 'a' } })).json.leaseId as string;
   // One deposit pays nine ticks.
   if (op === 'tick with a deposit') for (; scene.index < 9; scene.index++) assert.equal((await w.tick(a, scene.index)).status, 200);
   if (op === 'wake') {
@@ -57,7 +61,7 @@ export async function prepare(w: World, kind: Kind, op: Op): Promise<Scene> {
 export async function doIt({ w, a, b, index }: Scene, kind: Kind, op: Op, isOver: () => boolean): Promise<void> {
   const settled = async (what: string, f: () => boolean): Promise<void> => { await w.until(what, () => isOver() || f()); };
   if (op === 'open') await w.open(homeJob(KEYS[1]!));
-  if (op === 'first tick') await w.tick(b!, 0);
+  if (op === 'first tick' || op === 'first tick of a job') await w.tick(b!, 0);
   if (op === 'tick' || op === 'tick with a deposit') await w.tick(a, index);
   if (op === 'sleep') {
     await w.ask('POST', `/v1/leases/${a}/sleep`, {});
@@ -116,6 +120,22 @@ export async function check({ w, a, b, index, remaining }: Scene, op: Op, then: 
       assert.ok(w.charged() <= 1 + w.lease(b!).paidIntervals, `paid for nothing, ${why()}`);
     }
   }
+  if (op === 'first tick of a job') {
+    if (live(b!)) {
+      if (w.charged() < 2) await pay(b!, 0);
+      // The TypeScript host never looks for the end of a job that it finds with no `startedAt`.
+      if (then === 'ours') {
+        await w.until('the job is done', () => w.lease(b!).state === 'done');
+        assert.equal(w.lease(b!).outputParts, 1, why());
+        // That is saved first, and then its box goes.
+        await w.until('its box is gone', () => !w.town.boxes.has(box(b!)));
+      }
+    } else {
+      // Its box did not run when the host started, or the job is done.
+      assert.ok(['closed', 'done'].includes(w.lease(b!).state), why());
+      assert.ok(w.charged() <= 1 + w.lease(b!).paidIntervals, `paid for nothing, ${why()}`);
+    }
+  }
   if (op === 'tick' || op === 'tick with a deposit') {
     if (w.charged() < index + 1) await pay(a, index);
     await pay(a, index + 1);
@@ -154,6 +174,13 @@ export async function check({ w, a, b, index, remaining }: Scene, op: Op, then: 
   const left = l.paidThrough! - Date.now();
   assert.ok(Math.abs(left - remaining - more) < 60_000, `${left} ms are left of ${remaining + more}, ${why()}`);
   assert.ok(w.homes().some((h) => h.homeId === l.homeId));
+  // Whatever runs here is whole: when it started, and where it is reached. The TypeScript host leaves a lease half started for good.
+  if (then === 'ours') {
+    for (const it of w.leases().filter((lease) => lease.state === 'running' && lease.homeId)) {
+      await w.until(`${it.id} has its address`, () => w.lease(it.id).access);
+      assert.ok(w.lease(it.id).startedAt, why());
+    }
+  }
   // Nothing was charged that no lease was given.
   assert.ok(w.charged() <= w.leases().reduce((n, it) => n + it.paidIntervals, 0), why());
 }

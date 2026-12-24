@@ -22,7 +22,7 @@ use std::os::unix::fs::MetadataExt;
 use std::time::SystemTime;
 
 use crate::base::json::Json;
-use crate::boxes::{BoxBad, BoxCode, bad, below, joined, no_boot, volume_name};
+use crate::boxes::{BoxBad, BoxCode, below, joined, local, no_boot, volume_name};
 use crate::config::digits;
 use crate::docker::{self, DockerBad};
 use crate::offer::{add, number};
@@ -136,9 +136,9 @@ fn identity(homes: &str, home_id: &str) -> Result<Option<Identity>, BoxBad> {
 fn identity_at(path: &str) -> Result<Option<Identity>, BoxBad> {
     match fs::symlink_metadata(path) {
         Ok(about) if about.is_file() => Ok(Some(Identity { device: about.dev(), inode: about.ino() })),
-        Ok(_) => Err(bad(BoxCode::NoBoot, "disk.img is not a file")),
+        Ok(_) => Err(local("disk.img is not a file")),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound) => Ok(None),
-        Err(_) => Err(bad(BoxCode::NoBoot, "can't look at disk.img")),
+        Err(_) => Err(local("can't look at disk.img")),
     }
 }
 
@@ -148,7 +148,7 @@ fn identity_at(path: &str) -> Result<Option<Identity>, BoxBad> {
 pub fn make(socket: &str, homes: &str, home_id: &str, bytes: u64, owner: &str) -> Result<Identity, BoxBad> {
     let folder = folder_of(homes, home_id)?;
     if is_there(homes, home_id)? {
-        return Err(bad(BoxCode::NoBoot, "there is a disk already"));
+        return Err(local("there is a disk already"));
     }
     if let Some(left) = clear_unfinished(socket, homes, home_id)? {
         let mut why = joined("home ", home_id);
@@ -160,7 +160,7 @@ pub fn make(socket: &str, homes: &str, home_id: &str, bytes: u64, owner: &str) -
     let unfinished = below(folder.as_str(), joined(UNFINISHED, moment.as_str()).as_str());
     // Not one that is there.
     if DirBuilder::new().create(unfinished.as_str()).is_err() {
-        return Err(bad(BoxCode::NoBoot, "can't make a folder for a new disk"));
+        return Err(local("can't make a folder for a new disk"));
     }
     let done = make_in(socket, unfinished.as_str(), folder.as_str(), maker(home_id, moment.as_str()).as_str(), bytes, owner);
     // Once the disk has its name, this takes away the first of two.
@@ -170,7 +170,7 @@ pub fn make(socket: &str, homes: &str, home_id: &str, bytes: u64, owner: &str) -
 
 #[unconfined]
 fn make_in(socket: &str, unfinished: &str, folder: &str, container: &str, bytes: u64, owner: &str) -> Result<Identity, BoxBad> {
-    let failed = |what: &str| bad(BoxCode::NoBoot, what);
+    let failed = |what: &str| local(what);
     let path = below(unfinished, DISK);
     let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(path.as_str()) else {
         return Err(failed("can't make the file of a new disk"));
@@ -232,7 +232,7 @@ fn maker(home_id: &str, moment: &str) -> String {
 /// is not `disk.img` and was ever mounted, or if that can't be told. It gives the folder of one that stays.
 #[unconfined]
 pub fn clear_unfinished(socket: &str, homes: &str, home_id: &str) -> Result<Option<String>, BoxBad> {
-    let failed = || bad(BoxCode::NoBoot, "can't clear the folder of the home");
+    let failed = || local("can't clear the folder of the home");
     let folder = folder_of(homes, home_id)?;
     let disk = identity(homes, home_id)?;
     let mut left = None;
@@ -322,7 +322,7 @@ pub fn moment() -> String {
 /// nothing of each other, or if it is not a device for the whole file, to read and to write, that stays.
 #[unconfined]
 pub fn attach(socket: &str, homes: &str, home_id: &str) -> Result<Device, BoxBad> {
-    let Some(file) = identity(homes, home_id)? else { return Err(bad(BoxCode::NoBoot, "there is no disk")); };
+    let Some(file) = identity(homes, home_id)? else { return Err(local("there is no disk")); };
     let mut found = devices_of(socket, home_id, file)?;
     if found.len() == 0 {
         let folder = folder_of(homes, home_id)?;
@@ -337,7 +337,7 @@ pub fn attach(socket: &str, homes: &str, home_id: &str) -> Result<Device, BoxBad
 /// another disk, since `attach` looked.
 #[unconfined]
 pub fn check(socket: &str, homes: &str, home_id: &str, device: &Device) -> Result<(), BoxBad> {
-    let Some(file) = identity(homes, home_id)? else { return Err(bad(BoxCode::NoBoot, "there is no disk")); };
+    let Some(file) = identity(homes, home_id)? else { return Err(local("there is no disk")); };
     let now = whole(devices_of(socket, home_id, file)?)?;
     if now.name.as_str() == device.name.as_str() {
         return Ok(());
@@ -346,7 +346,7 @@ pub fn check(socket: &str, homes: &str, home_id: &str, device: &Device) -> Resul
     why.push_str(now.name.as_str());
     why.push_str(", and its volume on ");
     why.push_str(device.name.as_str());
-    Err(bad(BoxCode::NoBoot, why.as_str()))
+    Err(local(why.as_str()))
 }
 
 /// The one device of a list, if it is for the whole file, to read and to write, and stays.
@@ -356,7 +356,7 @@ fn whole(mut found: Vec<Loop>) -> Result<Device, BoxBad> {
         let mut why = "the disk is attached ".to_string();
         why.push_str((count as u64).to_string().as_str());
         why.push_str(" times");
-        return Err(bad(BoxCode::NoBoot, why.as_str()));
+        return Err(local(why.as_str()));
     };
     let wrong = if it.is_read_only {
         "read-only"
@@ -371,7 +371,7 @@ fn whole(mut found: Vec<Loop>) -> Result<Device, BoxBad> {
     why.push_str(wrong);
     why.push_str(", as ");
     why.push_str(it.name.as_str());
-    Err(bad(BoxCode::NoBoot, why.as_str()))
+    Err(local(why.as_str()))
 }
 
 /// Lets go of every device that has the disk of a home. Linux keeps one that is in use until it is not, and then this is an error.
@@ -386,7 +386,7 @@ pub fn detach(socket: &str, homes: &str, home_id: &str) -> Result<(), BoxBad> {
         run(socket, home_id, &["losetup", "-d", it.name.as_str()], Rights::All(None))?;
     }
     if devices_of(socket, home_id, file)?.len() > 0 {
-        return Err(bad(BoxCode::NoBoot, "the device of the disk is in use"));
+        return Err(local("the device of the disk is in use"));
     }
     Ok(())
 }
@@ -408,7 +408,7 @@ fn devices_of(socket: &str, home_id: &str, file: Identity) -> Result<Vec<Loop>, 
     let list = run(socket, home_id, &["losetup", "--noheadings", "--raw", "--output", COLUMNS], Rights::All(None))?;
     match listed(list.as_slice(), file) {
         Some(it) => Ok(it),
-        None => Err(bad(BoxCode::NoBoot, "the list of loop devices is not understood")),
+        None => Err(local("the list of loop devices is not understood")),
     }
 }
 
@@ -477,7 +477,7 @@ fn run_as(socket: &str, container: &str, command: &[&str], rights: Rights<'_>) -
     if done.code == 0 {
         return Ok(done.out);
     }
-    Err(bad(BoxCode::NoBoot, joined(joined(what, ": ").as_str(), docker::clean(done.err.as_slice()).as_str()).as_str()))
+    Err(local(joined(joined(what, ": ").as_str(), docker::clean(done.err.as_slice()).as_str()).as_str()))
 }
 
 fn tool(command: &[&str], rights: Rights<'_>) -> Json {

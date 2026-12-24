@@ -13,7 +13,7 @@ use crate::base::sha256::hex;
 use crate::boxes::{self, BoxCode, are_whole_keys, code_name, home_id_of};
 use crate::config::{LARGEST, digits};
 use crate::homes::NO_PORT;
-use crate::host::{Host, about};
+use crate::host::{Host, Needs, Pending, about};
 use crate::lease::{Access, CloseReason, Job, Lease, Refused, State, Tick, arg, is_home, is_home_image, is_live, new_lease, on_booted, on_tick};
 use crate::offer::{add, number};
 use crate::records::Unsaved;
@@ -184,6 +184,16 @@ pub fn index_of(said: &Json) -> Option<u64> {
     if n > LARGEST { None } else { Some(n) }
 }
 
+/// The answer to a tick of a lease that is not up. The door books no loss, since nobody was charged, and the renter may pay the same tick later.
+fn not_up() -> Answer {
+    Answer::error(503, "not_up")
+}
+
+/// Refuses a tick of a lease that is not up (`Host::is_down`), before anything is said of money.
+pub fn refuse_tick(host: &Host, id: &str) -> Option<Answer> {
+    if host.records.with(|r| r.lease(id).map(|l| host.is_down(l)).unwrap_or(false)) { Some(not_up()) } else { None }
+}
+
 /// Counts a tick before it is charged, and with the first starts the box. **With 400 or more it gave nothing.** With less a try of this tick has begun
 /// (tries.rt), which `charged` or `take_back` has to end.
 #[unconfined]
@@ -199,6 +209,11 @@ pub fn credit(host: &Host, id: &str, index: Option<u64>) -> Answer {
             // A job runs only once its first tick is paid, so one that is done owes nothing.
             if matches!(l.state, State::Done) {
                 return Err(Answer::error(409, "lease_done"));
+            }
+            // `refuse_tick` looked before the payment was judged, and that may have taken long. Nobody puts a lease on that list between a tick that was counted
+            // here and its charge, but a first tick that could not start its box: tries.rt has what becomes of the others then.
+            if host.is_down(l) {
+                return Err(not_up());
             }
             let is_first = matches!(l.state, State::AwaitingFirstTick);
             match on_tick(l, index, now, interval) {
@@ -225,9 +240,13 @@ pub fn credit(host: &Host, id: &str, index: Option<u64>) -> Answer {
         // The first interval is paid for in a moment: only now does anything of the renter's run.
         if let Err(why) = host.start_box(id) {
             about(id, "not started: ", why.why.as_str());
-            end_unpaid(host, id, index, CloseReason::BootFailed);
-            // Another try of it was charged, or may be. That interval stays, but there is no box, so the lease is over too.
-            let _ = host.close_and_stop(id, CloseReason::BootFailed, not_started);
+            if why.may_pass {
+                host.expect_late(id);
+            }
+            if matches!(end_unpaid(host, id, index, CloseReason::BootFailed), Undone::Kept) {
+                // Another try of it was charged, or may be. That interval stays, but there is no box, so the lease is over too.
+                close_unstarted(host, id);
+            }
             return Answer::error(409, "not_running");
         }
         let started: Result<(), Unsaved<Answer>> = host.records.change(|r| {
@@ -239,10 +258,15 @@ pub fn credit(host: &Host, id: &str, index: Option<u64>) -> Answer {
             Ok(())
         });
         if let Err(why) = started {
+            let is_over = matches!(&why, Unsaved::Declined(_));
             let answer = unsaved(id, why);
-            end_unpaid(host, id, index, CloseReason::MissedTick);
-            let _ = host.stop(id);
-            let _ = host.close_and_stop(id, CloseReason::BootFailed, not_started);
+            let undone = end_unpaid(host, id, index, CloseReason::MissedTick);
+            if is_over {
+                let _ = host.stop(id);
+            } else if matches!(undone, Undone::Kept) {
+                // Another try was charged, or may be, and its box runs. That is written down as soon as it can be.
+                put_pending(host, id, Needs::Look);
+            }
             return answer;
         }
     }
@@ -255,8 +279,25 @@ pub fn credit(host: &Host, id: &str, index: Option<u64>) -> Answer {
     Answer::json(200, &Json::Obj(out))
 }
 
-fn not_started(l: &mut Lease) -> bool {
-    matches!(l.state, State::Running) && l.started_at.is_none()
+/// Closes a lease that was paid for and whose box did not start. No tick of it is taken from here on, and if the close can't be saved the rounds go on trying.
+#[unconfined]
+fn close_unstarted(host: &Host, id: &str) {
+    let reason = CloseReason::BootFailed;
+    put_pending(host, id, Needs::Close { reason, is_unpaid: false });
+    if host.close_and_stop(id, reason, |l: &mut Lease| matches!(l.state, State::Running) && l.started_at.is_none()) {
+        host.not_pending(id);
+    }
+}
+
+/// Puts a lease on the list of those that are not up. The rounds see to it from the next second on.
+#[unconfined]
+fn put_pending(host: &Host, id: &str, needs: Needs) {
+    let home_id = host.records.with(|r| match r.lease(id) {
+        Some(l) => l.home_id.clone(),
+        None => None,
+    });
+    let at = crate::now().unwrap_or(0).saturating_add(crate::host::STOP_AGAIN_MS);
+    host.put_pending(Pending { lease_id: id.to_string(), home_id, needs, at });
 }
 
 /// A try of a tick ends, and its payment was charged.
@@ -270,11 +311,12 @@ pub fn charged(host: &Host, id: &str, index: Option<u64>) {
 #[unconfined]
 pub fn take_back(host: &Host, id: &str, index: Option<u64>) {
     if let Some(index) = index {
-        end_unpaid(host, id, index, CloseReason::MissedTick);
+        let _ = end_unpaid(host, id, index, CloseReason::MissedTick);
     }
 }
 
 /// What came of the interval of a try that was not charged.
+#[derive(Drop)]
 enum Undone {
     /// It stays: it is paid for by another try, or may be, or the lease went on or ended meanwhile.
     Kept,
@@ -282,13 +324,15 @@ enum Undone {
     Back,
     /// It was the first, so the lease is closed with nothing paid, as if the tick had never come.
     Closed(Lease),
+    /// The records can't be written. If it was the first, the lease is on the list of those that are not up, until it is closed. A later one stays, and the
+    /// door's next try is charged for it.
     Unwritten,
 }
 
 /// Ends a try that was not charged: `undoTick` of src/host/server.ts, but for the rule of tries.rt. `reason` is for a lease whose first interval
 /// is taken back.
 #[unconfined]
-fn end_unpaid(host: &Host, id: &str, index: u64, reason: CloseReason) {
+fn end_unpaid(host: &Host, id: &str, index: u64, reason: CloseReason) -> Undone {
     let interval = host.interval();
     let undone = {
         // Held until the change is saved. Or another try could find the interval counted, right before it goes.
@@ -315,12 +359,18 @@ fn end_unpaid(host: &Host, id: &str, index: u64, reason: CloseReason) {
                     Ok(Some(closed)) => Undone::Closed(closed),
                     Ok(None) => Undone::Back,
                     Err(Unsaved::Declined(())) => Undone::Kept,
-                    Err(Unsaved::Unwritten(_)) => Undone::Unwritten,
+                    Err(Unsaved::Unwritten(_)) => {
+                        if index == 0 {
+                            // Under the lock, so that no other try finds the interval counted before this is on the list.
+                            put_pending(host, id, Needs::Close { reason, is_unpaid: true });
+                        }
+                        Undone::Unwritten
+                    }
                 }
             }
         }
     };
-    match undone {
+    match &undone {
         Undone::Kept => {}
         Undone::Back => {
             about(id, "a tick was not charged, and is taken back", "");
@@ -328,11 +378,11 @@ fn end_unpaid(host: &Host, id: &str, index: u64, reason: CloseReason) {
         }
         Undone::Closed(lease) => {
             about(id, "the first tick was not charged: closed as ", reason_name(reason));
-            let _ = host.stop(id);
-            host.release(&lease);
+            host.clear_closed(lease);
         }
         Undone::Unwritten => about(id, "a tick was not charged, and can't be taken back: the records can't be written", ""),
     }
+    undone
 }
 
 // ---- Its web address, sleep and waking

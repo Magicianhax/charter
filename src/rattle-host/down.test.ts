@@ -1,0 +1,236 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { coreRunsHere } from '../door/test-core.js';
+import { homeJob } from '../jobs.js';
+import type { Lease } from '../types.js';
+import { startAfter } from './killing.js';
+import { KEYS } from './leases.js';
+import { ID, recordFile } from './tills.js';
+import { plantBox } from './town.js';
+import { World } from './world.js';
+
+/** Homes that are not up though they are paid for: records that can't be written, a Docker that hangs or does not say all, and the ticks meanwhile. */
+
+const skip = coreRunsHere();
+const LONG = { CHARTER_INTERVAL_SECONDS: '3600', CHARTER_MAX_LEASES: '5', CHARTER_MAX_HOMES: '4', CHARTER_HOME_SLEEP_MAX: '2' };
+const box = (id: string): string => `charter-${id}`;
+const awaiting = async (w: World, key: number): Promise<string> => (await w.open(homeJob(KEYS[key]!))).json.leaseId as string;
+async function paidHome(w: World, key: number): Promise<string> {
+  const id = await awaiting(w, key);
+  assert.equal((await w.tick(id, 0)).status, 200, w.errors);
+  return id;
+}
+/** `leases.json` and `homes.json` can't be written from here on, until `on`. The records of the channels can. */
+const locked = (w: World) => ({ off: (): void => chmodSync(w.dataDir, 0o500), on: (): void => chmodSync(w.dataDir, 0o700) });
+type Said = { status: number; json?: any };
+const tried = (it: Promise<Said>): Promise<Said> => it.catch(() => ({ status: 0 }));
+
+test('the list of the boxes can\'t be had at a start: no disk is attached until it was read, and then the old boxes go first', { skip, timeout: 60_000 }, async (t) => {
+  const w = await World.make(t, LONG);
+  await w.start('ours');
+  const a = await paidHome(w, 0);
+  await w.kill();
+  const over = 'c'.repeat(32);
+  const first = w.lease(a);
+  writeFileSync(join(w.dataDir, 'leases.json'), JSON.stringify([first, { ...first, id: over, state: 'closed', closedReason: 'missed_tick' }]));
+  w.town.reboot();
+  plantBox(w.town, over, false, first.homeId);
+  let isListed = false;
+  let lists = 0;
+  w.town.before = (it) => (it.path.endsWith('/containers/json?all=1') && ++lists && !isListed ? { status: 500, json: { message: 'no' } } : undefined);
+  w.town.asked.length = 0;
+  await w.launch('ours');
+  await w.until('it asked twice', () => lists >= 2, 10_000);
+  assert.deepEqual(w.town.asked.filter((it) => it.method !== 'GET').map((it) => it.path), []);
+  isListed = true;
+  await w.until('A is back', () => w.town.names(true).includes(box(a)));
+  assert.deepEqual(w.town.names(), [box(a)]);
+  const lines = w.town.asked.map((it) => `${it.method} ${it.path}`);
+  assert.ok(lines.findIndex((l) => l.startsWith('DELETE') && l.includes(over)) < lines.findIndex((l) => l.includes('create?name=charter-disk-')), lines.join('\n'));
+});
+
+test('a home can\'t be brought back for a fault of the machine\'s files, and nothing can be saved: it is not up and is not paid, and it is back once both are over', { skip, timeout: 120_000 }, async (t) => {
+  const w = await World.make(t, LONG);
+  await w.start('ours');
+  const a = await paidHome(w, 0);
+  await w.kill();
+  w.town.reboot();
+  const file = join(w.homesDir, w.lease(a).homeId!, 'charter', 'resolv.conf');
+  rmSync(file);
+  mkdirSync(file);
+  const { off, on } = locked(w);
+  off();
+  try {
+    await w.start('ours');
+    assert.match(w.errors, /its home is not brought back: can't write resolv\.conf/);
+  } finally { on(); }
+  assert.deepEqual([(await w.tick(a, 1)).status, w.charged(), w.town.names()], [503, 1, []]);
+  rmSync(file, { recursive: true });
+  await w.until('A is back', () => w.town.names(true).includes(box(a)), 75_000);
+  assert.deepEqual([w.lease(a).state, w.lease(a).paidIntervals], ['running', 1]);
+  await w.until('it can be paid on', async () => (await w.tick(a, 1)).status === 200, 5_000);
+});
+
+test('a fault of the machine\'s files alone: the TypeScript host closes the paid lease, and this one keeps it', { skip, timeout: 60_000 }, async (t) => {
+  const w = await World.make(t, LONG);
+  await w.start('ours');
+  const a = await paidHome(w, 0);
+  await w.kill();
+  w.town.reboot();
+  const file = join(w.homesDir, w.lease(a).homeId!, 'charter', 'resolv.conf');
+  rmSync(file);
+  mkdirSync(file);
+  await w.start('ours');
+  assert.equal(w.lease(a).state, 'running', w.errors);
+  await w.kill();
+  await w.start('theirs');
+  assert.deepEqual([w.lease(a).state, w.lease(a).closedReason], ['closed', 'host_restart']);
+});
+
+for (const what of ['the box started', 'the box does not start'] as const) {
+  test(`a first tick, ${what}, and nothing can be saved from then on: it is not charged, now or later, and the lease is closed once that can be saved`, { skip, timeout: 60_000 }, async (t) => {
+    const w = await World.make(t, LONG);
+    await w.start('ours');
+    // The door's deposit is on the chain, so what follows are vouchers.
+    const other = await paidHome(w, 1);
+    const a = await awaiting(w, 0);
+    const { off, on } = locked(w);
+    w.town.hook = (call) => { if (call !== 'start') return undefined; off(); return what === 'the box started' ? undefined : 'no'; };
+    try {
+      assert.ok((await tried(w.tick(a, 0))).status >= 400);
+      w.town.hook = () => undefined;
+      assert.deepEqual([w.lease(a).state, w.lease(a).paidIntervals], ['running', 1], 'what is on record');
+      assert.ok(w.town.boxes.has(box(a)), 'its box is there for as long as the record says that it runs');
+      assert.deepEqual([(await tried(w.tick(a, 0))).status, w.charged()], [503, 1]);
+      await sleep(6_000);
+      assert.deepEqual([(await tried(w.tick(a, 0))).status, w.charged(), w.town.boxes.has(box(a))], [503, 1, true]);
+    } finally { on(); }
+    await w.until('it is closed', () => w.lease(a).state === 'closed', 15_000);
+    assert.deepEqual([w.lease(a).paidIntervals, w.lease(a).paidThrough, w.charged()], [0, undefined, 1]);
+    await w.until('its box and its home are gone', () => w.town.names().join() === box(other) && w.homes().length === 1);
+    assert.equal((await tried(w.tick(a, 0))).status, 409);
+    assert.equal(await paidHome(w, 0) !== a, true);
+  });
+}
+
+test('a first tick that is not charged, and can\'t be taken back: the box stays until that is saved, and nobody pays for it meanwhile', { skip, timeout: 60_000 }, async (t) => {
+  const w = await World.make(t, LONG);
+  await w.start('ours');
+  const a = await awaiting(w, 0);
+  const { off, on } = locked(w);
+  w.facilitator.reply = async (path, _, usual) => { if (path !== '/settle') return { body: await usual() }; off(); return { status: 500, body: {} }; };
+  try {
+    assert.notEqual((await tried(w.tick(a, 0))).status, 200);
+    w.facilitator.reply = undefined;
+    assert.deepEqual([w.lease(a).state, w.town.names(true)], ['running', [box(a)]]);
+    assert.equal((await w.ask('POST', `/v1/leases/${a}/ticks`, { index: 0 })).status, 503);
+  } finally { on(); }
+  await w.until('it is closed, and its box is gone', () => w.lease(a).state === 'closed' && w.town.names().length === 0, 15_000);
+  assert.deepEqual([w.lease(a).paidIntervals, w.charged()], [0, 0]);
+});
+
+test('a tick is let in and judged while its home goes down: it is refused, and not charged', { skip, timeout: 60_000 }, async (t) => {
+  const w = await World.make(t, LONG);
+  await w.start('ours');
+  await paidHome(w, 1);
+  const a = await awaiting(w, 0);
+  // What the chain said of the channel is forgotten, so that the facilitator is asked about a voucher too.
+  const file = recordFile(w.dataDir, ID);
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')) as object, onchainSyncedAt: undefined }));
+  // The first of two tries is held at the facilitator until the second one has failed, and could not be taken back.
+  let go!: () => void;
+  const held = new Promise<void>((resolve) => { go = resolve; });
+  let verified = 0;
+  w.facilitator.reply = async (path, _, usual) => { const body = await usual(); if (path === '/verify' && ++verified === 1) await held; return { body }; };
+  const first = tried(w.tick(a, 0));
+  await w.until('it is at the facilitator', () => verified === 1);
+  const { off, on } = locked(w);
+  w.town.hook = (call) => { if (call !== 'start') return undefined; off(); return 'no'; };
+  try {
+    assert.ok((await tried(w.tick(a, 0))).status >= 400);
+    // The records can be written again, so nothing but the state of the home stands in its way. The close is tried again only after some seconds.
+    on();
+    go();
+    assert.deepEqual([await first, w.charged()], [{ status: 503, json: { error: 'not_up' } }, 1]);
+  } finally { on(); }
+  await w.until('it is closed', () => w.lease(a).state === 'closed', 15_000);
+  assert.deepEqual([w.lease(a).paidIntervals, w.charged()], [0, 1]);
+});
+
+test('ticks come all the time while a home is brought back: each is refused and not charged, or is charged for a home that is up', { skip, timeout: 60_000 }, async (t) => {
+  const w = await World.make(t, LONG);
+  await w.start('ours');
+  const a = await paidHome(w, 0);
+  await w.kill();
+  w.town.reboot();
+  // The host serves with the home still down, since of this box nothing is known at first.
+  let isKnown = false;
+  w.town.before = (it) => (!isKnown && it.path.endsWith(`${box(a)}/json`) ? { status: 500, json: { message: 'containerd is not there' } } : undefined);
+  w.town.takes = { create: 700, start: 700 };
+  await w.start('ours');
+  setTimeout(() => { isKnown = true; }, 1_000);
+  const seen: number[] = [];
+  const end = Date.now() + 30_000;
+  for (let n = 1; n < 6 && Date.now() < end;) {
+    const said = await w.tick(a, n);
+    seen.push(said.status);
+    if (said.status === 200) { assert.ok(w.town.names(true).includes(box(a)) && w.lease(a).restarts === 1, 'charged for a home that is up'); n++; } else assert.equal(said.status, 503);
+    assert.deepEqual([w.charged(), w.lease(a).paidIntervals], [n, n]);
+  }
+  assert.ok(seen.filter((s) => s === 503).length > 20 && seen.slice(-5).every((s) => s === 200), seen.join());
+  // Once it is up it does not go down again.
+  assert.equal(seen.lastIndexOf(503), seen.indexOf(200) - 1);
+});
+
+test('killed right after the box started: the next host writes down when, so the home has its address and can sleep, and a job is seen to end', { skip, timeout: 60_000 }, async (t) => {
+  const w = await World.make(t, LONG);
+  w.town.work = () => ({ ms: 6_000, code: 0, result: Buffer.from('{}') });
+  await w.start('ours');
+  await paidHome(w, 1);
+  const kill = async (id: string): Promise<string> => {
+    w.town.gate = async (when, it) => { if (when !== 'after' || !it.path.endsWith(`${box(id)}/start`)) return false; await w.kill(); return true; };
+    await tried(w.tick(id, 0));
+    w.town.gate = () => false;
+    assert.deepEqual([w.lease(id).state, w.lease(id).startedAt, w.town.names(true).includes(box(id))], ['running', undefined, true]);
+    await startAfter(w, 'ours');
+    await w.payer.resyncAll();
+    return id;
+  };
+  const home = await kill(await awaiting(w, 0));
+  const job = await kill((await w.open({ image: 'charter-job-python', args: { SCRIPT: 'a' } })).json.leaseId as string);
+  await w.until('the home has its address', () => w.lease(home).access);
+  assert.ok(w.lease(home).startedAt! > Date.now() - 30_000);
+  await w.until('the job is done', () => w.lease(job).state === 'done', 15_000);
+  assert.equal(w.lease(job).outputParts, 1);
+  assert.equal((await w.ask('POST', `/v1/leases/${home}/sleep`, {})).status, 200);
+});
+
+test('Docker hangs on one removal: other homes sleep and wake, and a lease that is over is closed, without waiting for it', { skip, timeout: 60_000 }, async (t) => {
+  const w = await World.make(t, LONG);
+  await w.start('ours');
+  const [a, b, c] = [await paidHome(w, 0), await paidHome(w, 1), await paidHome(w, 2)];
+  await w.kill();
+  const at = Date.now();
+  writeFileSync(join(w.dataDir, 'leases.json'), JSON.stringify(w.leases().map((l): Lease => (l.id === c ? { ...l, paidThrough: at + 2_000 } : l))));
+  let hanging = 0;
+  // It does not hang up either: there is no answer for as long as the test runs.
+  w.town.hook = (call, name) => { if (call !== 'remove' || name !== box(a)) return undefined; hanging++; return new Promise(() => undefined); };
+  await w.start('ours');
+  assert.equal((await w.ask('POST', `/v1/leases/${a}/sleep`, {})).status, 200);
+  await w.until('the removal hangs', () => hanging === 1);
+  assert.equal((await w.ask('POST', `/v1/leases/${b}/sleep`, {})).status, 200);
+  await w.until('B sleeps', () => w.lease(b).sleep?.phase === 'asleep', 6_000);
+  assert.equal((await w.ask('POST', `/v1/leases/${b}/wake`, {})).status, 200);
+  await w.until('B is awake', () => w.lease(b).sleep === undefined, 6_000);
+  await w.until('C is closed, and its box is gone', () => w.lease(c).state === 'closed' && !w.town.boxes.has(box(c)), 16_000);
+  assert.equal(hanging, 1);
+});
+
+test('a world with another Docker than the stand-in does not start the TypeScript host', { skip, timeout: 20_000 }, async (t) => {
+  const w = await World.make(t, {}, { socket: '/nowhere.test.sock' });
+  await assert.rejects(w.launch('theirs'), /stand-in for Docker only/);
+  await assert.rejects(w.start('theirs'), /stand-in for Docker only/);
+});

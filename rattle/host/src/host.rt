@@ -2,14 +2,17 @@
 //! the rounds (rounds.rt) take: making a box, removing one, closing a lease and letting its home go. They are `closeAndStop`,
 //! `releaseHome` and their helpers in src/host/loop.ts.
 //!
-//! **Locks.** There are four kinds, and one that has two takes them in this order: `turn` of `Homes`, `tries`, the records, and then any of the
-//! small lists here. None but `turn` is held during a call to Docker, the door or the facilitator.
+//! **Locks.** There are five kinds, and one that has two takes them in this order: `turn` of `Homes`, `telling`, `tries`, the records, and then any one of
+//! the small lists here. None but `turn` is held during a call to Docker, the door or the facilitator.
+//!
+//! **What is not up.** A lease on the list `pending` is live on record, and its box is not there, or it is not known that it is. No tick of it is taken (`is_down`). It
+//! comes off the list only when it is up, or closed on record.
 
 use std::sync::Mutex;
 
 use crate::base::framed::{ERRORS, write_all};
 use crate::base::signer::Address;
-use crate::boxes::{self, BoxBad, BoxCode, bad, container_name, no_boot, volume_name};
+use crate::boxes::{self, BoxBad, BoxCode, container_name, local, no_boot, volume_name};
 use crate::channels::Place;
 use crate::config::Config;
 use crate::docker;
@@ -42,8 +45,8 @@ pub struct Host {
     pub busy: Mutex<Vec<String>>,
     /// The boxes that nobody wants, and that may be there.
     left: Mutex<Vec<Left>>,
-    /// The leases that were there when this host started and whose box has not been seen to since. They are tried again (rounds.rt).
-    pub pending: Mutex<Vec<Pending>>,
+    /// The leases that are not up, or have to be closed and could not be. They are tried again (rounds.rt).
+    pending: Mutex<Vec<Pending>>,
     /// Whether what an earlier host left has been looked at. Until then no box is made or started: a box from before a start of the machine
     /// may have a volume on a device that is another home's by now.
     is_ready: Mutex<bool>,
@@ -62,17 +65,38 @@ pub struct Left {
     pub home_id: Option<String>,
     /// When to try again.
     pub at: u64,
+    /// Until then Docker may still make it, after a call that got no answer. So a removal before that is not the last.
+    late_at: u64,
 }
 
-/// A lease of an earlier host whose box may have to be started again.
+/// A lease that is live on record and is not up.
 #[derive(Drop, Clone)]
 pub struct Pending {
     pub lease_id: String,
     pub home_id: Option<String>,
-    /// Docker has not said yet whether its box runs.
-    pub is_unknown: bool,
+    pub needs: Needs,
     /// When to try next.
     pub at: u64,
+}
+
+/// What a lease that is not up waits for.
+#[derive(Clone, Copy)]
+pub enum Needs {
+    /// Docker has to say whether its box runs, or that it does is not on record yet.
+    Look,
+    /// Its box has to be made again.
+    Box,
+    /// To be closed on record, for this reason. If it `is_unpaid`, its one interval was not charged and goes. Only then does its box go.
+    Close { reason: CloseReason, is_unpaid: bool },
+}
+
+/// Why a lease was not closed.
+#[derive(Clone, Copy)]
+pub enum NotClosed {
+    /// It is not one to be closed any more.
+    Declined,
+    /// The records can't be written.
+    Unsaved,
 }
 
 impl Host {
@@ -179,6 +203,58 @@ impl Host {
         *busy = rest;
     }
 
+    // ---- What is not up
+
+    /// Whether the lease is not up, as far as this host knows: it is on the list, or what an earlier host left has not been looked at. A home that sleeps
+    /// waits for nothing, and nor does a lease that is over.
+    pub fn is_down(&self, l: &Lease) -> bool {
+        // In this order: what is not up is on the list before the host is ready.
+        is_live(l) && !asleep(l) && (!self.is_ready() || self.pending(l.id.as_str()).is_some())
+    }
+
+    pub fn pending(&self, lease_id: &str) -> Option<Pending> {
+        for it in self.pending.lock().as_slice() {
+            if it.lease_id.as_str() == lease_id {
+                return Some(it.clone());
+            }
+        }
+        None
+    }
+
+    /// Those whose time has come.
+    pub fn all_pending(&self, now: u64) -> Vec<Pending> {
+        let mut out: Vec<Pending> = Vec::new();
+        for it in self.pending.lock().as_slice() {
+            if it.at <= now {
+                out.push(it.clone());
+            }
+        }
+        out
+    }
+
+    /// Puts a lease on the list, in the place of what was there of it.
+    pub fn put_pending(&self, new: Pending) {
+        let mut pending = self.pending.lock();
+        for it in pending.as_mut_slice() {
+            if it.lease_id.as_str() == new.lease_id.as_str() {
+                *it = new;
+                return;
+            }
+        }
+        pending.push(new);
+    }
+
+    pub fn not_pending(&self, lease_id: &str) {
+        let mut pending = self.pending.lock();
+        let mut rest: Vec<Pending> = Vec::new();
+        for it in std::mem::replace(&mut *pending, Vec::new()) {
+            if it.lease_id.as_str() != lease_id {
+                rest.push(it);
+            }
+        }
+        *pending = rest;
+    }
+
     // ---- Boxes
 
     pub fn is_ready(&self) -> bool {
@@ -209,7 +285,7 @@ impl Host {
         if let Some(home_id) = &lease.home_id {
             let home_id = home_id.as_str();
             self.clear_home(home_id, lease_id)?;
-            let Some(now) = crate::now() else { return Err(bad(BoxCode::NoBoot, "can't read the clock")); };
+            let Some(now) = crate::now() else { return Err(local("can't read the clock")); };
             let record = self.homes.ensure(socket, &self.records, &self.c, home_id, now)?;
             self.check_others(home_id)?;
             let image = lease.job.image.as_str();
@@ -222,7 +298,7 @@ impl Host {
                     Ok(())
                 });
                 if saved.is_err() {
-                    return Err(bad(BoxCode::NoBoot, "can't save that the image's system folders are on the disk"));
+                    return Err(local("can't save that the image's system folders are on the disk"));
                 }
             }
             home = self.records.with(|r| r.home(home_id).cloned());
@@ -245,29 +321,29 @@ impl Host {
         }
     }
 
-    /// Starts the box of a lease. After an error it is removed, or on the list of those that go.
+    /// Starts the box of a lease. After an error it may be there, and may run if the error `may_pass`: `remove_failed` is for that.
     #[unconfined]
     pub fn start_box(&self, lease_id: &str) -> Result<(), BoxBad> {
         self.when_ready()?;
         let name = container_name(lease_id)?;
-        match docker::start(self.socket.as_str(), name.as_str()) {
-            Ok(()) => Ok(()),
-            Err(from) => {
-                let why = no_boot("start", from);
-                self.remove_failed(lease_id, why.may_pass);
-                Err(why)
-            }
-        }
+        docker::start(self.socket.as_str(), name.as_str()).map_err(|from| no_boot("start", from))
     }
 
     /// Removes a box that was not made or not started rightly. If Docker gave no answer it may still be at it, so the box goes once more later.
     #[unconfined]
-    fn remove_failed(&self, lease_id: &str, is_unanswered: bool) {
-        let is_gone = self.stop(lease_id);
-        if is_gone && is_unanswered {
-            if let Some(now) = crate::now() {
-                self.leave(lease_id, now.saturating_add(LATE_BOX_MS));
-            }
+    pub fn remove_failed(&self, lease_id: &str, is_unanswered: bool) {
+        if is_unanswered {
+            self.expect_late(lease_id);
+        }
+        let _ = self.stop(lease_id);
+    }
+
+    /// Docker gave no answer to a call that makes or starts this box, so it is removed after a while too, whatever a removal before that finds.
+    #[unconfined]
+    pub fn expect_late(&self, lease_id: &str) {
+        if let Some(now) = crate::now() {
+            let at = now.saturating_add(LATE_BOX_MS);
+            self.leave_until(lease_id, at, at);
         }
     }
 
@@ -276,12 +352,12 @@ impl Host {
     pub fn stop(&self, lease_id: &str) -> bool {
         match self.remove_box(lease_id) {
             Ok(()) => {
-                self.forget_left(lease_id);
+                self.is_gone(lease_id);
                 true
             }
             Err(why) => {
                 about(lease_id, "can't remove its box: ", why.why.as_str());
-                self.leave(lease_id, crate::now().unwrap_or(0).saturating_add(STOP_AGAIN_MS));
+                self.leave(lease_id, STOP_AGAIN_MS);
                 false
             }
         }
@@ -304,7 +380,23 @@ impl Host {
         out
     }
 
-    fn leave(&self, lease_id: &str, at: u64) {
+    /// The box of a lease as it is on the list of those that go, if it is there and its time has come.
+    pub fn is_left(&self, lease_id: &str, now: u64) -> bool {
+        for it in self.left.lock().as_slice() {
+            if it.lease_id.as_str() == lease_id {
+                return it.at <= now;
+            }
+        }
+        false
+    }
+
+    /// Puts the box of a lease on the list of those that go, to be removed after `wait` milliseconds.
+    #[unconfined]
+    pub fn leave(&self, lease_id: &str, wait: u64) {
+        self.leave_until(lease_id, crate::now().unwrap_or(0).saturating_add(wait), 0);
+    }
+
+    fn leave_until(&self, lease_id: &str, at: u64, late_at: u64) {
         let home_id = self.records.with(|r| match r.lease(lease_id) {
             Some(l) => l.home_id.clone(),
             None => None,
@@ -313,12 +405,32 @@ impl Host {
         for it in left.as_mut_slice() {
             if it.lease_id.as_str() == lease_id {
                 it.at = at;
+                if late_at > it.late_at {
+                    it.late_at = late_at;
+                }
                 return;
             }
         }
-        left.push(Left { lease_id: lease_id.to_string(), home_id, at });
+        left.push(Left { lease_id: lease_id.to_string(), home_id, at, late_at });
     }
 
+    /// Docker said that there is no box of this lease. It comes off the list, unless one may still come.
+    #[unconfined]
+    fn is_gone(&self, lease_id: &str) {
+        let now = crate::now().unwrap_or(0);
+        {
+            let mut left = self.left.lock();
+            for it in left.as_mut_slice() {
+                if it.lease_id.as_str() == lease_id && it.late_at > now {
+                    it.at = it.late_at;
+                    return;
+                }
+            }
+        }
+        self.forget_left(lease_id);
+    }
+
+    /// Also for a box that is there now by right: one that came late would have had its name.
     fn forget_left(&self, lease_id: &str) {
         let mut left = self.left.lock();
         let mut rest: Vec<Left> = Vec::new();
@@ -336,7 +448,7 @@ impl Host {
         for it in self.left_boxes(crate::config::LARGEST) {
             if it.lease_id.as_str() != lease_id && it.home_id.as_ref().map(|id| id.as_str()) == Some(home_id) {
                 self.remove_box(it.lease_id.as_str())?;
-                self.forget_left(it.lease_id.as_str());
+                self.is_gone(it.lease_id.as_str());
             }
         }
         Ok(())
@@ -351,7 +463,7 @@ impl Host {
             }
         }
         for it in self.pending.lock().as_slice() {
-            if let (Some(id), true) = (&it.home_id, it.is_unknown) {
+            if let (Some(id), Needs::Look) = (&it.home_id, it.needs) {
                 out.push(id.clone());
             }
         }
@@ -390,12 +502,12 @@ impl Host {
     // ---- Closing
 
     /// Closes a lease in the records, if `judge` still says so of it as it is now. `judge` may change the lease, and then that is saved too. It gives the closed
-    /// lease, or None if nothing was changed.
+    /// lease, or why nothing was changed.
     ///
     /// That a paid home closed is written with it, so that no sweep ever finds a paid home with no lease that looks as if nobody had paid.
     #[unconfined]
-    pub fn close<F: FnOnce(&mut Lease) -> bool + Unconditional + Drop>(&self, lease_id: &str, reason: CloseReason, judge: F) -> Option<Lease> {
-        let now = crate::now()?;
+    pub fn close<F: FnOnce(&mut Lease) -> bool + Unconditional + Drop>(&self, lease_id: &str, reason: CloseReason, judge: F) -> Result<Lease, NotClosed> {
+        let Some(now) = crate::now() else { return Err(NotClosed::Unsaved); };
         let interval = self.interval();
         let done: Result<Lease, Unsaved<()>> = self.records.change(|r| {
             let Some(l) = r.lease_mut(lease_id) else { return Err(()); };
@@ -414,23 +526,38 @@ impl Host {
             Ok(closed)
         });
         match done {
-            Ok(closed) => Some(closed),
-            Err(Unsaved::Declined(())) => None,
+            Ok(closed) => Ok(closed),
+            Err(Unsaved::Declined(())) => Err(NotClosed::Declined),
             Err(Unsaved::Unwritten(_)) => {
                 about(lease_id, "can't save that it is closed", "");
-                None
+                Err(NotClosed::Unsaved)
             }
         }
     }
 
-    /// Closes a lease, removes its box, and lets its home go. Whether it closed it.
+    /// Closes a lease, and only then removes its box, and lets its home go. **False if that could not be saved**: then its box is left alone, and the lease has to
+    /// be tried again. True also if `judge` said no.
     #[unconfined]
     pub fn close_and_stop<F: FnOnce(&mut Lease) -> bool + Unconditional + Drop>(&self, lease_id: &str, reason: CloseReason, judge: F) -> bool {
-        let Some(closed) = self.close(lease_id, reason, judge) else { return false; };
-        about(lease_id, "closed: ", crate::shapes::reason_name(reason));
-        let _ = self.stop(lease_id);
-        self.release(&closed);
-        true
+        match self.close(lease_id, reason, judge) {
+            Ok(closed) => {
+                about(lease_id, "closed: ", crate::shapes::reason_name(reason));
+                self.clear_closed(&closed);
+                true
+            }
+            Err(NotClosed::Declined) => true,
+            Err(NotClosed::Unsaved) => false,
+        }
+    }
+
+    /// Removes the box of a lease that is closed on record, and lets its home go.
+    #[unconfined]
+    pub fn clear_closed(&self, closed: &Lease) {
+        let id = closed.id.as_str();
+        // Its keys may open again while Docker is at it, and then the box goes first.
+        self.leave(id, STOP_AGAIN_MS);
+        let _ = self.stop(id);
+        self.release(closed);
     }
 
     /// Removes the home of a closed lease that nobody paid for. One that was paid for keeps its disk for its time, which `sweep_homes` minds.

@@ -51,7 +51,7 @@ export class World {
   child?: ChildProcess;
   ended?: Promise<unknown>;
   errors = '';
-  private constructor(readonly town: Town, readonly facilitator: StandIn, readonly door: DoorStand, readonly env: Env, private readonly paying: ReturnType<typeof doorOf>) {}
+  private constructor(readonly town: Town, readonly facilitator: StandIn, readonly door: DoorStand, readonly env: Env, private readonly paying: ReturnType<typeof doorOf>, private readonly isStandIn: boolean) {}
 
   /** `machine` is another Docker than the stand-in, by its socket. Then `town` is not to be used. */
   static async make(t: TestContext, more: Env = {}, machine?: { socket: string }): Promise<World> {
@@ -64,7 +64,7 @@ export class World {
       CHARTER_INTERVAL_SECONDS: '2', CHARTER_HOME_SLEEP_MAX: '1', CHARTER_EGRESS_FACILITATOR_PORT: String(facilitator.port), CHARTER_EGRESS_DOOR_PORT: String(door.port),
       X402_FACILITATOR_URL: facilitator.url, CHARTER_CLAIM_KEY_FILE: key, TEST_DOOR_PORT: String(door.port), ...more,
     };
-    const w: World = new World(town, facilitator, door, env, doorOf(t, () => w.port, facilitator, []));
+    const w: World = new World(town, facilitator, door, env, doorOf(t, () => w.port, facilitator, []), machine === undefined);
     t.after(async () => { await w.kill(); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
     return w;
   }
@@ -88,6 +88,8 @@ export class World {
   /** The same, and does not wait. */
   async launch(kind: Kind, args: string[] = []): Promise<void> {
     if (this.child) throw new Error('a host runs already');
+    // It asks Docker by the command, which nothing here keeps from the boxes of others.
+    if (kind === 'theirs' && !this.isStandIn) throw new Error('the TypeScript host runs with the stand-in for Docker only');
     // The one in Rattle is not told where the facilitator is: that is for the way out to know.
     const { X402_FACILITATOR_URL: _, ...ourEnv } = this.env;
     const child = kind === 'ours'
