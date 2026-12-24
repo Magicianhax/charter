@@ -366,12 +366,12 @@ fn port(env: &[(String, String)], name: &str, default: u16) -> Result<u16, Strin
     }
 }
 
-/// A folder as it was given. One with a part `.` or `..`, or an empty one, is refused: `path.join`, which makes every path of the
-/// TypeScript host, drops such parts, and after a link that can be another folder than Linux finds. Slashes at its end are no part.
+/// A folder, without slashes at its end, so that a name can be added after one. One with a part `.` or `..`, or an empty one, is refused: `path.join`, which makes every path of the
+/// TypeScript host, drops such parts, and after a link that can be another folder than Linux finds.
 fn folder<'a>(name: &str, path: &'a str) -> Result<&'a str, String> {
     let trimmed = path.trim_end_matches('/');
     if trimmed.len() == 0 {
-        return Ok(path);
+        return Ok(if path.len() > 0 { "/" } else { path });
     }
     let mut rest = trimmed.strip_prefix("/").unwrap_or(trimmed);
     loop {
@@ -382,7 +382,7 @@ fn folder<'a>(name: &str, path: &'a str) -> Result<&'a str, String> {
         if part.len() == 0 || part == "." || part == ".." {
             return Err(bad(name, "must be a folder with no part that is empty, . or .."));
         }
-        let Some(after) = after else { return Ok(path); };
+        let Some(after) = after else { return Ok(trimmed); };
         rest = after;
     }
 }

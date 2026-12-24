@@ -1,7 +1,7 @@
 //! What each path answers. The paths are those of src/host/http.ts, and only as they are written here: Express also takes them in
 //! capitals and with a slash at the end.
 //!
-//! A new route of a lease goes in `is_lease_route`, and what it does behind `admit` in `answer`. The one that is paid is `paid`.
+//! A new route of a lease goes in `is_lease_route`, and in `answer` behind `admit`. What each does is in leasing.rt. The one that is paid is `paid`.
 
 use std::marker::Unconditional;
 use std::thread::{self, Builder};
@@ -17,9 +17,11 @@ use crate::base::signer::{Address, checksummed};
 use crate::channels::{self, Charged, Place, Record, Reservation, Trouble};
 use crate::config::Config;
 use crate::facilitator::{self, Deposited, PayBad};
+use crate::host::Host;
+use crate::lease::lease_tick_price;
+use crate::leasing;
 use crate::offer::{self, add, number};
 use crate::payment::{self, Kind, NETWORK, Numbers, Payment, Refusal, Terms, Verdict, Verified, channel_id, judge, requirements, write_id};
-use crate::stand_in::Leases;
 
 /// How often a payment is judged when the channel's record changes under it.
 const TRIES: u8 = 3;
@@ -31,9 +33,9 @@ const FREE_EVERY_MS: u64 = 1000;
 const MISMATCH: &str = "invalid_batch_settlement_evm_cumulative_amount_mismatch";
 const BUSY: &str = "invalid_batch_settlement_evm_channel_busy";
 
-/// Answers one request. `now` is in milliseconds. `leases` is for tests: with None there is no lease.
+/// Answers one request. `now` is in milliseconds.
 #[unconfined]
-pub fn answer(c: &Config, door: Option<Address>, place: &Place, leases: Option<&Leases>, request: &Request, body: &[u8], now: u64) -> Answer {
+pub fn answer(host: &Host, request: &Request, body: &[u8], now: u64) -> Answer {
     let path = match cut(request.target.as_bytes(), b'?') {
         Some((path, _)) => path,
         None => request.target.as_bytes(),
@@ -45,23 +47,62 @@ pub fn answer(c: &Config, door: Option<Address>, place: &Place, leases: Option<&
             return Answer::json(200, &Json::Obj(members));
         }
         if path == b"/v1/offer" {
-            // How many homes are free is not known before there are leases and disks.
-            return Answer::json(200, &offer::json(c, None, now));
+            return Answer::json(200, &offer::json(&host.c, host.free_homes(now), now));
         }
     }
-    let Some(rest) = path.strip_prefix(b"/v1/leases/") else { return Answer::error(404, "not_found"); };
-    if !is_lease_route(request, rest) {
+    let rest = match path.strip_prefix(b"/v1/leases") {
+        Some(rest) if rest.len() == 0 && request.method.as_str() == "POST" => rest,
+        Some(rest) => match rest.strip_prefix(b"/") {
+            Some(rest) if is_lease_route(request, rest) => rest,
+            _ => return Answer::error(404, "not_found"),
+        },
+        None => return Answer::error(404, "not_found"),
+    };
+    let door = host.door();
+    let said = match admit(request, body, host.c.host_url.as_str(), door, now) {
+        Err(admit::Refusal::BadRequest) => return Answer::error(400, "bad_request"),
+        Err(admit::Refusal::NotDoor) => return Answer::error(401, "not_door"),
+        Ok(said) => said,
+    };
+    // Nobody is let in while the door is not known.
+    let Some(door) = door else { return Answer::error(401, "not_door"); };
+    if rest.len() == 0 {
+        return leasing::open(host, &said, now);
+    }
+    let (id, name) = match cut(rest, b'/') {
+        Some((id, name)) => (id, name),
+        None => (rest, b"".as_slice()),
+    };
+    // An unknown lease is refused before anything else is said of the request, so it never asks for a payment.
+    let Ok(id) = str::from_utf8(id) else { return Answer::error(404, "not_found"); };
+    let Some(price) = host.records.with(|r| r.lease(id).map(|l| lease_tick_price(l, host.c.tick_price))) else {
         return Answer::error(404, "not_found");
-    }
-    match admit(request, body, c.host_url.as_str(), door, now) {
-        Err(admit::Refusal::BadRequest) => Answer::error(400, "bad_request"),
-        Err(admit::Refusal::NotDoor) => Answer::error(401, "not_door"),
-        // There are no leases yet, so none has this id, but for those of tests.
-        Ok(said) => {
-            let (Some(door), Some(leases), Some(id)) = (door, leases, rest.strip_suffix(b"/ticks")) else { return Answer::error(404, "not_found"); };
-            let Some(lease) = leases.find(id) else { return Answer::error(404, "not_found"); };
-            paid(c, place, door, c.tick_price, request, || lease.credit(&said), || lease.take_back(&said))
+    };
+    match name {
+        b"" => leasing::status(host, id),
+        b"ticks" => {
+            let index = leasing::index_of(&said);
+            paid(
+                &host.c,
+                &host.place,
+                door,
+                price,
+                request,
+                || leasing::credit(host, id, index),
+                || leasing::charged(host, id, index),
+                || leasing::take_back(host, id, index),
+            )
         }
+        b"web" => leasing::web(host, id, &said),
+        b"sleep" => leasing::sleep(host, id, &said),
+        b"wake" => leasing::wake(host, id),
+        _ => match name.strip_prefix(b"output/") {
+            Some(part) => match str::from_utf8(part) {
+                Ok(part) => leasing::output(host, id, part),
+                Err(_) => Answer::error(404, "not_found"),
+            },
+            None => Answer::error(404, "not_found"),
+        },
     }
 }
 
@@ -70,20 +111,34 @@ pub fn answer(c: &Config, door: Option<Address>, place: &Place, leases: Option<&
 /// Answers a tick of a lease that is there, from the door, for `price` micro-USDC: nothing, 402, or what `credit` answers once it is paid.
 ///
 /// `credit` gives the interval, and is called once at most, when the payment is judged and holds its channel. If it answers 400 or
-/// more it must have given nothing, and nothing is charged. `take_back` undoes it, and is called only if the charge failed after it.
-/// Neither may hold a lock when it returns, since the facilitator may be asked for up to 3 minutes after `credit`: twice 90 seconds. A
+/// more it must have given nothing, and nothing is charged. After any other answer one of the two others is called, once: `charged` if the payment was
+/// charged, and `take_back` if not, which undoes what `credit` gave.
+/// None may hold a lock when it returns, since the facilitator may be asked for up to 3 minutes after `credit`: twice 90 seconds. A
 /// reservation lasts 5 minutes, and the charge may wait 5 seconds for a lock, so `credit` has to be done within about 110 seconds. After a
-/// longer one the channel can go to another payment, and then nothing is charged and the credit is taken back.
+/// longer one the channel can go to another payment, also one for the same tick, and then nothing is charged for this one: tries.rt says what
+/// `take_back` does then.
 ///
 /// The order is that of "A paid tick" in docs/superpowers/specs/2026-12-23-rattle-stage-3-host-design.md. No contract says it. Once
 /// `credit` is called all of the rest is done, whether or not the door still waits: nothing here looks at the connection.
 #[unconfined]
-pub fn paid<C, T>(c: &Config, place: &Place, door: Address, price: u64, request: &Request, credit: C, take_back: T) -> Answer
+pub fn paid<C, D, T>(
+    c: &Config,
+    place: &Place,
+    door: Address,
+    price: u64,
+    request: &Request,
+    credit: C,
+    charged: D,
+    take_back: T,
+) -> Answer
 where
     C: FnOnce() -> Answer + Unconditional + Drop,
+    D: FnOnce() + Unconditional + Drop,
     T: FnOnce() + Unconditional + Drop,
     requires credit_never_panics { (call : _) → C-FnOnce.call_once-allows call credit tt panic → ⊥ }
     requires credit_drops { (call : _) → C-Drop.drop-allows call credit panic → ⊥ }
+    requires charged_never_panics { (call : _) → D-FnOnce.call_once-allows call charged tt panic → ⊥ }
+    requires charged_drops { (call : _) → D-Drop.drop-allows call charged panic → ⊥ }
     requires take_back_never_panics { (call : _) → T-FnOnce.call_once-allows call take_back tt panic → ⊥ }
     requires take_back_drops { (call : _) → T-Drop.drop-allows call take_back panic → ⊥ }
     panics_only_if { ⊥ }
@@ -111,7 +166,10 @@ where
         return answer;
     }
     match charge(c, place, &reservation, &terms, &payment) {
-        Ok((charged, deposited)) => with_receipt(answer, &terms, &reservation.channel, charged, deposited),
+        Ok((booked, deposited)) => {
+            charged();
+            with_receipt(answer, &terms, &reservation.channel, booked, deposited)
+        }
         Err(why) => {
             failed(&reservation.channel, why);
             take_back();

@@ -494,7 +494,7 @@ test('Docker is reached at another socket only in a test', { skip }, async (t) =
     [['ask', '--test-docker'], 2, /^usage: /],
     [['ask', '--test-docker', socket, '--test-docker', socket], 2, /^usage: /],
     [['ask', '--test-door', `0x${'11'.repeat(20)}`], 2, /^usage: /],
-    [['run', '--test-docker', socket], 1, /--test-docker .*\.example/],
+    [['run', '--test-docker', socket], 1, /--test-\.\. .*\.example/],
   ] as Array<[string[], number, RegExp]>) {
     const { child, ended } = startProgram(args, real);
     const timer = setTimeout(() => child.kill('SIGKILL'), 5_000);

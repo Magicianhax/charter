@@ -1,27 +1,40 @@
-//! charter-host: the host in Rattle. It is being built, and nothing runs it yet: it serves its offer, and knows the door by its
-//! signature, but it has no leases. The host that runs is src/host/main.ts.
+//! charter-host: the host in Rattle. Nothing runs it yet. The host that runs is src/host/main.ts, and this one is made to take its place, on
+//! the same folder.
 //!
 //!     charter-host run
 //!
-//! Serves on 127.0.0.1, at `CHARTER_HOST_PORT`, until it is stopped. Its settings are variables (config.rt). It exits with 1 when
-//! one is wrong, which it names, or when it can't listen.
-//!
-//!     charter-host run --test-door <address>
-//!
-//! The same, with the door's address given, for tests. It is refused unless the name in `CHARTER_HOST_URL` ends with `.example`,
-//! which no one can have (RFC 2606). The door signs for that name, so no host that a door can reach can run like this.
-//!
-//!     charter-host run --test-door <address> --test-lease <folder> [wait held abandoned]
-//!
-//! The same, also for tests, with stand-ins for leases in that folder (stand_in.rt), and other times for the locks of the channel
-//! records than `run` has, in milliseconds (`Times` of channels.rt).
+//! Sees to what an earlier host left, serves on 127.0.0.1, at `CHARTER_HOST_PORT`, and registers with the door, until it is stopped. Its settings are
+//! variables (config.rt). It exits with 1 when one is wrong, which it names, when a file of its records can't be read, when Docker is of another
+//! version, or when it can't listen.
 //!
 //!     charter-host ask [data folder [wait held abandoned]]
 //!
-//! Answers questions about the rules, for tests (ask.rt). Those about channel records need the folder, and take such times too.
+//! Answers questions about the rules, for tests (ask.rt). Those about channel records need the folder, and take other times for the locks of the
+//! channel records than `run` has, in milliseconds (`Times` of channels.rt).
 //!
-//! `--test-docker <path>` right after `run` or `ask` gives another socket for Docker, for tests. The name of the socket has to end with `.test.sock`, which
-//! Docker's own does not, and for `run` the name of the host with `.example`, as above. `ask` speaks to no Docker without it.
+//! These options are for tests. **`run` refuses each unless the name in `CHARTER_HOST_URL` ends with `.example`**, which no one can have (RFC 2606). The
+//! door signs for that name, so no host that a door can reach can run like this.
+//!
+//!     --test-docker <path>
+//!
+//! right after `run` or `ask`, gives another socket for Docker. Its name has to end with `.test.sock`, which Docker's own does not. `ask` speaks to no
+//! Docker without it.
+//!
+//!     --test-door <address>
+//!
+//! gives the door's address, and then the host neither asks the door for it nor registers.
+//!
+//!     --test-times <wait> <held> <abandoned>
+//!
+//! gives the times of the locks, as for `ask`.
+//!
+//!     --test-gib <bytes>
+//!
+//! is how many bytes of a new disk count as a GiB, so that tests with real disks need little space.
+//!
+//!     --test-every <door> <sweep>
+//!
+//! is how often the door's address is read again, and how often homes that are done with are removed, in milliseconds.
 //!
 //! It exits with 2 for any other arguments. No contract speaks of any of this.
 
@@ -29,6 +42,7 @@
 #![never_panics]
 
 use std::env;
+use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
 use std::thread::{self, Builder};
@@ -63,8 +77,13 @@ mod payment;
 /// What each path answers.
 mod routes;
 
-/// Leases for tests.
-mod stand_in;
+/// The host, and what is asked of it.
+mod host;
+mod leasing;
+mod link;
+mod rounds;
+mod tries;
+
 /// Boxes: what each is given, and the way to Docker.
 mod ask_boxes;
 mod boxes;
@@ -91,8 +110,11 @@ use base::json::get;
 use base::signer::{Address, checksummed, parse_address};
 use channels::{Place, Times};
 use config::Config;
-use stand_in::Leases;
 use docker::DockerBad;
+use homes::Homes;
+use host::Host;
+use link::Link;
+use rounds::Rounds;
 
 /// What `paid::decide` answers. It is here since that file and its specs look for it at the root, as in charter-core.
 #[derive(Clone, Copy)]
@@ -105,10 +127,16 @@ pub enum Credited {
     UntilBig,
 }
 
-const USAGE: &str = "usage: charter-host run [--test-docker <socket>] [--test-door <address> [--test-lease <folder> [wait held abandoned]]] | ask [--test-docker <socket>] [data folder [wait held abandoned]]\n";
+const USAGE: &str = "usage: charter-host run [--test-docker <socket>] [--test-door <address>] [--test-times <wait> <held> <abandoned>] [--test-gib <bytes>] [--test-every <door> <sweep>] | ask [--test-docker <socket>] [data folder [wait held abandoned]]\n";
 
 /// How long the host waits at start for Docker to say its version.
 const VERSION_MS: u64 = 5000;
+
+const SECOND_MS: u64 = 1000;
+/// How often the size of the records is looked at, and the free disk space of a host that does not register.
+const LOOK_MS: u64 = 60000;
+/// How often the homes that are done with are removed.
+const SWEEP_MS: u64 = 3600000;
 
 /// What the arguments ask for.
 #[derive(Drop)]
@@ -123,14 +151,9 @@ enum Command {
 struct Tests {
     door: Option<Address>,
     docker: Option<String>,
-    stand_in: Option<StandIn>,
-}
-
-/// What `--test-lease` gives.
-#[derive(Drop)]
-struct StandIn {
-    leases: Leases,
     times: Option<Times>,
+    gib: Option<u64>,
+    every: Option<(u64, u64)>,
 }
 
 /// None if the arguments are not those above. The program's own name is the first.
@@ -142,7 +165,7 @@ fn read_arguments() -> Option<Command> {
     if !is_run && name != b"ask" {
         return None;
     }
-    let mut tests = Tests { door: None, docker: None, stand_in: None };
+    let mut tests = Tests { door: None, docker: None, times: None, gib: None, every: None };
     while let Some(option) = arguments.next_bytes() {
         if !is_run && !option.starts_with(b"--") {
             let Ok(folder) = str::from_utf8(option) else { return None; };
@@ -152,15 +175,24 @@ fn read_arguments() -> Option<Command> {
             };
             return Some(Command::Ask(Some(place), tests.docker));
         }
-        let Ok(value) = str::from_utf8(arguments.next_bytes()?) else { return None; };
+        let value = arguments.next_bytes()?;
+        if option == b"--test-times" && is_run && tests.times.is_none() {
+            tests.times = Some(Times { wait: milliseconds(value)?, held: milliseconds(arguments.next_bytes()?)?, abandoned: milliseconds(arguments.next_bytes()?)? });
+            continue;
+        }
+        if option == b"--test-gib" && is_run && tests.gib.is_none() {
+            tests.gib = Some(milliseconds(value)?);
+            continue;
+        }
+        if option == b"--test-every" && is_run && tests.every.is_none() {
+            tests.every = Some((milliseconds(value)?, milliseconds(arguments.next_bytes()?)?));
+            continue;
+        }
+        let Ok(value) = str::from_utf8(value) else { return None; };
         if option == b"--test-door" && is_run && tests.door.is_none() {
             tests.door = Some(parse_address(value)?);
         } else if option == b"--test-docker" && tests.docker.is_none() && value.ends_with(".test.sock") {
             tests.docker = Some(value.to_string());
-        } else if option == b"--test-lease" && is_run && tests.door.is_some() {
-            // The last option, since the times come after it.
-            tests.stand_in = Some(StandIn { leases: Leases(value.to_string()), times: read_times(&mut arguments)? });
-            return Some(Command::Run(tests));
         } else {
             return None;
         }
@@ -199,42 +231,33 @@ fn now() -> Option<u64> {
 /// Serves until it is stopped. It returns only when it can't, with why.
 #[unconfined]
 fn run(tests: Tests) -> String {
-    let Tests { door: test_door, docker: test_docker, stand_in } = tests;
+    let Tests { door: test_door, docker: test_docker, times, gib, every } = tests;
     let c = match config::read(variables().as_slice()) {
         Ok(c) => c,
         Err(why) => return why,
     };
-    if test_door.is_some() && !is_for_tests(&c) {
-        return "--test-door is for tests: the name in CHARTER_HOST_URL has to end with .example".to_string();
+    let is_any_given = test_door.is_some() || test_docker.is_some() || times.is_some() || gib.is_some() || every.is_some();
+    if is_any_given && !is_for_tests(&c) {
+        return "the options --test-.. are for tests: the name in CHARTER_HOST_URL has to end with .example".to_string();
     }
-    if test_docker.is_some() && !is_for_tests(&c) {
-        return "--test-docker is for tests: the name in CHARTER_HOST_URL has to end with .example".to_string();
-    }
-    let socket = match &test_docker {
-        Some(path) => path.as_str(),
-        None => docker::SOCKET,
+    let socket = match test_docker {
+        Some(path) => path,
+        None => docker::SOCKET.to_string(),
     };
     // Docker may start after this host, so only its own word that it is another version counts here. `docker::ready` asks again.
-    let is_up = match docker::speaks(socket, VERSION_MS) {
+    let is_up = match docker::speaks(socket.as_str(), VERSION_MS) {
         Err(DockerBad::Refused(why)) => return why,
         said => said.is_ok(),
     };
     if is_up && c.home.is_some() {
-        if let Some(why) = disks::missing_image(socket) {
-            let mut line = "charter-host: ".to_string();
-            line.push_str(why.as_str());
-            line.push('\n');
-            let _ = write_all(ERRORS, line.as_bytes());
+        if let Some(why) = disks::missing_image(socket.as_str()) {
+            host::log(why.as_str());
         }
     }
-    // Nothing uses them yet. A file that can't be read stops the host here, before it answers anyone.
-    let _records = match records::Records::open(c.data_dir.as_str(), c.home.is_some()) {
+    // A file that can't be read stops the host here, before it touches a box or answers anyone.
+    let records = match records::Records::open(c.data_dir.as_str(), c.home.is_some()) {
         Ok(it) => it,
         Err(why) => return why,
-    };
-    let (leases, times) = match stand_in {
-        Some(it) => (Some(it.leases), it.times),
-        None => (None, None),
     };
     let times = times.unwrap_or(channels::TIMES);
     let place = Place::with_times(c.data_dir.as_str(), times);
@@ -244,27 +267,90 @@ fn run(tests: Tests) -> String {
     if let Err(why) = look_after_channels(Place::with_times(c.data_dir.as_str(), times), times.abandoned / 6) {
         return why;
     }
-    let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, c.port)) else {
+    let homes = match gib {
+        Some(bytes) => Homes::with_small_disks(bytes),
+        None => Homes::new(),
+    };
+    let mut host = Host::new(c, socket, place, records, homes, test_door);
+    let (read_every, sweep_every) = every.unwrap_or((link::READ_EVERY_MS, SWEEP_MS));
+    host.read_every = read_every;
+    let host = Arc::new(host);
+    let mut rounds = Rounds::new();
+    if let Err(why) = rounds::at_start(&host, &mut rounds) {
+        return why;
+    }
+    host.look_at_room();
+    if test_door.is_none() {
+        link::door_address(&host);
+    }
+    let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, host.c.port)) else {
         let mut why = "can't listen on 127.0.0.1:".to_string();
-        why.push_str(c.port.to_string().as_str());
+        why.push_str(host.c.port.to_string().as_str());
         return why;
     };
+    if start_rounds(&host, rounds, sweep_every, test_door.is_none()).is_err() {
+        return "can't start a thread".to_string();
+    }
     let mut line = "charter-host listening on 127.0.0.1:".to_string();
-    line.push_str(c.port.to_string().as_str());
+    line.push_str(host.c.port.to_string().as_str());
     line.push_str(" as ");
-    line.push_str(c.host_url.as_str());
+    line.push_str(host.c.host_url.as_str());
     line.push_str(if test_door.is_some() { ", with a door for tests\n" } else { "\n" });
     // Whether anybody reads it does not matter.
     let _ = write_all(OUTPUT, line.as_bytes());
 
-    // Without --test-door the door is not known, so every route that needs it answers 401. Reading its address from
-    // CHARTER_DOOR_URL is still to be built.
     let handler = move |request: &Request, body: &[u8]| match now() {
-        Some(now) => routes::answer(&c, test_door, &place, leases.as_ref(), request, body, now),
+        Some(now) => routes::answer(&host, request, body, now),
         None => Answer::error(500, "internal"),
     };
     let _ = serve(listener, Limits::usual(), Arc::new(handler));
     "can't serve".to_string()
+}
+
+/// The threads that run as long as the host: the rounds, the sweep of the homes, and the link to the door, which a host with a door for tests has not.
+/// Without a link the free disk space is still looked at.
+#[unconfined]
+fn start_rounds(host: &Arc<Host>, rounds: Rounds, sweep_every: u64, has_link: bool) -> io::Result<()> {
+    let of = host.clone();
+    let mut rounds = rounds;
+    Builder::new().spawn(move || {
+        let mut look_at: u64 = 0;
+        loop {
+            rounds::every_second(&of, &mut rounds);
+            if let Some(now) = now() {
+                if now >= look_at {
+                    look_at = now.saturating_add(LOOK_MS);
+                    if let Some(line) = of.records.warning(now) {
+                        host::log(line.as_str());
+                    }
+                    if !has_link {
+                        of.look_at_room();
+                    }
+                }
+            }
+            let _ = thread::try_sleep(Duration::from_millis(SECOND_MS));
+        }
+    })?;
+    if host.c.home.is_some() {
+        let of = host.clone();
+        Builder::new().spawn(move || {
+            loop {
+                let _ = thread::try_sleep(Duration::from_millis(sweep_every));
+                rounds::sweep_homes(&of);
+            }
+        })?;
+    }
+    if has_link {
+        let of = host.clone();
+        let mut link = Link::new(host, now().unwrap_or(0));
+        Builder::new().spawn(move || {
+            loop {
+                link.every_second(&of);
+                let _ = thread::try_sleep(Duration::from_millis(SECOND_MS));
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// The error is that a channel on record is collected with another key than the one that this host names to the door: then one of the two is

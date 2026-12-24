@@ -35,7 +35,7 @@ pub struct Times {
     pub abandoned: u64,
 }
 
-/// What `run` uses. No setting changes them: only `charter-host ask` and `--test-lease`, which are for tests, take others.
+/// What `run` uses. No setting changes them: only `charter-host ask` and `--test-times`, which are for tests, take others.
 pub const TIMES: Times = Times { wait: 5000, held: 45000, abandoned: 60000 };
 
 /// Where the records are. Every call here takes it.

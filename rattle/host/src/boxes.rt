@@ -11,6 +11,7 @@ use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::Read;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+use crate::base::base64;
 use crate::base::json::Json;
 use crate::base::sha256::{hex, sha256};
 use crate::config::{self, Config, Home, LARGEST};
@@ -67,11 +68,15 @@ pub enum BoxCode {
     NoDocker,
 }
 
-/// Why there is no box, or no output. `why` is for the log.
+/// Why there is no box, or no output.
 #[derive(Drop)]
 pub struct BoxBad {
     pub code: BoxCode,
+    /// For the log.
     pub why: String,
+    /// The same may work later, and nobody has to change a record for it: Docker gave no answer, or a disk that was paid for is out of
+    /// sight. A home that is paid for is not closed for it.
+    pub may_pass: bool,
 }
 
 /// As records and answers have it.
@@ -89,7 +94,7 @@ pub fn code_name(code: BoxCode) -> &'static str {
 }
 
 pub fn bad(code: BoxCode, why: &str) -> BoxBad {
-    BoxBad { code, why: why.to_string() }
+    BoxBad { code, why: why.to_string(), may_pass: false }
 }
 
 /// `boot_failed`, which is what the other host says of anything that goes wrong while a box is made or started. `what` was being done.
@@ -101,7 +106,7 @@ pub fn no_boot(what: &str, from: DockerBad) -> BoxBad {
         DockerBad::Refused(it) => it.as_str(),
         DockerBad::Missing => "it is not there",
     });
-    BoxBad { code: BoxCode::NoBoot, why }
+    BoxBad { code: BoxCode::NoBoot, why, may_pass: matches!(&from, DockerBad::Unavailable(_)) }
 }
 
 // ---- Names
@@ -447,6 +452,46 @@ pub fn home_id_of(lines: &str) -> Option<String> {
     }
     let digest = hex(&sha256(all.as_bytes()));
     Some(digest.as_str().split_at_checked(16)?.0.to_string())
+}
+
+/// Whether each of these lines, which `home_id_of` took, has a whole key of the type that it names: `isSshKeyBlob` of src/jobs.ts. It is asked
+/// when a home is opened, and not of one that is there.
+pub fn are_whole_keys(lines: &str) -> bool {
+    for line in lines.split('\n') {
+        let Some(key) = key_of(line.trim_matches(is_space)) else { return false; };
+        let Some((kind, text)) = key.split_once(' ') else { return false; };
+        let Some(bytes) = base64::decode(text) else { return false; };
+        if !is_key(kind, bytes.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The parts of a key each have their length before them, in four bytes. The first is the type.
+fn is_key(kind: &str, bytes: &[u8]) -> bool {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        let Some((length, after)) = rest.split_first_chunk::<4>() else { return false; };
+        let Some((part, after)) = after.split_at_checked(u32::from_be_bytes(*length) as usize) else { return false; };
+        parts.push(part);
+        rest = after;
+    }
+    let (curve, length) = match (kind, parts.as_slice()) {
+        (_, [first, ..]) if *first != kind.as_bytes() => return false,
+        ("ssh-ed25519", [_, key]) => return key.len() == 32,
+        ("ssh-rsa", [_, exponent, modulus]) => return exponent.len() > 0 && modulus.len() > 0,
+        ("ecdsa-sha2-nistp256", _) => ("nistp256", 65),
+        ("ecdsa-sha2-nistp384", _) => ("nistp384", 97),
+        ("ecdsa-sha2-nistp521", _) => ("nistp521", 133),
+        _ => return false,
+    };
+    // The name of the curve, and a point that is not compressed.
+    match parts.as_slice() {
+        [_, name, point] => *name == curve.as_bytes() && point.len() == length && point.starts_with(&[4]),
+        _ => false,
+    }
 }
 
 /// What `trim` of JavaScript takes off.

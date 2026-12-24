@@ -1,7 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { connect } from 'node:net';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -15,11 +15,14 @@ import { freePort } from '../rattle-base/serve.js';
 import type { Asked, Reply } from './facilitator.js';
 import { CLAIM, NETWORK, STRANGER, headerOf, idOf, payment, recordOf, signVoucher, type Sent } from './payments.js';
 import { DOOR, ORIGIN, startProgram } from './programs.js';
-import { CHANNEL, ID, LEASE, PAID_ENV, PRICE, ourTill, recordFile, offerOf, testArguments, theirTill, type Said, type Till } from './tills.js';
+import { CHANNEL, DONE, ID, LEASE, PAID_ENV, PRICE, ourTill, recordFile, offerOf, theirTill, type Said, type Till } from './tills.js';
+import { Town } from './town.js';
 
 const skip = coreRunsHere();
 const TICKS = `/v1/leases/${LEASE}/ticks`;
 const LAST_ID = 'f'.repeat(32);
+/** What the door sends for the tick that these tests call `n`: the lease had one before. */
+const body = (n: number): { index: number } => ({ index: n + 1 });
 
 const unpack = (header: string | undefined): unknown => (header === undefined ? undefined : JSON.parse(Buffer.from(header, 'base64').toString()));
 type Required402 = { error: string; accepts: Array<{ extra: Record<string, unknown> }> };
@@ -36,12 +39,14 @@ const asked = (it: { path: string; body: Asked }): unknown => JSON.parse(JSON.st
 const settled = (record: Channel | undefined): unknown => ({ ...record, onchainSyncedAt: typeof record?.onchainSyncedAt, lastRequestTimestamp: typeof record?.lastRequestTimestamp });
 
 /** What the door makes of a tick: null if it was paid and answered, or else why not. */
-const tick = async (it: Till, index: number): Promise<string | null> => it.api.tick(LEASE, index).then(() => null, (e: unknown) => (e instanceof Error ? `${e.name}: ${e.message}` : String(e)));
+const tick = async (it: Till, n: number, lease = LEASE): Promise<string | null> => it.api.tick(lease, lease === LEASE ? n + 1 : n).then(() => null, (e: unknown) => (e instanceof Error ? `${e.name}: ${e.message}` : String(e)));
 const paths = (it: Till): string[] => it.facilitator.calls.map((c) => c.path);
 const vouchers = async (it: Till, signed: bigint): Promise<Sent> => {
-  const { accepts } = required(await it.post(TICKS, { index: 0 }));
+  const { accepts } = required(await it.post(TICKS, body(0)));
   return payment({ ...accepts[0], extra: Object.fromEntries(Object.entries(accepts[0]!.extra).filter(([name]) => !name.endsWith('State'))) } as never, signed, undefined, CHANNEL);
 };
+/** A new lease, whose first tick starts its box. */
+const opened = async (it: Till): Promise<string> => (JSON.parse((await it.post('/v1/leases', { job: { image: 'charter-job-python', args: { SCRIPT: 'print(1)' } } })).body) as { leaseId: string }).leaseId;
 const change = (it: Till, by: (record: Channel) => unknown): void => writeFileSync(recordFile(it.dataDir), JSON.stringify(by(it.record()!)));
 const lockFile = (it: Till): string => `${recordFile(it.dataDir)}.lock`;
 const both = async (t: TestContext): Promise<Till[]> => Promise.all([theirTill(t), ourTill(t)]);
@@ -60,7 +65,7 @@ test('a deposit, then 20 vouchers: both hosts answer the same, ask the facilitat
   assert.deepEqual(ours.facilitator.calls.map((c) => c.body.paymentPayload), deposits.flatMap((sent) => [sent, sent]));
   assert.deepEqual(settled(ours.record()), settled(theirs.record()));
   assert.equal(ours.record()!.chargedCumulativeAmount, (21n * PRICE).toString());
-  assert.deepEqual(ours.leases.log(LEASE), theirs.leases.log(LEASE));
+  assert.deepEqual([ours.lease(), ours.counted()], [theirs.lease(), 21]);
   assert.equal(await ours.payer.charged(CHANNEL.salt.slice(2)), 21n * PRICE);
   assert.deepEqual(ours.deposits, [100_000n, 100_000n, 100_000n]);
 });
@@ -68,7 +73,7 @@ test('a deposit, then 20 vouchers: both hosts answer the same, ask the facilitat
 test('Rattle checks each signature, though the facilitator says yes to all', { skip }, async (t) => {
   const it = await ourTill(t);
   assert.equal(await tick(it, 0), null);
-  const [before, log] = [it.record(), it.leases.log(LEASE)];
+  const [before, lease] = [it.record(), it.lease()];
   it.facilitator.calls.length = 0;
   it.facilitator.reply = async (path, { paymentPayload: { payload } }): Promise<Reply> => ({ body: path === '/verify'
     ? { isValid: true, payer: DOOR.address, extra: { channelId: payload.voucher.channelId, balance: '100000', totalClaimed: '0', withdrawRequestedAt: 0, refundNonce: '0' } }
@@ -76,7 +81,7 @@ test('Rattle checks each signature, though the facilitator says yes to all', { s
   const right = await vouchers(it, 2n * PRICE);
   const { accepted } = right;
   const bad = async (sent: Sent, about: string, status = 402, error?: string) => {
-    const said = await it.post(TICKS, { index: 1 }, { 'payment-signature': headerOf(sent) });
+    const said = await it.post(TICKS, body(1), { 'payment-signature': headerOf(sent) });
     assert.equal(said.status, status, about);
     if (error) assert.equal(required(said).error, error, about);
   };
@@ -99,7 +104,7 @@ test('Rattle checks each signature, though the facilitator says yes to all', { s
   strangers.payload.voucher.signature = await signVoucher(STRANGER, strangers.payload.voucher.channelId, 2n * PRICE);
   await bad(strangers, 'a stranger', 403);
   assert.deepEqual(it.facilitator.calls, []);
-  assert.deepEqual(it.leases.log(LEASE), log);
+  assert.deepEqual(it.lease(), lease);
   assert.deepEqual({ ...it.record(), onchainSyncedAt: before!.onchainSyncedAt }, before);
 });
 
@@ -148,7 +153,7 @@ test('each refusal is the one of the TypeScript host', { skip }, async (t) => {
   const hosts = await both(t);
   const out: unknown[][] = [[], []];
   for (const [n, it] of hosts.entries()) {
-    const send = async (about: string, headers: Record<string, string>, body: unknown = { index: 1 }) => void out[n]!.push([about, plain(await it.post(TICKS, body, headers))]);
+    const send = async (about: string, headers: Record<string, string>, sent: unknown = body(1)) => void out[n]!.push([about, plain(await it.post(TICKS, sent, headers))]);
     await send('none', {});
     await send('an empty one', { 'payment-signature': '' });
     await send('not base64', { 'payment-signature': '{}' });
@@ -174,7 +179,7 @@ test('each refusal is the one of the TypeScript host', { skip }, async (t) => {
     // The library takes this one as far as the reservation before the door's check refuses it.
     await send('both headers', { 'payment-signature': headerOf(right), 'x-payment': headerOf(right) });
     assert.equal(it.record()!.chargedCumulativeAmount, PRICE.toString());
-    assert.deepEqual(it.leases.log(LEASE), ['credit 0']);
+    assert.equal(it.counted(), 1);
     assert.equal((await it.post(`/v1/leases/${LAST_ID}/ticks`, { index: 0 })).status, 404);
   }
   for (const [n, theirs] of out[0]!.entries()) assert.deepEqual(out[1]![n], theirs);
@@ -187,19 +192,19 @@ test('a payment header that comes twice, or beside the old one, is refused, and 
   const before = it.record();
   it.facilitator.calls.length = 0;
   const raw = async (lines: string[]): Promise<number> => {
-    const body = '{"index":1}';
-    const auth = await signDoorRequest(DOOR, ORIGIN, 'POST', TICKS, body, Date.now());
+    const text = JSON.stringify(body(1));
+    const auth = await signDoorRequest(DOOR, ORIGIN, 'POST', TICKS, text, Date.now());
     const socket = connect(it.port, '127.0.0.1');
-    socket.end([`POST ${TICKS} HTTP/1.1`, 'Host: a.example', 'Content-Type: application/json', `Content-Length: ${body.length}`, 'Connection: close', ...Object.entries(auth).map((h) => h.join(': ')), ...lines, '', body].join('\r\n'));
-    let text = '';
-    for await (const part of socket) text += String(part);
-    return Number(text.split(' ')[1]);
+    socket.end([`POST ${TICKS} HTTP/1.1`, 'Host: a.example', 'Content-Type: application/json', `Content-Length: ${text.length}`, 'Connection: close', ...Object.entries(auth).map((h) => h.join(': ')), ...lines, '', text].join('\r\n'));
+    let said = '';
+    for await (const part of socket) said += String(part);
+    return Number(said.split(' ')[1]);
   };
   assert.equal(await raw([`payment-signature: ${header}`, `Payment-Signature: ${header}`]), 402);
   assert.equal(await raw([`x-payment: ${header}`, `x-payment: ${header}`]), 402);
   assert.equal(await raw([`payment-signature: ${header}`, `x-payment: ${header}`]), 403);
   assert.equal(await raw([`payment-signature: ${header}`, 'x-payment: ']), 403);
-  assert.deepEqual([it.record(), it.leases.log(LEASE), it.facilitator.calls], [before, ['credit 0'], []]);
+  assert.deepEqual([it.record(), it.counted(), it.facilitator.calls], [before, 1, []]);
   assert.equal(await raw([`payment-signature: ${header}`]), 200);
 });
 
@@ -239,14 +244,21 @@ for (const isFirst of [true, false]) {
       const [was, had] = [BigInt(it.record()?.chargedCumulativeAmount ?? 0), it.facilitator.chain.get(ID)?.balance ?? 0n];
       it.facilitator.calls.length = 0;
       it.said.length = 0;
-      it.facilitator.reply = async (path, _, usual) => (path === '/settle' ? reply(it, usual) : { body: await usual() });
+      const before = it.lease();
+      const whileSettling: number[] = [];
+      it.facilitator.reply = async (path, _, usual) => {
+        if (path !== '/settle') return { body: await usual() };
+        whileSettling.push(it.counted());
+        return reply(it, usual);
+      };
       const started = Date.now();
       assert.match((await tick(it, first)) ?? 'paid', /^HostError/, name);
       assert.ok(Date.now() - started < 95_000, `${name}: ${Date.now() - started} ms`);
       const last = it.said.at(-1)!;
       assert.deepEqual([last.status, JSON.parse(last.body), last.headers['payment-response']], [500, { error: 'internal' }, undefined], name);
       assert.deepEqual(paths(it), ['/verify', ...Array<string>(times).fill('/settle')], name);
-      assert.deepEqual(it.leases.log(LEASE).slice(first), [`credit ${first}`, `back ${first}`], name);
+      // It was counted before the deposit was settled, and is not any more.
+      assert.deepEqual([whileSettling, it.lease()], [Array<number>(times).fill(first + 1), before], name);
       const record = it.record()!;
       assert.deepEqual([record.chargedCumulativeAmount, record.pendingRequest, record.onchainSyncedAt], [was.toString(), undefined, undefined], name);
       assert.equal(await it.payer.charged(CHANNEL.salt.slice(2)), was, `${name}: the door books nothing`);
@@ -267,7 +279,7 @@ for (const isFirst of [true, false]) {
       assert.equal(it.record()!.chargedCumulativeAmount, now, name);
       assert.equal((await it.payer.charged(CHANNEL.salt.slice(2))).toString(), now, `${name}: the door books one price`);
       assert.equal(it.api.spent(), BigInt(first + 1) * PRICE, `${name}: the door spent one price`);
-      assert.deepEqual(it.leases.log(LEASE).slice(first), [`credit ${first}`, `back ${first}`, `credit ${first}`], name);
+      assert.equal(it.counted(), first + 1, name);
       // What it repeats: see below. A deposit that landed first is seen, and the voucher alone pays.
       t.diagnostic(`${name}: ${it.deposits.length} deposits signed, ${it.facilitator.chain.get(ID)!.balance} on the chain, then ${paths(it).join(' ')}`);
       assert.equal(await tick(it, first + 1), null, name);
@@ -296,6 +308,8 @@ test('a settlement is a yes by its status and `success`, whatever else is missin
   const state = (said: Record<string, unknown>) => (said.extra as { channelState: Record<string, unknown> }).channelState;
   const cases: Record<string, { isTheirs: boolean; transaction?: string; change(said: Record<string, unknown>): Record<string, unknown> }> = {
     'no payer': { isTheirs: true, change: ({ payer: _, ...said }) => said },
+    'no network': { isTheirs: true, change: ({ network: _, ...said }) => said },
+    'null for a network': { isTheirs: true, change: (said) => ({ ...said, network: null }) },
     'null for a payer': { isTheirs: true, change: (said) => ({ ...said, payer: null }) },
     'a payer in lower case': { isTheirs: true, change: (said) => ({ ...said, payer: DOOR.address.toLowerCase() }) },
     'an odd transaction': { isTheirs: true, transaction: 'sent, ask later', change: (said) => ({ ...said, transaction: 'sent, ask later' }) },
@@ -319,7 +333,7 @@ test('a settlement is a yes by its status and `success`, whatever else is missin
       // Numbers that can't be used are none, so the facilitator is asked about the next tick.
       assert.deepEqual(paths(it), name.includes('number') ? ['/verify'] : [], name);
       assert.equal(it.record()!.chargedCumulativeAmount, (2n * PRICE).toString(), name);
-      assert.deepEqual(it.leases.log(LEASE), ['credit 0', 'credit 1'], name);
+      assert.equal(it.counted(), 2, name);
     }
   }));
 });
@@ -338,7 +352,7 @@ test('settlement_pending: the facilitator is asked once more with the same words
       assert.deepEqual(paths(it), ['/verify', '/settle', '/settle']);
       assert.deepEqual(it.facilitator.calls[2], it.facilitator.calls[1]);
       assert.equal(it.record()!.chargedCumulativeAmount, PRICE.toString());
-      assert.deepEqual([it.leases.log(LEASE), it.deposits], [['credit 0'], [100_000n]]);
+      assert.deepEqual([it.counted(), it.deposits], [1, [100_000n]]);
     }
   }));
   // With no transaction there is nothing to wait for.
@@ -359,7 +373,7 @@ test('a settlement that takes 45 seconds is charged within the 60 that the door 
   const api = httpHostApi(offerOf(), { payer: it.payer, queue: new HostQueue(), tickPrice: PRICE });
   await api.tick(LEASE, 0);
   assert.equal(it.record()!.chargedCumulativeAmount, PRICE.toString());
-  assert.deepEqual(it.leases.log(LEASE), ['credit 0']);
+  assert.equal(it.counted(), 1);
 });
 
 test('/verify fails: nothing is reserved or credited, and the door\'s next try pays', { skip, timeout: 170_000 }, async (t) => {
@@ -389,7 +403,7 @@ test('/verify fails: nothing is reserved or credited, and the door\'s next try p
     it.facilitator.reply = async (_, __, usual) => reply(usual);
     assert.match((await tick(it, 1)) ?? 'paid', /^HostError/, name);
     assert.equal(it.said.at(-1)!.status, 500, name);
-    assert.deepEqual([paths(it), it.record(), it.leases.log(LEASE)], [['/verify'], before, ['credit 0']], name);
+    assert.deepEqual([paths(it), it.record(), it.counted()], [['/verify'], before, 1], name);
     it.facilitator.reply = undefined;
     assert.equal(await tick(it, 1), null, name);
     assert.equal(it.record()!.chargedCumulativeAmount, (2n * PRICE).toString(), name);
@@ -403,39 +417,41 @@ test('no numbers come from a no', { skip }, async (t) => {
   change(it, ({ onchainSyncedAt: _, ...record }) => record);
   const before = it.record();
   it.facilitator.reply = async (_, __, usual) => ({ body: { ...(await usual()), isValid: false, invalidReason: 'x"\r\nno code' } });
-  const said = await it.post(TICKS, { index: 1 }, { 'payment-signature': headerOf(await vouchers(it, 2n * PRICE)) });
+  const said = await it.post(TICKS, body(1), { 'payment-signature': headerOf(await vouchers(it, 2n * PRICE)) });
   assert.equal(said.status, 402);
   assert.equal(required(said).error, 'invalid_payment');
-  assert.deepEqual([it.record(), it.leases.log(LEASE)], [before, ['credit 0']]);
+  assert.deepEqual([it.record(), it.counted()], [before, 1]);
 });
 
-test('a lease that answers 409 or 500 charges nothing, for a voucher and for a deposit', { skip }, async (t) => {
+test('a tick that is answered with 409 or 500 charges nothing, for a voucher and for a deposit', { skip }, async (t) => {
   const hosts = await both(t);
+  // A lease that is done, and a folder in which `leases.json` can't be replaced.
+  const refused = async (it: Till, n: number, status: number): Promise<string | null> => {
+    if (status === 409) return tick(it, 1, DONE);
+    chmodSync(it.dataDir, 0o500);
+    try {
+      return await tick(it, n);
+    } finally {
+      chmodSync(it.dataDir, 0o700);
+    }
+  };
   for (const it of hosts) {
-    for (const status of [409, 500]) {
-      it.leases.set(LEASE, status);
-      assert.match((await tick(it, 0)) ?? 'paid', /^HostError/);
-      await sleep(50);
-      assert.equal(it.said.at(-1)!.status, status);
-      assert.equal(it.said.at(-1)!.headers['payment-response'], undefined);
-      assert.equal(it.record()?.chargedCumulativeAmount ?? '0', '0');
-      assert.equal(it.record()?.pendingRequest, undefined);
-      it.ahead += 301_000;
+    for (const n of [0, 1]) {
+      for (const status of [409, 500]) {
+        const before = [it.lease(), it.lease(DONE)];
+        assert.match((await refused(it, n, status)) ?? 'paid', /^HostError/);
+        await sleep(50);
+        assert.equal(it.said.at(-1)!.status, status);
+        assert.equal(it.said.at(-1)!.headers['payment-response'], undefined);
+        assert.deepEqual([it.record()?.chargedCumulativeAmount ?? '0', it.record()?.pendingRequest], [(BigInt(n) * PRICE).toString(), undefined]);
+        assert.deepEqual([it.lease(), it.lease(DONE)], before);
+        it.ahead += 301_000;
+      }
+      assert.equal(paths(it).filter((path) => path === '/settle').length, n);
+      assert.equal(await tick(it, n), null);
     }
-    assert.ok(!paths(it).includes('/settle'));
-    it.leases.set(LEASE);
-    assert.equal(await tick(it, 0), null);
-    for (const status of [409, 500]) {
-      it.leases.set(LEASE, status);
-      assert.match((await tick(it, 1)) ?? 'paid', /^HostError/);
-      await sleep(50);
-      assert.equal(it.record()!.chargedCumulativeAmount, PRICE.toString());
-      assert.equal(it.record()!.pendingRequest, undefined);
-    }
-    it.leases.set(LEASE);
-    assert.equal(await tick(it, 1), null);
     assert.equal(it.api.spent(), 2n * PRICE);
-    assert.deepEqual(it.leases.log(LEASE), ['credit 0', 'credit 1']);
+    assert.equal(it.counted(), 2);
   }
   assert.deepEqual(hosts[1]!.said.map(plain), hosts[0]!.said.map(plain));
 });
@@ -449,11 +465,11 @@ test('a refund on the tick route changes nothing, and /settle is never called', 
     const before = it.record();
     it.facilitator.calls.length = 0;
     for (const more of [{}, { amount: '1000' }]) {
-      const said = await it.post(TICKS, { index: 1 }, { 'payment-signature': headerOf({ ...right, payload: { ...right.payload, type: 'refund', ...more } }) });
+      const said = await it.post(TICKS, body(1), { 'payment-signature': headerOf({ ...right, payload: { ...right.payload, type: 'refund', ...more } }) });
       assert.equal(said.status, 402);
       assert.equal(required(said).error, 'Payment required');
     }
-    assert.deepEqual([it.record(), it.leases.log(LEASE), it.facilitator.calls], [before, ['credit 0'], []]);
+    assert.deepEqual([it.record(), it.counted(), it.facilitator.calls], [before, 1, []]);
   }
 });
 
@@ -469,47 +485,49 @@ test('the door hangs up: what was credited is charged all the same, once, and th
     }
     return { body: await usual() };
   };
-  const leave = async (index: number, until: Promise<unknown>) => {
-    const body = JSON.stringify({ index });
-    const auth = await signDoorRequest(DOOR, ORIGIN, 'POST', TICKS, body, Date.now());
+  const leave = async (lease: string, index: number, until: Promise<unknown>) => {
+    const text = JSON.stringify({ index });
+    const path = `/v1/leases/${lease}/ticks`;
+    const auth = await signDoorRequest(DOOR, ORIGIN, 'POST', path, text, Date.now());
     const ac = new AbortController();
-    const call = it.payer.paidFetch(offerOf(), PRICE, undefined, undefined, { tick: () => ({ lease: LEASE, index }) })(ORIGIN + TICKS, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body, signal: ac.signal });
+    const call = it.payer.paidFetch(offerOf(), PRICE, undefined, undefined, { tick: () => ({ lease, index }) })(ORIGIN + path, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: text, signal: ac.signal });
     call.catch(() => undefined);
     await until;
     ac.abort();
     await assert.rejects(call);
   };
-  await leave(0, isSettling);
+  await leave(LEASE, 1, isSettling);
   assert.equal(it.record()!.chargedCumulativeAmount, '0');
   await sleep(2_500);
   assert.equal(it.record()!.chargedCumulativeAmount, PRICE.toString());
-  it.leases.set(LEASE, 200, 1_500);
-  await leave(1, sleep(900));
-  assert.deepEqual([it.record()!.chargedCumulativeAmount, it.leases.log(LEASE)], [PRICE.toString(), ['credit 0', 'credit 1']]);
+  const fresh = await opened(it);
+  it.town.takes = { start: 1_500 };
+  await leave(fresh, 0, sleep(900));
+  assert.deepEqual([it.record()!.chargedCumulativeAmount, it.lease(fresh).paidIntervals], [PRICE.toString(), 1]);
   await sleep(2_000);
   assert.equal(it.record()!.chargedCumulativeAmount, (2n * PRICE).toString());
   assert.deepEqual(it.deposits, [100_000n]);
   assert.equal(it.record()!.pendingRequest, undefined);
-  it.leases.set(LEASE);
-  assert.equal(await tick(it, 2), null);
+  assert.equal(await tick(it, 1), null);
   assert.equal(it.record()!.chargedCumulativeAmount, (3n * PRICE).toString());
-  assert.deepEqual(it.leases.log(LEASE), ['credit 0', 'credit 1', 'credit 2']);
+  assert.deepEqual([it.counted(), it.lease(fresh).paidIntervals], [2, 1]);
 });
 
 test('a reservation that can\'t be cleared: no 2xx, a line in the log, and it is cleared as soon as it can be, or by a start', { skip, timeout: 60_000 }, async (t) => {
   await Promise.all(['once the lock is gone', 'by a start'].map(async (ends) => {
     const it = await ourTill(t);
     assert.equal(await tick(it, 0), null);
-    // The lease takes long enough for the lock to be there when the tick is charged.
-    it.leases.set(LEASE, 200, 500);
-    const paid = tick(it, 1);
+    // The box of a first tick takes long enough to start for the lock to be there when the tick is charged.
+    const fresh = await opened(it);
+    it.town.takes = { start: 500 };
+    const paid = tick(it, 0, fresh);
     await sleep(300);
     writeFileSync(lockFile(it), '');
     assert.match((await paid) ?? 'paid', /^HostError/);
     assert.equal(it.said.at(-1)!.status, 500);
     assert.match(it.errors(), /can't free channel 0x[0-9a-f]{64}/);
-    assert.deepEqual(it.leases.log(LEASE), ['credit 0', 'credit 1', 'back 1']);
-    it.leases.set(LEASE);
+    assert.deepEqual([it.lease(fresh).state, it.lease(fresh).closedReason, it.lease(fresh).paidIntervals], ['closed', 'missed_tick', 0]);
+    assert.ok(!it.town.names().includes(`charter-${fresh}`));
     // It would hold the channel for 5 minutes, and with it each home on this host.
     const { expiresAt } = it.record()!.pendingRequest!;
     assert.ok(expiresAt <= Date.now() + 300_000 && expiresAt > Date.now() + 270_000);
@@ -545,6 +563,7 @@ test('a deposit that is settled, and whose reservation can\'t be ended: the chan
     };
     assert.match((await tick(it, first)) ?? 'paid', /^HostError/);
     assert.equal(it.said.at(-1)!.status, 500);
+    assert.equal(it.counted(), first);
     assert.ok(it.record()!.pendingRequest);
     it.facilitator.reply = undefined;
     it.facilitator.calls.length = 0;
@@ -559,7 +578,7 @@ test('a deposit that is settled, and whose reservation can\'t be ended: the chan
     assert.equal(await it.payer.charged(CHANNEL.salt.slice(2)), was + PRICE);
     assert.equal(it.api.spent(), BigInt(first + 1) * PRICE);
     assert.equal(it.deposits.length, isFirst ? 1 : 2);
-    assert.deepEqual(it.leases.log(LEASE).slice(first), [`credit ${first}`, `back ${first}`, `credit ${first}`]);
+    assert.equal(it.counted(), first + 1);
   }));
 });
 
@@ -589,20 +608,20 @@ test('a record that comes or goes while the facilitator is asked: the payment is
     await storage.updateChannel(ID, () => recordOf(ID, 5n * PRICE, 100_000n, 0n, Date.now(), CHANNEL));
     return { body: said };
   };
-  const said = await it.post(TICKS, { index: 0 }, { 'payment-signature': headerOf(await payment(accepted, PRICE, undefined, CHANNEL)) });
+  const said = await it.post(TICKS, body(0), { 'payment-signature': headerOf(await payment(accepted, PRICE, undefined, CHANNEL)) });
   assert.equal(said.status, 402);
   assert.equal(required(said).error, 'invalid_batch_settlement_evm_cumulative_amount_mismatch');
   assert.equal((required(said).accepts[0]!.extra.channelState as { chargedCumulativeAmount: string }).chargedCumulativeAmount, (5n * PRICE).toString());
-  assert.deepEqual(it.leases.log(LEASE), []);
+  assert.equal(it.counted(), 0);
   // The other way: the record goes, and the payment is right by what the facilitator said.
   it.facilitator.reply = async (_, __, usual) => {
     rmSync(recordFile(it.dataDir), { force: true });
     return { body: await usual() };
   };
   change(it, ({ onchainSyncedAt: _, ...record }) => record);
-  assert.equal((await it.post(TICKS, { index: 0 }, { 'payment-signature': headerOf(await payment(accepted, 6n * PRICE, undefined, CHANNEL)) })).status, 200);
+  assert.equal((await it.post(TICKS, body(0), { 'payment-signature': headerOf(await payment(accepted, 6n * PRICE, undefined, CHANNEL)) })).status, 200);
   assert.equal(it.record()!.chargedCumulativeAmount, (6n * PRICE).toString());
-  assert.deepEqual(it.leases.log(LEASE), ['credit 0']);
+  assert.equal(it.counted(), 1);
 });
 
 test('a record that can\'t be read takes no payment, and says so with a 500', { skip }, async (t) => {
@@ -610,9 +629,9 @@ test('a record that can\'t be read takes no payment, and says so with a 500', { 
   assert.equal(await tick(it, 0), null);
   const header = headerOf(await vouchers(it, 2n * PRICE));
   writeFileSync(recordFile(it.dataDir), '{');
-  assert.equal((await it.post(TICKS, { index: 1 }, { 'payment-signature': header })).status, 500);
+  assert.equal((await it.post(TICKS, body(1), { 'payment-signature': header })).status, 500);
   assert.equal(readFileSync(recordFile(it.dataDir), 'utf8'), '{');
-  assert.deepEqual(it.leases.log(LEASE), ['credit 0']);
+  assert.equal(it.counted(), 1);
 });
 
 test('a claim address on record that is another stops the host at start', { skip }, async (t) => {
@@ -624,33 +643,29 @@ test('a claim address on record that is another stops the host at start', { skip
   const theirs = { ...CHANNEL, receiverAuthorizer: STRANGER.address };
   const id = idOf(theirs);
   await storage.updateChannel(id, () => recordOf(id, PRICE, 100_000n, 0n, 1, theirs));
-  const { status, error } = await startProgram(['run'], env).ended;
+  const docker = ['--test-docker', (await Town.start(t)).socket];
+  const { status, error } = await startProgram(['run', ...docker], env).ended;
   assert.equal(status, 1);
   assert.equal(error, `charter-host: the record of channel ${id} names the claim address ${STRANGER.address}, and CHARTER_CLAIM_ADDRESS is ${CLAIM}\n`);
   assert.ok((await storage.get(ID))!.pendingRequest, 'nothing was changed');
   // With that record gone it starts.
   rmSync(recordFile(dataDir, id));
-  const { child, ended } = startProgram(['run'], env);
+  const { child, ended } = startProgram(['run', ...docker], env);
   await new Promise((resolve) => child.stdout!.once('data', resolve));
   child.kill('SIGKILL');
   await ended;
 });
 
-test('the stand-in for leases can\'t be had by a host that a door can reach, nor without the door for tests', { skip }, async (t) => {
+test('what is there for tests can\'t be had by a host that a door can reach', { skip }, async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), 'charter-guard-'));
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const env = { ...PAID_ENV, CHARTER_DATA_DIR: dataDir, CHARTER_HOST_PORT: String(await freePort()) };
-  const real = await startProgram(testArguments(dataDir), { ...env, CHARTER_HOST_URL: 'https://a.example.com' }).ended;
-  assert.deepEqual([real.status, real.error], [1, 'charter-host: --test-door is for tests: the name in CHARTER_HOST_URL has to end with .example\n']);
-  for (const args of [['run', '--test-lease', dataDir], ['run', '--test-door', DOOR.address, '--test-lease'], [...testArguments(dataDir), '1'], [...testArguments(dataDir), '1', '2', '3', '4']]) {
-    assert.equal((await startProgram(args, env).ended).status, 2, args.join(' '));
+  const each = [['--test-door', DOOR.address], ['--test-docker', '/there/is/no/such/socket'], ['--test-times', '1', '2', '3'], ['--test-gib', '1048576'], ['--test-every', '1', '1']];
+  for (const args of each) {
+    const real = await startProgram(['run', ...args], { ...env, CHARTER_HOST_URL: 'https://a.example.com' }).ended;
+    assert.deepEqual([real.status, real.error], [1, 'charter-host: the options --test-.. are for tests: the name in CHARTER_HOST_URL has to end with .example\n'], args.join(' '));
+    // Each once, with all that it needs.
+    for (const bad of [[...args, ...args], args.slice(0, -1)]) assert.equal((await startProgram(['run', ...bad], env).ended).status, 2, bad.join(' '));
   }
-  // With no stand-in there is no lease, so nothing asks for a payment.
-  const { child, ended } = startProgram(['run', '--test-door', DOOR.address], env);
-  await new Promise((resolve) => child.stdout!.once('data', resolve));
-  const auth = await signDoorRequest(DOOR, ORIGIN, 'POST', TICKS, '{"index":0}', Date.now());
-  const said = await fetch(`http://127.0.0.1:${env.CHARTER_HOST_PORT}${TICKS}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{"index":0}' });
-  assert.equal(said.status, 404);
-  child.kill('SIGKILL');
-  await ended;
+  assert.equal((await startProgram(['run', '--test-lease', dataDir], env).ended).status, 2);
 });

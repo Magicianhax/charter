@@ -141,6 +141,30 @@ pub fn running(socket: &str, name: &str) -> Result<bool, DockerBad> {
     }
 }
 
+/// The names of all containers that have one of ours, whether they run or not. `Unavailable` for anything that is no whole list.
+#[unconfined]
+pub fn boxes(socket: &str) -> Result<Vec<String>, DockerBad> {
+    let answer = match ask(socket, "GET", "/containers/json?all=1", None, ASK_MS, LONGEST, None) {
+        Err(DockerBad::Refused(why)) => return Err(DockerBad::Unavailable(why)),
+        other => other?,
+    };
+    let Json::Arr(all) = value(&answer)? else { return Err(strange()); };
+    let mut out: Vec<String> = Vec::new();
+    for it in all.as_slice() {
+        let Some(Json::Arr(names)) = json::get(it, "Names") else { return Err(strange()); };
+        for name in names.as_slice() {
+            let Json::Str(name) = name else { return Err(strange()); };
+            // Docker puts a slash before each.
+            if let Some(name) = name.as_str().strip_prefix("/charter-") {
+                let mut ours = "charter-".to_string();
+                ours.push_str(name);
+                out.push(ours);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Makes a container, runs it to its end, and gives its status and what it wrote. `ms` is for the run. The container is removed whatever
 /// happened, and so is one that was left with this name, so two runs at once need two names. What it wrote is asked for once it has
 /// ended, so its log has to be one that Docker can read, and may have at most 1 MiB.

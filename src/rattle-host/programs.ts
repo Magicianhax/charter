@@ -8,7 +8,7 @@ import type { TestContext } from 'node:test';
 import { privateKeyToAccount } from 'viem/accounts';
 import { loadConfig } from '../host/config.js';
 import { hostHttpApp } from '../host/http.js';
-import { OFFER_LIFETIME_MS } from '../host/loop.js';
+import { homesFree, OFFER_LIFETIME_MS } from '../host/loop.js';
 import type { Runner } from '../host/runner.js';
 import { LeaseStore } from '../host/store.js';
 import { offerToJson } from '../offer.js';
@@ -67,8 +67,9 @@ export async function startHosts(t: TestContext, env: Record<string, string> = {
   const theirEnv = await settings();
   const cfg = loadConfig(theirEnv);
   const never = (what: string) => (): never => { throw new Error(`no test of these asks for ${what}`); };
+  const store = new LeaseStore(join(cfg.dataDir, 'leases.json'));
   const app = hostHttpApp({
-    store: new LeaseStore(join(cfg.dataDir, 'leases.json')),
+    store,
     runner: new Proxy({} as Runner, { get: (_, name) => never(`the runner's ${String(name)}`) }),
     offer: cfg.offer,
     now: Date.now,
@@ -78,7 +79,8 @@ export async function startHosts(t: TestContext, env: Record<string, string> = {
     door: () => (isDoorKnown ? DOOR.address : undefined),
     origin: () => new URL(cfg.hostUrl).origin,
     tickGate: never('a payment'),
-    offerJson: () => JSON.parse(offerToJson({ ...cfg.offer, expiresAt: Date.now() + OFFER_LIFETIME_MS })) as unknown,
+    // As src/host/main.ts does it, on a disk with room for all.
+    offerJson: () => JSON.parse(offerToJson({ ...cfg.offer, expiresAt: Date.now() + OFFER_LIFETIME_MS, ...(cfg.offer.home ? { home: { ...cfg.offer.home, free: homesFree(store, cfg.maxHomes) } } : {}) })) as unknown,
   });
   const server = app.listen(cfg.port, '127.0.0.1');
   await once(server, 'listening');
@@ -90,7 +92,10 @@ export async function startHosts(t: TestContext, env: Record<string, string> = {
   });
 
   const ourEnv = await settings();
-  const { child, ended } = startProgram(isDoorKnown ? ['run', '--test-door', DOOR.address] : ['run'], ourEnv);
+  // Imported here, since it needs ENV.
+  const { Town } = await import('./town.js');
+  const docker = ['--test-docker', (await Town.start(t)).socket];
+  const { child, ended } = startProgram(['run', ...docker, ...(isDoorKnown ? ['--test-door', DOOR.address] : [])], ourEnv);
   const ours = running(ourEnv, async () => {
     child.kill('SIGKILL');
     await ended;

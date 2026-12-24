@@ -299,8 +299,8 @@ test('refused at start, by name', { skip }, async () => {
 test('a door for tests is refused on an address that a door could reach', { skip }, async () => {
   const door = `0x${'11'.repeat(20)}`;
   for (const [args, env, status, said] of [
-    [['run', '--test-door', door], { ...FULL, CHARTER_HOST_URL: 'https://host.charterhome.dev' }, 1, /--test-door .*\.example/],
-    [['run', '--test-door', door], { ...FULL, CHARTER_HOST_URL: 'https://8.8.8.8' }, 1, /--test-door .*\.example/],
+    [['run', '--test-door', door], { ...FULL, CHARTER_HOST_URL: 'https://host.charterhome.dev' }, 1, /--test-\.\. .*\.example/],
+    [['run', '--test-door', door], { ...FULL, CHARTER_HOST_URL: 'https://8.8.8.8' }, 1, /--test-\.\. .*\.example/],
     [['run', '--test-door', 'x'], FULL, 2, /^usage: /],
     [['run', '--test-door'], FULL, 2, /^usage: /],
     [['run', door], FULL, 2, /^usage: /],

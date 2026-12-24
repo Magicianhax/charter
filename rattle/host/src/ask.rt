@@ -18,6 +18,7 @@ use crate::base::signer::parse_address;
 use crate::channels::Place;
 use crate::config::{self, Config, Home};
 use crate::offer::{self, add, number, text, texts};
+use crate::tries::{After, Tries};
 
 /// Answers until the input ends. 2 if it ends in a question, or can't be read, or an answer can't be written.
 #[unconfined]
@@ -57,9 +58,33 @@ fn answer(operation: u8, bytes: &[u8], place: Option<&Place>, socket: Option<&st
         b'a' => request(bytes),
         b'R' | b'S' | b'N' | b'l' | b't' => crate::ask_rules::answer(operation, bytes),
         b'd' => crate::ask_disks::answer(bytes),
+        b'u' => tries(bytes),
         b'P' | b'Q' | b'X' | b'O' | b'0' => crate::ask_boxes::answer(operation, bytes, socket),
         _ => Err("op".to_string()),
     }
+}
+
+/// For `[[what, index], ..]`, whether each step says that the interval is to be taken back. `added` and `found` begin a try, which gave the interval or
+/// found it there, and `charged` and `failed` end one.
+fn tries(bytes: &[u8]) -> Result<Json, String> {
+    let Ok(Json::Arr(steps)) = json::read(bytes) else { return Err(shape()); };
+    let mut tries = Tries::new();
+    let mut out: Vec<Json> = Vec::new();
+    for step in steps {
+        let Json::Arr(step) = step else { return Err(shape()); };
+        let [Json::Str(what), index] = step.as_slice() else { return Err(shape()); };
+        let index = count(index)?;
+        let mut is_back = false;
+        match what.as_str() {
+            "added" => tries.begin("a", index, true),
+            "found" => tries.begin("a", index, false),
+            "charged" => tries.charged("a", index),
+            "failed" => is_back = matches!(tries.failed("a", index), After::TakeBack),
+            _ => return Err(shape()),
+        }
+        out.push(Json::Bool(is_back));
+    }
+    Ok(Json::Arr(out))
 }
 
 pub fn shape() -> String {
