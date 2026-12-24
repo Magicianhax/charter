@@ -723,12 +723,13 @@ the three of leases above, that they call.
   give the list of the boxes, nothing is judged and it is asked again. **Only when all of these are gone, or marked as doubtful, is any disk attached**: a volume that was left names a loop device by its number, and after a start of the machine that number may have another home's
   disk. A home does not start while a box that may be on its device could not be removed.
 - **A paid home that can't be brought back now** stays open and is tried again each minute: if its disk is not there, if Docker does not answer, if a file of the host can't be written, or if there is no
-  image `charter-disk`. For any other reason it is closed as `host_restart`, as by the TypeScript host. One home's trouble holds up no other.
+  image `charter-disk`. For any other reason it is closed as `host_restart`, as by the TypeScript host. One home's trouble holds up no other, but for the disks: they are attached one at a time, so a
+  Docker that hangs there keeps other disks waiting, for up to 2 minutes each time.
 - **A lease that is not up is sold no more time.** While it waits, and until Docker has answered since the start, each tick of it gets 503 with `not_up`, before anything is said of money (no 402), and again right before the tick
   would be counted. Nobody is charged, so the door books no loss, and the same tick is good once the home is up. Waiting never closes a lease. Its paid time runs on, and when that is over the lease ends like any other
   (`missed_tick`), with its disk kept.
-- **A box goes only after the records say so.** If a close can't be saved, the box stays, the lease counts as not up, and the close is tried again every 5 seconds.
-- **The thread of the rounds never waits for Docker.** Whatever asks Docker has a thread of its own, so one call that hangs, for up to 2 minutes, holds up no other home.
+- **A box goes only after the records say so.** If a close can't be saved, the box stays and the close is tried again: each second at the end of the paid time, else every 5 seconds, and in that case the lease counts as not up.
+- **The thread of the rounds never waits for Docker.** Whatever asks Docker has a thread of its own, so one call that hangs, for up to 2 minutes, does not keep the rounds from the other homes.
 - **No lease is judged by a Docker that does not answer.** Only its words `No such container` say that a box is gone.
 - **Order of locks**: `homes`, `telling` (for the file that tells a box its paid time), `tries`, `records`, then the small lists. None is held while Docker, the door or the facilitator is asked, but that `homes` works on one home at a time.
 
