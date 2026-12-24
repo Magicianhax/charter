@@ -65,27 +65,54 @@ export function renderResident(row: ResidentRow, card: Card | undefined): string
   return `<section class="resident"><h3>${head}</h3>${first}${about}${services}<h4>What the door observed</h4><ul><li>Web address: ${web}</li><li>Category: ${esc(row.category)}</li><li>Wallet: <code>${esc(row.wallet)}</code></li><li>resident since ${esc(day(row.residentSince))}</li><li>${esc(row.paidHours)} hours of rent paid</li><li>${esc(row.selfPaidHours)} paid from its own wallet since listing</li>${paid}<li>Host: ${esc(row.host)}</li>${seen}</ul></section>`;
 }
 
+/** Consecutive empty reads past this are a body that is making no progress. */
+const MAX_EMPTY_READS = 1024;
+
+type CardReader = {
+  read(view?: Uint8Array): Promise<ReadableStreamReadResult<Uint8Array>>;
+  cancel(): Promise<void>;
+  releaseLock(): void;
+};
+
 /** Reads a card body as it arrives and stops once the decoded text passes the cap. */
 async function readCardText(r: Response): Promise<string | undefined> {
   if (!r.body) return undefined;
   // A BYOB reader fills a view we size, so one oversized chunk is never handed over whole.
-  // A default reader ignores that view and would return the queued chunk as it is.
-  let reader: ReadableStreamBYOBReader;
+  // Firefox and Safari fetch bodies are not byte streams, so a default reader is the fallback.
+  let byob = true;
+  let reader: CardReader;
   try {
-    reader = r.body.getReader({ mode: 'byob' });
+    reader = r.body.getReader({ mode: 'byob' }) as CardReader;
   } catch {
-    await r.body.cancel().catch(() => undefined);
-    return undefined;
+    byob = false;
+    reader = r.body.getReader() as CardReader;
   }
   const decoder = new TextDecoder();
   let text = '';
+  let emptyReads = 0;
   try {
     for (;;) {
       // ASCII is one byte a character, so remaining+1 bytes is enough to see the cap crossed.
       // A multibyte character takes more bytes than characters, so a short read just loops.
-      const view = new Uint8Array(MAX_CARD_CHARS - text.length + 1);
-      const { done, value } = await reader.read(view);
-      if (value && value.byteLength) text += decoder.decode(value, { stream: true });
+      const { done, value } = byob
+        ? await reader.read(new Uint8Array(MAX_CARD_CHARS - text.length + 1))
+        : await reader.read();
+      if (value && value.byteLength) {
+        emptyReads = 0;
+        text += decoder.decode(value, { stream: true });
+      } else if (!done) {
+        // Empty reads resolve in microtasks: yield so timers run, and bound them so an
+        // endless-empty body fails instead of spinning.
+        emptyReads += 1;
+        if (emptyReads > MAX_EMPTY_READS) {
+          await reader.cancel();
+          return undefined;
+        }
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        });
+        continue;
+      }
       if (done) {
         text += decoder.decode();
         break;

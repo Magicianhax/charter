@@ -206,3 +206,94 @@ test('fetchCard still reads a card inside the limit', async () => {
     globalThis.fetch = original;
   }
 });
+
+test('fetchCard falls back to a default reader when the body is not a byte stream', async () => {
+  const original = globalThis.fetch;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify(CARD)));
+      controller.close();
+    },
+  });
+  globalThis.fetch = (async () => new Response(body, { status: 200 })) as typeof fetch;
+  try {
+    assert.deepEqual(await fetchCard(CARD_URL), CARD);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('fetchCard cancels a non-BYOB oversized card once the decoded text passes the cap', async () => {
+  let pulls = 0;
+  let cancelled = false;
+  const chunk = new TextEncoder().encode('x'.repeat(8192));
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulls += 1;
+      if (pulls > 8) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(chunk);
+    },
+    cancel() {
+      cancelled = true;
+    },
+  }, { highWaterMark: 0 });
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(body, { status: 200 })) as typeof fetch;
+  try {
+    assert.equal(await fetchCard(CARD_URL), undefined);
+    assert.ok(pulls <= 3, `read ${pulls} chunks before giving up`);
+    assert.equal(cancelled, true);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('fetchCard stops a body that only returns empty reads instead of spinning', async () => {
+  let reads = 0;
+  let cancelled = false;
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => ({
+    ok: true,
+    body: {
+      getReader: () => ({
+        read: async () => {
+          reads += 1;
+          return { done: false, value: new Uint8Array(0) };
+        },
+        cancel: async () => {
+          cancelled = true;
+        },
+        releaseLock: () => undefined,
+      }),
+      cancel: async () => undefined,
+    },
+  })) as unknown as typeof fetch;
+  try {
+    const started = Date.now();
+    assert.equal(await fetchCard(CARD_URL), undefined);
+    assert.equal(cancelled, true);
+    assert.ok(reads <= 1025, `read ${reads} empty chunks`);
+    assert.ok(Date.now() - started < 2000, 'empty reads did not finish promptly');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('fetchCard gives nothing when the card body breaks mid-read', async () => {
+  const body = new ReadableStream<Uint8Array>({
+    type: 'bytes',
+    pull(controller) {
+      controller.error(new Error('mid-body'));
+    },
+  });
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(body, { status: 200 })) as typeof fetch;
+  try {
+    assert.equal(await fetchCard(CARD_URL), undefined);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
