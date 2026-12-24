@@ -1865,12 +1865,13 @@ It refuses while a lease waits for its first tick, a tick is due within 5 minute
 first. It waits up to 3 minutes for an answer, or until the host ended 3 times (a lock of a payment that the last minute left behind is waited for), and compares the offer (without `expiresAt` and the free homes), that each running home is still in the same box, and that each sleeping one is still there. After 20 seconds it compares
 all of that again, since the rounds of a host start after its first answer. It looks at the collector and the way out, and at the last line `state:` in the Rattle host's log: `the door is known, leases not up: 0`. The
 host writes one each time that this changes and each hour, and says it nowhere else. While it knows no door it lets nobody in, and it has 3 minutes to learn it.
-On a server with web names it last asks the new host, as Caddy does (`/ask`), about each home whose web name the old one answered for. A clear no, five times, is wrong. No answer in time, or 503, is not, as visitors can cause those. If anything is wrong **the script goes back by itself**, and says what it compared.
+On a server with web names it last asks the new host, as Caddy does (`/ask`), about each home whose web name the old one answered for. A clear no, five times, is wrong. No answer in time, or 503, is not, as visitors can cause those, and the script says how many web names gave no clear answer. If anything is wrong **the script goes back by itself**, and says what it compared.
 A home that was closed meanwhile is not opened again by that: then it exits with 4.
 
 **A host that answers is never given up for one that has just failed to**, whichever way it goes. If the way back leads to a host that does not come up, the one that answered is started again and stays, also with a home down, and
 the script ends with 4 and says why. **There is one exception.** A Rattle host that runs may have been given settings since that it refuses, or records that it can't read, and then it can't be started again. So `ts` looks at that first, and refuses with the reason.
-`ts --now` goes on all the same, with a warning: if the TypeScript host does not come up then, no host answers.
+If it is a setting, take it out of the env file, run `ts`, and put it back. The running host does not read the file, and the TypeScript host takes what is put back at its next start.
+`ts --now` goes on all the same, with a warning, which also says if a tick is due: if the TypeScript host does not come up then, no host answers. As always, `--now` waits for no quiet moment, compares nothing, and stays if that host answers badly.
 
 **If no host answers**, run either command, at any time: `switch-host.sh ts` or `switch-host.sh rattle`. Neither refuses then, waits for a quiet moment or compares anything, and `--now` changes nothing. `check` only says it.
 

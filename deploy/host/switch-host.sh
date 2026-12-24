@@ -187,17 +187,18 @@ changed() {
 }
 
 # The same for the web names that were answered for before. Sets `why`. Only a no counts, given 5 times, of a home that has its name still. In each round the ones that said
-# no are asked, so that many homes take no longer than one: a host that ended meanwhile is noticed only after this.
+# no are asked, so that many homes take no longer than one: a host that ended meanwhile is noticed only after this. `compared` tells how many gave no clear answer.
 web_changed() {
-  local id home n rest no have
+  local id home n rest no have said unsure=0 all
   [ -s "$SEEN.web" ] && [ -e "$SEEN" ] || return
-  rest="$(cat "$SEEN.web")"; compared="$compared, and $(wc -l <<<"$rest" | tr -d ' ') web names"
+  rest="$(cat "$SEEN.web")"; all="$compared, and $(wc -l <<<"$rest" | tr -d ' ') web names"
   for n in 1 2 3 4 5; do
     no=""; have="$(webs_now)"
     while read -r id home; do
-      if [ "$(web_says "$home")" = no ] && grep -qxF "$id $home" <<<"$have"; then no+="$id $home"$'\n'; fi
+      said="$(web_says "$home")"; [ "$said" != unsure ] || unsure=$((unsure + 1))
+      if [ "$said" = no ] && grep -qxF "$id $home" <<<"$have"; then no+="$id $home"$'\n'; fi
     done <<<"$rest"
-    rest="${no%$'\n'}"
+    rest="${no%$'\n'}"; compared="$all"; [ "$unsure" = 0 ] || compared+=", of which $unsure gave no clear answer"
     [ -n "$rest" ] || return
     [ "$n" = 5 ] || sleep "$POLL"
   done
@@ -548,7 +549,7 @@ to_rattle() {
 }
 
 to_ts() {
-  local why="" compared
+  local why="" compared else_way="" due
   if look_for "$TS"; then
     forget; wrong "$TS"
     [ -n "$up" ] || repair
@@ -567,8 +568,10 @@ to_ts() {
   # Asked now, while a host answers: whether there is a way back.
   can_rattle
   if [ -n "$never" ]; then
-    [ -n "$now_flag" ] || { forget; refuse "it could not be started again if the TypeScript host does not come up: $never. --now goes on all the same"; }
-    say "WARNING: there is no way back to the Rattle host if the TypeScript host does not come up: $never"
+    case "$never" in *"can't take the settings"*) else_way=". Or take the setting out of the env file, or mend it, run this again, and put it back" ;; esac
+    [ -n "$now_flag" ] || { forget; refuse "it could not be started again if the TypeScript host does not come up: $never. --now goes on all the same, but then it does not wait for a quiet moment or compare anything, and stays if the TypeScript host answers badly$else_way"; }
+    due="$(not_quiet)"
+    say "WARNING: there is no way back to the Rattle host if the TypeScript host does not come up: $never${due:+. And this is no quiet moment: $due}"
   fi
   # As late as it can be: the questions above take their time.
   if [ -z "$now_flag" ]; then why="$(not_quiet)"; [ -z "$why" ] || { forget; refuse "$why, or use --now"; }; fi

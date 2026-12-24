@@ -83,7 +83,7 @@ case "$url" in
   http://127.0.0.1:3781/v1/door) { [ -e "$T/on/charter-egress" ] && [ ! -e "$T/broken/door" ]; } || exit 22; echo '{"payer":"0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A"}' ;;
   http://127.0.0.1:3782/supported) [ -e "$T/on/charter-egress" ] || exit 22; echo '{}' ;;
   # What a host tells Caddy about a home's web name: 200, or what the test says.
-  'http://127.0.0.1:7402/ask?domain='*) echo "${url#*=}" >> "$T/asked-web"; [ -n "$who" ] && [ ! -e "$T/broken/web-$who" ] || exit 7; cat "$T/web-$who" 2>/dev/null || printf 200 ;;
+  'http://127.0.0.1:7402/ask?domain='*) echo "${url#*=}" >> "$T/asked-web"; [ -n "$who" ] && [ ! -e "$T/broken/web-$who" ] || exit 7; it="${url#*=}"; cat "$T/web-$who-${it%%.*}" 2>/dev/null || cat "$T/web-$who" 2>/dev/null || printf 200 ;;
   *) echo "curl to $url" >> "$T/strange"; exit 7 ;;
 esac
 X
@@ -572,6 +572,11 @@ if [ "$(sort -u "$T/asked-web" | tr '\n' ' ')" = 'hh1.s3cret-value.example.org h
 web; touch "$T/broken/web-rattle"; back 'nobody answers the web names' 'web names of 2 homes'
 web; echo 404 > "$T/web-rattle"; back 'the new host does not know the web names' 'web names of 2 homes'
 web; echo 503 > "$T/web-rattle"; goes 'all connections for web names are taken, which says nothing of the homes'
+says() { if grep -qE -- "$2" <<<"$out"; then pass "$1"; else fail "$1" "$out"; fi; }
+says 'and it does not call them compared' 'sleeping ones, and 2 web names, of which 2 gave no clear answer\.'
+web; echo 503 > "$T/web-rattle-hh1"; goes 'one of two web names gives no clear answer'; says 'and it says how many' '2 web names, of which 1 gave no clear answer\.'
+web; echo 503 > "$T/web-rattle-hh1"; echo 404 > "$T/web-rattle-hh2"; back 'one web name gives no clear answer, and one is not known' 'web names of 1 homes'
+web; goes 'each web name is answered'; says 'and nothing is said of unclear ones' 'and 2 web names\. Back'
 web; echo 404 > "$T/web-ts"; echo 404 > "$T/web-rattle"; goes 'web names that were not answered before either'
 web; echo 404 > "$T/web-rattle"; fine 'the web names are turned off' "$(change '.[0].job.args.WEB="0" | .[2].job.args.WEB="0"')"
 web; echo 404 > "$T/web-rattle"; fine 'the homes with web names are closed by their renters' "$(change '.[0].state="closed" | .[2].state="closed"')"
@@ -635,6 +640,12 @@ fresh; dead_ts; echo '{' > "$DATA/leases.json"; run rattle; expect 'nothing answ
 # No way back to a Rattle host that would refuse its settings now.
 fresh; run rattle; echo 'CHARTER_HOME_ONION=s3cret-value' >> "$ENVF"; run ts; expect 'ts: the Rattle host could not be started again' 1 'CHARTER_HOME_ONION.*--now' "$RT_ON" "$RT_EN"
 run ts --now; expect 'and with --now it goes on, and says so before' 0 'WARNING.*CHARTER_HOME_ONION' "$TS_ON" "$TS_EN"
+if grep -q 'due within' <<<"$out"; then fail 'of a tick it says nothing, as none is due' "$out"; else pass 'of a tick it says nothing, as none is due'; fi
+no_way() { fresh; run rattle; echo 'CHARTER_HOME_ONION=s3cret-value' >> "$ENVF"; }
+no_way; run ts; says 'the refusal says what else --now skips' 'quiet moment.*compare.*badly'; says 'and the other way, since the reason is a setting' 'take the setting out.*put it back'
+no_way; leases ".[0].paidThrough=$(ms 60)"; run ts --now; expect 'no way back, and a tick is due: ts --now goes on' 0 'WARNING.*no way back.*CHARTER_HOME_ONION' "$TS_ON" "$TS_EN"; says 'and it says that too' 'WARNING.*due within 5 minutes'
+fresh; run rattle; rm "$H/.local/bin/charter-host-rattle"; run ts; expect 'ts: no way back, since the program is gone' 1 'there is no program.*--now' "$RT_ON" "$RT_EN"
+if grep -q 'take the setting out' <<<"$out"; then fail 'which is no setting, so none is to be taken out' "$out"; else pass 'which is no setting, so none is to be taken out'; fi
 # And a copy can't be made: it is there to be read, and the hosts do not need it.
 fresh; rm "$T/on/charter-host"; mkdir -p "$STATE"; chmod 000 "$DATA/homes.json"; run rattle; expect "nothing answers, and the records can't be copied: rattle brings the TypeScript host" 4 "the TypeScript host answers, and stays.*can't be copied" "$TS_ON" "$TS_EN"
 
