@@ -207,6 +207,8 @@ where
         drop(request);
         drop(body);
         drop(answer);
+        // Nor what the allocator kept of it for this thread. Without this the memory of a host grew for as long as it was watched, though it used no more.
+        std::alloc::release_kept();
         if buffer.len() == 0 {
             read_some(stream, &mut buffer, after(limits.idle_ms)?)?;
         }

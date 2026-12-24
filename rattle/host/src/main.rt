@@ -317,6 +317,8 @@ fn start_rounds(host: &Arc<Host>, rounds: Rounds, sweep_every: u64, has_link: bo
         let mut look_at: u64 = 0;
         loop {
             rounds::every_second(&of, &mut rounds);
+            // As the threads of connections do between two requests (base/http/server.rt).
+            std::alloc::release_kept();
             if let Some(now) = now() {
                 if now >= look_at {
                     look_at = now.saturating_add(LOOK_MS);
