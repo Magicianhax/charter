@@ -73,7 +73,12 @@ impl Homes {
         let mut is_new_folder = false;
         if !disks::is_there(homes, home_id)? {
             if known.is_paid {
-                return Err(missing(home_id, homes, "its disk is not there, and it was paid for"));
+                let mut it = missing(home_id, homes, "its disk is not there, and it was paid for");
+                if let Some(path) = disks::unfinished_disk(homes, home_id) {
+                    it.why.push_str(". There is one at ");
+                    it.why.push_str(path.as_str());
+                }
+                return Err(it);
             }
             if !has_folder {
                 make_folder(homes)?;
@@ -230,7 +235,7 @@ fn missing(home_id: &str, homes: &str, what: &str) -> BoxBad {
     why.push_str(homes);
     why.push_str(": ");
     why.push_str(what);
-    BoxBad { code: BoxCode::DiskMissing, why }
+    BoxBad { code: BoxCode::DiskMissing, why, may_pass: true }
 }
 
 /// Whether there is a folder here. A failure to look is an error, and not a folder that is missing.
@@ -270,8 +275,11 @@ fn settings(c: &Config) -> Result<&Home, BoxBad> {
     }
 }
 
+/// `why` when every port that a home may have is taken. The door is told these words too.
+pub const NO_PORT: &str = "home port range 22000-22099 is full";
+
 fn no_port() -> BoxBad {
-    bad(BoxCode::NoBoot, "home port range 22000-22099 is full")
+    bad(BoxCode::NoBoot, NO_PORT)
 }
 
 /// How many more homes the disk of the machine has room for. None if it can't be told.
@@ -280,6 +288,18 @@ pub fn room(it: &Home) -> Option<u64> {
     let free = disks::free_bytes(it.dir.as_str())?;
     let pending = disks::pending_growth(it.dir.as_str()).ok()?;
     Some(disks::fit(free, pending, it.disk_gib))
+}
+
+/// Whether the folder of all homes is there. None if that can't be told.
+#[unconfined]
+pub fn has_folder(it: &Home) -> Option<bool> {
+    is_folder(it.dir.as_str()).ok()
+}
+
+/// Makes the folder of all homes. If that fails, `room` can't look at it either.
+#[unconfined]
+pub fn make_place(it: &Home) {
+    let _ = make_folder(it.dir.as_str());
 }
 
 /// Makes a folder and those that it is in, as `mkdir -p`.
@@ -386,7 +406,7 @@ fn saved(records: &Records, home_id: &str, is_root: bool, now: u64) -> Result<Ho
 #[unconfined]
 fn undone(socket: &str, homes: &str, home_id: &str, volume: &str, folder: &str, is_new_folder: bool, made: Identity, why: BoxBad) -> BoxBad {
     if !disks::is_it(homes, home_id, made) {
-        return BoxBad { code: why.code, why: joined(why.why.as_str(), "; another disk is there now, and is left") };
+        return BoxBad { code: why.code, why: joined(why.why.as_str(), "; another disk is there now, and is left"), may_pass: why.may_pass };
     }
     let is_free = docker::volume_remove(socket, volume).is_ok() && disks::detach(socket, homes, home_id).is_ok();
     if is_free && disks::is_it(homes, home_id, made) && fs::remove_file(below(folder, "disk.img").as_str()).is_ok() {
@@ -396,7 +416,7 @@ fn undone(socket: &str, homes: &str, home_id: &str, volume: &str, folder: &str, 
         }
         return why;
     }
-    BoxBad { code: why.code, why: joined(why.why.as_str(), "; its new disk is left") }
+    BoxBad { code: why.code, why: joined(why.why.as_str(), "; its new disk is left"), may_pass: why.may_pass }
 }
 
 // ---- What the door and the box are told

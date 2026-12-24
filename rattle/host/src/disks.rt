@@ -154,7 +154,7 @@ pub fn make(socket: &str, homes: &str, home_id: &str, bytes: u64, owner: &str) -
         let mut why = joined("home ", home_id);
         why.push_str(" has no disk.img, but a disk that may have been used is in ");
         why.push_str(left.as_str());
-        return Err(BoxBad { code: BoxCode::DiskMissing, why });
+        return Err(BoxBad { code: BoxCode::DiskMissing, why, may_pass: true });
     }
     let moment = moment();
     let unfinished = below(folder.as_str(), joined(UNFINISHED, moment.as_str()).as_str());
@@ -265,6 +265,27 @@ pub fn clear_unfinished(socket: &str, homes: &str, home_id: &str) -> Result<Opti
     Ok(left)
 }
 
+/// The path of a disk that a making left in the folder of a home, if there is one, for the log. It changes nothing.
+#[unconfined]
+pub fn unfinished_disk(homes: &str, home_id: &str) -> Option<String> {
+    let folder = folder_of(homes, home_id).ok()?;
+    let entries = fs::read_dir(folder.as_str()).ok()?;
+    for entry in entries {
+        let Ok(entry) = entry else { continue; };
+        let name = entry.file_name();
+        let Ok(name) = str::from_utf8(name.as_encoded_bytes()) else { continue; };
+        let Some(moment) = name.strip_prefix(UNFINISHED) else { continue; };
+        if !is_hex(moment, 16) {
+            continue;
+        }
+        let path = below(below(folder.as_str(), name).as_str(), DISK);
+        if matches!(identity_at(path.as_str()), Ok(Some(_))) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// Whether Linux ever mounted the file system in this file to write to it: it then puts down the time and counts it, and mkfs leaves both 0. A file that
 /// has no file system was never a disk.
 #[unconfined]
@@ -272,7 +293,11 @@ fn was_mounted(path: &str) -> io::Result<bool> {
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(1024))?;
     let mut block = [0; 64];
-    file.read_exact(&mut block)?;
+    match file.read_exact(&mut block) {
+        Ok(()) => {}
+        Err(error) if matches!(error.kind(), ErrorKind::UnexpectedEof) => return Ok(false),
+        Err(error) => return Err(error),
+    }
     // s_mtime, s_mnt_count and s_magic of `struct ext4_super_block`.
     let (time, count, magic) = (block.as_slice().get(44..48), block.as_slice().get(52..54), block.as_slice().get(56..58));
     if magic != Some(&[0x53, 0xef]) {

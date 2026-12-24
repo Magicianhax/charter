@@ -160,7 +160,7 @@ test('a disk that comes into the place while another is made stays as it is', { 
 });
 
 test('what a stopped host left of a making goes at the next open, but never the only copy of a disk that was used', { skip }, async (t) => {
-  for (const [hasDisk, left] of [[true, 'second name'], [true, 'unused'], [true, 'half'], [true, 'used'], [false, 'unused'], [false, 'half'], [false, 'used'], [false, 'odd']] as const) {
+  for (const [hasDisk, left] of [[true, 'second name'], [true, 'unused'], [true, 'half'], [true, 'used'], [false, 'unused'], [false, 'half'], [false, 'too short for a file system'], [false, 'empty'], [false, 'used'], [false, 'odd']] as const) {
     const what = `${hasDisk} ${left}`;
     const { m, env, ask } = await machine(t);
     const file = diskOf(env, A);
@@ -170,6 +170,7 @@ test('what a stopped host left of a making goes at the next open, but never the 
     mkdirSync(unfinished);
     if (left === 'second name') linkSync(file, copy);
     else if (left === 'odd') mkdirSync(copy);
+    else if (left === 'too short for a file system' || left === 'empty') { closeSync(openSync(copy, 'w')); truncateSync(copy, left === 'empty' ? 0 : 1_080); }
     else if (left === 'half') { closeSync(openSync(copy, 'w')); truncateSync(copy, GIB); }
     else {
       renameSync(file, copy);

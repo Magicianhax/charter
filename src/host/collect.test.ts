@@ -163,7 +163,8 @@ test('the sweep removes only locks of channels that are older than 60 seconds, a
   mkdirSync(join(dir, 'server'));
   const old = file(`${id(1)}.json.lock`, ABANDONED_MS + 1);
   const stays = [
-    file(`${id(2)}.json.lock`, ABANDONED_MS), file(`${id(3)}.json.lock`, 0), file(`${id(4)}.json.lock`, -3_600_000), file(`${id(5)}.json`, 9e8), file('0xab.json.lock', 9e8),
+    // A second less than too old: `utimes` rounds the time, so one of just that age is now and then a little older.
+    file(`${id(2)}.json.lock`, ABANDONED_MS - 1_000), file(`${id(3)}.json.lock`, 0), file(`${id(4)}.json.lock`, -3_600_000), file(`${id(5)}.json`, 9e8), file('0xab.json.lock', 9e8),
     file(`${id(10).toUpperCase().replace('X', 'x')}.json.lock`, 9e8), file(`.${id(6)}.json.lock`, 9e8), file(`${id(7)}.json.lock.tmp`, 9e8),
   ];
   // A folder in the place of a lock can't be removed.
