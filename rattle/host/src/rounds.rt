@@ -36,9 +36,8 @@ const AGAIN_MS: u64 = 60000;
 const BACK_WAIT_MS: u64 = 120000;
 /// The jobs whose end is waited for at once. Each is a thread and a connection to Docker.
 const MOST_WATCHES: usize = 32;
-/// How long one wait lasts, and with more jobs than that, so that each has its turn.
-const WATCH_MS: u64 = 600000;
-const WATCH_SHORT_MS: u64 = 20000;
+/// How long one wait lasts, so that each has its turn when there are more. It is short with few jobs too, since more may come while it lasts.
+const WATCH_MS: u64 = 20000;
 /// How long a job is left alone after a wait for it failed.
 const WATCH_AGAIN_MS: u64 = 5000;
 
@@ -677,7 +676,6 @@ fn watch_jobs(host: &Arc<Host>, rounds: &Rounds) {
         }
         out
     });
-    let ms = if running.len() > MOST_WATCHES { WATCH_SHORT_MS } else { WATCH_MS };
     let mut next: Vec<String> = Vec::new();
     {
         let mut watches = rounds.watches.lock();
@@ -722,7 +720,7 @@ fn watch_jobs(host: &Arc<Host>, rounds: &Rounds) {
     for id in next {
         let (host, watches, of) = (host.clone(), rounds.watches.clone(), id.clone());
         let started = Builder::new().spawn(move || {
-            let wait = watch(&host, of.as_str(), ms);
+            let wait = watch(&host, of.as_str());
             rest_watch(&watches, of.as_str(), wait);
         });
         if started.is_err() {
@@ -745,9 +743,9 @@ fn rest_watch(watches: &Mutex<Vec<Watch>>, id: &str, wait: u64) {
 
 /// Waits once for a job to end, and writes it down. How long to leave the job alone after it.
 #[unconfined]
-fn watch(host: &Host, id: &str, ms: u64) -> u64 {
+fn watch(host: &Host, id: &str) -> u64 {
     let Ok(name) = container_name(id) else { return WATCH_AGAIN_MS; };
-    let code = match docker::wait(host.socket.as_str(), name.as_str(), ms) {
+    let code = match docker::wait(host.socket.as_str(), name.as_str(), WATCH_MS) {
         Ok(Some(code)) => code,
         Ok(None) => return 0,
         // That says nothing of the job.

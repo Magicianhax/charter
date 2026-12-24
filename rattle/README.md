@@ -744,7 +744,7 @@ next try gets through, and keys whose open was cut off can open again.
 | A create that got no answer | `boot_failed`. If Docker made the box all the same, it stays | The same answer. The box is removed after a minute, and before the next open of that home | `a create that got no answer` |
 | An interval that was not charged | Taken back by the try that counted it, if the number is still the one it left | By the rule above | `the first try of a first tick takes so long` |
 | A first tick whose box does not start, while another try of it was charged | The lease is closed as unpaid | It is closed as `boot_failed`, and the interval stays on record, so the disk is kept | `the box of a first tick does not start` |
-| Jobs that run | One wait for each | At most 32 waits at once. With more jobs each is waited for in turns of 20 seconds | `more jobs than the host waits for` |
+| Jobs that run | One wait for each | At most 32 waits at once, of at most 20 seconds, so that with more jobs each has its turn | `more jobs than the host waits for` |
 | A paid home that has no disk, when it is opened | A new disk | 200 with `closed` and `boot_failed`, and `disk_missing` in the log | `a paid home whose disk is gone` |
 | A tick, or another change, while the records can't be written | 500 | The same | `a full disk` |
 

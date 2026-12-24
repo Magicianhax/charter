@@ -384,11 +384,13 @@ test('more jobs than the host waits for at once: each is seen to end', { skip, t
   await w.start('ours');
   const ids: string[] = [];
   for (let n = 0; n < 40; n++) {
+    // The first 32 are waited for before the host knows that there will be more.
+    if (n === 32) await w.until('32 are waited for', () => w.town.mostWaits === 32);
     const id = (await w.open(python(String(n)))).json.leaseId as string;
     assert.equal((await w.tick(id, 0)).status, 200);
     ids.push(id);
   }
-  await w.until('the last eight are done', () => ids.slice(32).every((id) => w.lease(id).state === 'done'), 60_000);
+  await w.until('the last eight are done', () => ids.slice(32).every((id) => w.lease(id).state === 'done'), 40_000);
   assert.ok(w.town.mostWaits <= 32, `${w.town.mostWaits} waits at once`);
   assert.ok(ids.slice(0, 32).every((id) => w.lease(id).state === 'running'));
 });
