@@ -538,8 +538,8 @@ No contract says that the leases are counted rightly, when a lease is due, when 
 - `rounds.test.ts` and `rounds-slow.test.ts`: starts on what a stop of the host, of Docker or of the machine left, a Docker that is silent, a disk out of sight, sleeps and wakes, the hourly removal, and the door.
 - `killed.test.ts`, `killed-sleep.test.ts` and `killed-anytime.test.ts`: under "When a host is killed", below. `tries.test.ts`: under "Who takes an interval back".
 - `real-host.test.ts`: a guard that lets a whole host see only its own boxes on a real Docker, on a stand-in, and with `CHARTER_REAL_DOCKER=1` one life of a home on a real Docker through it.
-- `soak.ts` is no test: it runs a host for an hour, and says what went wrong and how its memory grew. With `KINDS=ticks,looks,hostile` it fails if that is over 10% after
-  the first 5 minutes. With jobs, each of which leaves a lease on record, the growth is only told.
+- `soak.ts` is no test: it runs a host for an hour under a load that stays the same, and fails if an answer or a count is wrong. It fails too if the highest memory of the last third is over 10% above
+  the highest of the middle third, or if it is ever above 32 MiB.
 - `inspect.test.ts` and `docker.test.ts`, only with `CHARTER_REAL_DOCKER=1`: boxes on a real Docker, below. And `disks.test.ts`: homes on real loop devices.
 
 The claim key's file is never opened: `CHARTER_CLAIM_KEY_FILE` has to be set, as for the other host, and is not looked at. The address comes from
@@ -710,36 +710,46 @@ that, on the same records. The two run at the same time and share only the files
 The ticks of one channel need 125 deposits. A third of the kills are aimed at a program that holds a lock, and a third at a deposit that is being settled.
 No total goes down, each tick that is accepted adds one price, all is collected in the end, and no tick is charged that was not credited, or was taken back. The locks have shorter times there. It prints its seed, and `SEED=<number>` takes that again, though the kills do not fall in the same place twice.
 
-A tick that was credited and not charged when the host was killed stays credited: the door's next try is for the same tick, finds it there (`"duplicate": true`), and is charged.
+A tick that was credited and not charged when the host was killed stays credited. A next try for the same tick finds it there (`"duplicate": true`), and is charged. **The door makes no such try after a dropped
+answer**: it takes the interval as possibly paid, books the loss, never sends that index again and stops the lease. It answers the renter of a tick that a host calls a duplicate with 409, and books what that cost as a loss
+too (`tick` in `src/door/host-http.ts`, `payHostTick` in `src/door/server.ts`). So here a duplicate is paid for only when a try was refused with nothing charged.
 
 ### A whole host
 
 `host.rt` is what the threads share. `leasing.rt` answers the door, `rounds.rt` does what no request asks for, each second and each hour, and `link.rt` asks the door who it is and registers. **No contract speaks of these**, but for
 the three of leases above, that they call.
 
-- **At start**: the settings, Docker's version, the records, the reservations on channels. Then every box of a lease that is over or asleep, and every box that does not run, is removed. **Only when
-  all of these are gone, or marked as doubtful, is any disk attached**: a volume that was left names a loop device by its number, and after a start of the machine that number may have another home's
+- **At start**: the settings, Docker's version, the records, the reservations on channels. Then every box of a lease that is over or asleep, and every box that does not run, is removed. If Docker does not
+  give the list of the boxes, nothing is judged and it is asked again. **Only when all of these are gone, or marked as doubtful, is any disk attached**: a volume that was left names a loop device by its number, and after a start of the machine that number may have another home's
   disk. A home does not start while a box that may be on its device could not be removed.
-- **A paid home that can't be brought back now** stays open and is tried again each minute if its disk is not there, if Docker does not answer, or if there is no image `charter-disk`. **Its paid time runs on
-  meanwhile, and the door's ticks for it are taken.** For any other reason it is closed as `host_restart`, as by the TypeScript host. One home's trouble holds up no other.
+- **A paid home that can't be brought back now** stays open and is tried again each minute: if its disk is not there, if Docker does not answer, if a file of the host can't be written, or if there is no
+  image `charter-disk`. For any other reason it is closed as `host_restart`, as by the TypeScript host. One home's trouble holds up no other.
+- **A lease that is not up is sold no more time.** While it waits, and until Docker has answered since the start, each tick of it gets 503 with `not_up`, before anything is said of money (no 402), and again right before the tick
+  would be counted. Nobody is charged, so the door books no loss, and the same tick is good once the home is up. Waiting never closes a lease. Its paid time runs on, and when that is over the lease ends like any other
+  (`missed_tick`), with its disk kept.
+- **A box goes only after the records say so.** If a close can't be saved, the box stays, the lease counts as not up, and the close is tried again every 5 seconds.
+- **The thread of the rounds never waits for Docker.** Whatever asks Docker has a thread of its own, so one call that hangs, for up to 2 minutes, holds up no other home.
 - **No lease is judged by a Docker that does not answer.** Only its words `No such container` say that a box is gone.
-- **Order of locks**: `homes`, `tries`, `records`, then the small lists. None is held while Docker, the door or the facilitator is asked, but that `homes` works on one home at a time.
+- **Order of locks**: `homes`, `telling` (for the file that tells a box its paid time), `tries`, `records`, then the small lists. None is held while Docker, the door or the facilitator is asked, but that `homes` works on one home at a time.
 
 **Who takes an interval back.** A try of a tick is one request that found its interval counted, or counted it. It ends when its payment is charged, or fails. **An interval is taken back by the last try of its tick
 to end, if one of these tries counted it and none was charged** (`tries.rt`). So when the first try takes over 110 seconds, and its hold on the channel runs out, and a second try finds the interval there and is
-charged, the end of the first changes nothing. After a restart nobody knows of the tries before it, so what they counted stays, and the next try of the door is charged for it.
+charged, the end of the first changes nothing. After a restart nobody knows of the tries before it, so what they counted stays, and a next try is charged for it.
 
-**When a host is killed.** Two of the tests kill either host at each request that it makes to Docker or the facilitator during an open, a first tick, a tick, one with a deposit, a sleep, a wake and a close: before it is done, and after it with
-the answer lost. Then either host starts on what is left. In the third 112 kills fall at any time. In each case the paid home is there on its own disk for as long as was paid, no interval is charged twice, the door's
-next try gets through, and keys whose open was cut off can open again.
+**When a host is killed.** Two of the tests kill either host at each request that it makes to Docker or the facilitator during an open, a first tick of a home and of a job, a tick, one with a deposit, a sleep, a wake and a close: before it is done, and after it with
+the answer lost. Then either host starts on what is left. In the third 128 kills fall at any time. In each case the paid home is there on its own disk for as long as was paid, no interval is charged twice, a next try of
+the tick gets through, and keys whose open was cut off can open again. After this host starts, each home that runs has `startedAt` and its address, and a job that still runs is seen to end.
 
 | What | The TypeScript host | Here | Test |
 |---|---|---|---|
-| At a start, a paid home whose disk is not there | Makes an empty disk, or closes the lease as `host_restart` if it can't be mounted | The lease stays open, and is tried again each minute | `a disk is out of sight at a start` |
-| At a start, Docker does not answer | Each lease whose box can't be seen is closed as `host_restart`, or the start fails | After 2 minutes the host serves, and judges no lease until Docker answers | `Docker is not there at a start` |
+| At a start, a paid home whose disk is not there | Makes an empty disk, or closes the lease as `host_restart` if it can't be mounted | The lease stays open, and is tried again each minute. Its ticks get 503 meanwhile, uncharged | `a disk is out of sight at a start`, `a home waits for its disk until` |
+| At a start, Docker does not answer | Each lease whose box can't be seen is closed as `host_restart`, or the start fails | After 2 minutes the host serves, judges no lease until Docker answers, and answers ticks with 503 | `Docker is not there at a start` |
 | One box of which Docker gives an error at a start | The same | That lease waits, and the others go on | `one box of which Docker says nothing` |
+| At a start, a file of a paid home can't be written | Closed as `host_restart` | As for a disk that is not there | `a fault of the machine's files alone` |
+| A close that can't be saved | The box may go all the same, and the record says that the lease runs | The box stays, the ticks get 503, and the close is tried again | `a first tick, the box started, and nothing can be saved` |
+| A host was killed after it started a box and before it saved that | The lease has no `startedAt` for good: no address, no sleep, and a job never ends | The next start writes it down | `killed right after the box started` |
 | Boxes at a start of leases that are over or asleep | Stay, also running, if their removal failed or was cut off | Removed, before any disk is attached | `every old box goes before the first disk` |
-| Many homes at a start | One after another, before the host serves | The same, but it serves after 2 minutes, and goes on with the rest | `Docker is not there at a start` |
+| Many homes at a start | One after another, before the host serves | Side by side, but for their disks. It serves after 2 minutes at the latest, and goes on with the rest | `a removal that hangs at a start` |
 | A box that could not be removed | Not asked for again | Asked for again until it is gone | `a box that Docker does not remove` |
 | A create that got no answer | `boot_failed`. If Docker made the box all the same, it stays | The same answer. The box is removed after a minute, and before the next open of that home | `a create that got no answer` |
 | An interval that was not charged | Taken back by the try that counted it, if the number is still the one it left | By the rule above | `the first try of a first tick takes so long` |
