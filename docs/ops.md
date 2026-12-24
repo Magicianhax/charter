@@ -1862,19 +1862,48 @@ switch-host.sh ts          # at any time. --now: do not wait for a quiet moment,
 ```
 
 It refuses while a lease waits for its first tick, a tick is due within 5 minutes, or a payment is under way, and says so: try again in some minutes. Then it starts the other unit, and systemd stops the one that ran
-first. It waits up to 3 minutes for an answer, and compares the offer (without `expiresAt` and the free homes), that each running home is still in the same box, and that each sleeping one is still there. After 20 seconds it compares
-all of that again, since the rounds of a host start after its first answer. On a server with web names it then asks the new host, as Caddy does (`/ask`), about each home whose web name the old one answered for. A clear no,
-five times, is wrong. No answer in time, or 503, is not, as visitors can cause those. Then it looks at the collector and the way out, and at the last line `state:` in the Rattle host's log: `the door is known, leases not up: 0`. The
-host writes one each time that this changes and each hour, and says it nowhere else. While it knows no door it lets nobody in, and it has 3 minutes to learn it. If anything is wrong **the script goes back by itself**, and says what it compared.
+first. It waits up to 3 minutes for an answer, or until the host ended 3 times (a lock of a payment that the last minute left behind is waited for), and compares the offer (without `expiresAt` and the free homes), that each running home is still in the same box, and that each sleeping one is still there. After 20 seconds it compares
+all of that again, since the rounds of a host start after its first answer. It looks at the collector and the way out, and at the last line `state:` in the Rattle host's log: `the door is known, leases not up: 0`. The
+host writes one each time that this changes and each hour, and says it nowhere else. While it knows no door it lets nobody in, and it has 3 minutes to learn it.
+On a server with web names it last asks the new host, as Caddy does (`/ask`), about each home whose web name the old one answered for. A clear no, five times, is wrong. No answer in time, or 503, is not, as visitors can cause those, and the script says how many web names gave no clear answer. If anything is wrong **the script goes back by itself**, and says what it compared.
 A home that was closed meanwhile is not opened again by that: then it exits with 4.
 
 **A host that answers is never given up for one that has just failed to**, whichever way it goes. If the way back leads to a host that does not come up, the one that answered is started again and stays, also with a home down, and
-the script ends with 4 and says why.
+the script ends with 4 and says why. **There is one exception.** A Rattle host that runs may have been given settings since that it refuses, or records that it can't read, and then it can't be started again. So `ts` looks at that first, and refuses with the reason.
+If it is a setting, take it out of the env file, run `ts`, and put it back. The running host does not read the file, and the TypeScript host takes what is put back at its next start.
+`ts --now` goes on all the same, with a warning, which also says if a tick is due: if the TypeScript host does not come up then, no host answers. As always, `--now` waits for no quiet moment, compares nothing, and stays if that host answers badly.
 
-**If no host answers**, run either command, at any time: `switch-host.sh ts` or `switch-host.sh rattle`. It does not refuse then and compares nothing. It starts the host that you ask for, again if it hangs, and if that does not answer in 3 minutes, the other one. If neither does,
-it leaves the one that you asked for, which systemd goes on starting, and says `NO HOST ANSWERS` with the reasons.
+**If no host answers**, run either command, at any time: `switch-host.sh ts` or `switch-host.sh rattle`. Neither refuses then, waits for a quiet moment or compares anything, and `--now` changes nothing. `check` only says it.
 
-On a server where the switch to the Rattle host was finished, `rattle` only looks, and changes nothing: it exits with 0, or with 4 and what is wrong. If the switch was cut off, the next run finishes it, and goes back only at a quiet moment.
+1. It looks whether a host answers after all: for 20 seconds, which is longer than the pause after which systemd starts one again. The host that you ask for gets up to 3 minutes from its start, if it was started less than that ago. A host that ends 3 times meanwhile is given up at once.
+2. It starts the host that you ask for, again if it hangs, and if that does not answer, the other one. **The other one is first** if yours has just ended 3 times or had its 3 minutes, and for `rattle` if the Rattle host
+   can't take the settings or lacks something, such as an image, unless the TypeScript host is on and gives no answer. That is looked at before the Rattle host is started, with `ts` too, and is named. The Rattle host is not started if its own program would end on what was found: a setting or a record that it refuses, or no program or unit. If something else is
+   wrong it is the last resort, and then the script ends with 4: an image that is missing, a unit of another release, or `charter-host claim-address` that gives no address, which breaks the TypeScript host and the collector and not this one.
+3. If neither answers it leaves the one that you asked for, or the TypeScript host if the Rattle host can't run, and says `NO HOST ANSWERS` with the reasons, and whether systemd goes on starting that host.
+
+It exits with 0 if the host that you asked for runs, and with 4 if it is the other one, or none, or if something is wrong with it.
+
+How long no host answers from the start of the command, at worst, if one can:
+
+| | seconds |
+|---|---|
+| None is on, or one ends again and again, and the first that is tried is fine | 30 |
+| The first that is tried ends again and again too | 40 |
+| A host was started by hand a moment ago, and answers in the end, or the other one does | 60 |
+| A host needs a minute for its start, as with a lock that was left behind | a minute more |
+| A host is on and hangs, and the first that is tried is fine. systemd waits 90 seconds for one that hangs to stop | 130 |
+| The same, and the first that is tried ends again and again | 150 |
+| The first that is tried hangs, whether a host answered before or not: its 3 minutes, and 90 seconds to stop it | 300 |
+| The host that you ask for is on, hangs, and hangs again once it is started again: it gets half the time then | 320 |
+| The other one is on and hangs, and the one that you ask for hangs too | 400 |
+
+If neither can answer, it takes up to 10 minutes until it says so. A switch between two hosts that are well takes about 10 seconds without an answer. These are from the table in `switch-host.test.sh`, which has stand-ins for the hosts and the time.
+Each start of a real host may take some seconds more.
+
+**The host that runs is the one that a boot starts, and it alone**, however `rattle` or `ts` ends, a refusal too. If a host was started or enabled by hand, either command puts that right, and `check` only says it. With both enabled, a boot was seen to start neither.
+
+On a server where the switch to the Rattle host was finished, `rattle` only looks, and touches no host: it exits with 0, or with 4 and what is wrong. If the switch was cut off, the next run finishes it, and goes back only at a quiet moment.
+If a check fails on a Rattle host that answers and could not be started again with its settings, it does not go back either, and exits with 4.
 It exits with 0 when it is done, 1 when it refused and stopped nothing, 3 when it went back, and 4 when a person has to look now. If it was killed or the connection dropped, run it again, to either side.
 What it said is in `~/.local/state/charter-switch/log`.
 
