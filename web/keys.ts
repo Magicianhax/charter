@@ -10,9 +10,9 @@ const SSH_KEY = /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) ([A-Za-z
  * Whether `b64` is a real SSH public key blob of `type` — the same rules as src/jobs.ts isSshKeyBlob,
  * written without Node APIs: canonical base64 that decodes to length-prefixed wire-format fields which
  * exactly consume the blob, the first naming the declared type, and the fields that key type requires:
- * ed25519 is exactly one 32-byte field, RSA is exactly the two positive mpints (e, n) with a modulus
- * of at least 1024 bits, and ECDSA is exactly its curve name and one uncompressed point of that
- * curve's length (65/97/133 bytes).
+ * ed25519 is exactly one 32-byte field, RSA is exactly the two positive mpints (e, n) with an odd
+ * exponent of at least 3 and an odd modulus of at least 1024 bits, and ECDSA is exactly its curve
+ * name and one uncompressed point of that curve's length (65/97/133 bytes).
  */
 function sshMpintBits(mpint: Uint8Array): number {
   if (mpint.length === 0 || (mpint[0]! & 0x80) !== 0) return 0; // empty or negative
@@ -22,6 +22,10 @@ function sshMpintBits(mpint: Uint8Array): number {
   let bits = (mpint.length - i - 1) * 8;
   for (let v = mpint[i]!; v > 0; v >>= 1) bits++;
   return bits;
+}
+
+function sshMpintOdd(mpint: Uint8Array): boolean {
+  return mpint.length > 0 && (mpint[mpint.length - 1]! & 1) === 1;
 }
 
 function isSshKeyBlob(type: string, b64: string): boolean {
@@ -47,7 +51,13 @@ function isSshKeyBlob(type: string, b64: string): boolean {
   }
   if (fields.length < 2 || text.decode(fields[0]) !== type) return false;
   if (type === 'ssh-ed25519') return fields.length === 2 && fields[1].length === 32;
-  if (type === 'ssh-rsa') return fields.length === 3 && sshMpintBits(fields[1]!) > 0 && sshMpintBits(fields[2]!) >= 1024;
+  if (type === 'ssh-rsa') {
+    const exp = fields[1]!;
+    const mod = fields[2]!;
+    // e = 1 is the identity, an even e is not a usable RSA exponent, and an even modulus is not a product of two primes.
+    return fields.length === 3 && sshMpintBits(exp) >= 2 && sshMpintOdd(exp)
+      && sshMpintBits(mod) >= 1024 && sshMpintOdd(mod);
+  }
   const ECDSA: Record<string, { curve: string; point: number }> = {
     'ecdsa-sha2-nistp256': { curve: 'nistp256', point: 65 },
     'ecdsa-sha2-nistp384': { curve: 'nistp384', point: 97 },

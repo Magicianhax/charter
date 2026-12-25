@@ -149,7 +149,7 @@ test('normalizeSshKeys refuses a base64 payload that is not an SSH key', () => {
 });
 
 test('normalizeSshKeys refuses an RSA key sshd would refuse', () => {
-  // sshd's authorized_keys floor: both mpints positive, modulus at least 1024 bits.
+  // sshd's authorized_keys floor: odd exponent >= 3, odd modulus of at least 1024 bits.
   // A junk key that passes is hashed into a homeId and the renter pays for a box they cannot log into (#1601).
   const field = (b: Buffer) => {
     const h = Buffer.alloc(4);
@@ -173,6 +173,9 @@ test('normalizeSshKeys refuses an RSA key sshd would refuse', () => {
     ['a negative modulus', [rsa(e, Buffer.concat([Buffer.from([0x80]), Buffer.alloc(127, 1)]))]],
     ['a zero exponent', [rsa(Buffer.from([0]), n1024)]],
     ['a zero modulus', [rsa(e, Buffer.alloc(128, 0))]],
+    ['an exponent of 1', [rsa(Buffer.from([1]), n1024)]],
+    ['an even exponent', [rsa(Buffer.from([2]), n1024)]],
+    ['an even 1024-bit modulus', [rsa(e, Buffer.concat([Buffer.from([0x00, 0x80]), Buffer.alloc(125, 1), Buffer.from([0])]))]],
   ] as const) assert.equal(normalizeSshKeys(v as unknown), null, why);
   // A live home opened before this check: the host re-validates with checkBlob: false.
   assert.deepEqual(normalizeSshKeys([short], { checkBlob: false }), [short]);

@@ -597,6 +597,9 @@ test('isSshKeyLine refuses an RSA key sshd would refuse', () => {
     ['a negative modulus', rsa(e, Buffer.concat([Buffer.from([0x80]), Buffer.alloc(127, 1)]))],
     ['a zero exponent', rsa(Buffer.from([0]), n1024)],
     ['a zero modulus', rsa(e, Buffer.alloc(128, 0))],
+    ['an exponent of 1', rsa(Buffer.from([1]), n1024)],
+    ['an even exponent', rsa(Buffer.from([2]), n1024)],
+    ['an even 1024-bit modulus', rsa(e, Buffer.concat([Buffer.from([0x00, 0x80]), Buffer.alloc(125, 1), Buffer.from([0])]))],
   ] as const) assert.equal(isSshKeyLine(line), false, why);
 });
 test('the door\'s 409 busy is a payment already in flight, not a full machine; the host\'s busy still says full', async () => {
