@@ -5,21 +5,33 @@ Secrets never go in these variables: a variable names the file that holds one.
 
 ## charter-host
 
-`charter-host run | offer --print | x402 status | claim`. The host serves its offer and lease routes over HTTPS (a TLS proxy such as
+`charter-host run | collect | claim-address | offer --print | x402 status | claim`. The host serves its offer and lease routes over HTTPS (a TLS proxy such as
 Caddy in front of the loopback port; `deploy/host/install-host.sh` with `HOST_NAME` sets one up), answers only
 requests signed by its door, and is paid per tick by the door's x402 `batch-settlement` vouchers on Base, which
 it claims through the facilitator. Opens and status reads are free. Template: `deploy/host/env.example`; the
 steps: README.md, "Run a host".
 
+Two commands are for the Rattle host (`rattle/README.md`, "charter-host"), which never has the claim key. `docs/ops.md`, "Switching a server to the Rattle host", has their units:
+
+- `charter-host collect` runs beside it, reads the same variables, and claims and refunds what that host charged, as `charter-host run`
+  does for its own. It opens no port, starts no container and registers nowhere. It needs `CHARTER_CLAIM_ADDRESS` too, and stops at
+  start if that is not the address of the key in `CHARTER_CLAIM_KEY_FILE`. Every 10 seconds it removes locks on channel records that are older than
+  60 seconds. Never run it beside `charter-host run`, which collects by itself.
+- `charter-host claim-address` prints the address of the key in `CHARTER_CLAIM_KEY_FILE`, for `CHARTER_CLAIM_ADDRESS`. It reads no other variable.
+
 | variable | required | default | what it is |
 | --- | --- | --- | --- |
 | `CHARTER_DATA_DIR` | yes | | Lease store (`leases.json`) and job output (`out/<lease>/`). Created mode 700. |
-| `CHARTER_ALLOW_IMAGES` | yes | | Comma list of the job images this host runs: `charter-job-fetch` (fetch pages through the proxy), `charter-job-python` (the renter's Python script, no network) and `charter-home` (a home: the renter's own box with a kept disk, reached over ssh at an onion address) and `charter-hermes` (a home with Hermes Agent and the charter CLI preinstalled; build `charter-home` first) and `charter-rattle-home` (a home with Rattle's toolchain; build `charter-home` and `charter-job-rattle` first). Also the offer's `images`. Must include `charter-job-python`: the door's probe is a python job, and a host that fails it is never listed. The home images need `CHARTER_MAX_HOMES` of at least 1. |
+| `CHARTER_ALLOW_IMAGES` | yes | | Comma list of the job images this host runs: `charter-job-fetch` (fetch pages through the proxy), `charter-job-python` (the renter's Python script, no network) and `charter-home` (a home: the renter's own box with a kept disk, reached over ssh at an onion address) and `charter-hermes` (a home with Hermes Agent and the charter CLI preinstalled; build `charter-home` first) and `charter-rattle-home` (a home with Rattle's toolchain; build `charter-home` and `charter-job-rattle` first). Also the offer's `images`. Build each on the machine first: the host in Rattle (`rattle/README.md`) pulls none, and an open with a missing one fails. Must include `charter-job-python`: the door's probe is a python job, and a host that fails it is never listed. The home images need `CHARTER_MAX_HOMES` of at least 1. |
 | `CHARTER_HOST_URL` | yes | | This host's public `https://` address (a name with a dot, or a public IP; no path or query). Its normalized form is the host's identity: its `hostId` is the sha256 of it, and the door's signatures name its origin. |
 | `CHARTER_HOST_PAY_TO` | yes | | The Base address ticks are paid to. |
 | `CHARTER_CLAIM_KEY_FILE` | yes | | File holding the host's x402 claim key: one `0x` + 64 hex secp256k1 private key (`deploy/door/new-claim-key.mjs`). It authorizes claims and refunds on the door's channel and holds no funds. Channel records live in `<CHARTER_DATA_DIR>/x402-channels/`; the door's channel is refunded after 7 idle days. |
+| `CHARTER_CLAIM_ADDRESS` | Rattle host only: yes | | **For the Rattle host** (`rattle/README.md`, "charter-host") **and `charter-host collect` only**; `charter-host run` does not read it. `charter-host claim-address` prints it. The address of the key in `CHARTER_CLAIM_KEY_FILE`, `0x` and 40 hex digits in lower case or with its checksum. That host never opens the key's file. |
+| `CHARTER_EGRESS_DOOR_PORT` | no | `3781` | **For the Rattle host only.** The port of 127.0.0.1 where `deploy/egress/Caddyfile` takes its calls to the door. |
+| `CHARTER_EGRESS_FACILITATOR_PORT` | no | `3782` | **For the Rattle host only.** The same for its calls to the facilitator. |
+| `CHARTER_EGRESS_DOOR`, `CHARTER_EGRESS_FACILITATOR` | no | the usual two | **Not in this file**: the Rattle host refuses a name that it does not know. They are for Caddy (`charter-egress.service`) and go in `~/.config/charter/egress.env`, mode 600. A port that is set for Caddy there has to be set here too. |
 | `CHARTER_HOST_PORT` | no | `7401` | Loopback port the host app listens on, behind the TLS proxy. |
-| `CHARTER_DOOR_URL` | no | `https://charterhome.dev` | The door this host registers with (`POST /v1/hosts`, at boot, every minute until accepted, and when its free home slots change) and answers: the host reads the door's payer address from `GET /v1/door` at boot and every 10 minutes. Each home is handed it as `CHARTER_DOOR_URL`, to renew through. |
+| `CHARTER_DOOR_URL` | no | `https://charterhome.dev` | The door this host registers with (`POST /v1/hosts`, at boot, every minute until accepted, and when its free home slots change) and answers: the host reads the door's payer address from `GET /v1/door` at boot and every 10 minutes (the Rattle host every 5 seconds until it knows it). Each home is handed it as `CHARTER_DOOR_URL`, to renew through. |
 | `X402_FACILITATOR_URL` | no | `https://facilitator.payai.network` | x402 facilitator that verifies and settles the door's vouchers. |
 | `CHARTER_OFFER_ID` | yes | | The offer's id (`<hostId>:<id>` is its `offerId` at the door). |
 | `CHARTER_PROXY` | no | none | SOCKS proxy for job egress (for example `socks5://172.17.0.1:9150`). Set means the offer says `hiddenEgress`. A loopback host is rewritten to `host.docker.internal` for the container. |
@@ -49,6 +61,8 @@ steps: README.md, "Run a host".
 | `CHARTER_HOME_GATEWAY` | no | `172.19.0.1` | That network's gateway, where anon listens; a home's DNS and proxy variables point here. Must match `deploy/host/anonrc`. |
 | `CHARTER_HOME_SOCKS_PORT` | no | `9050` | Anon's SOCKS port on the gateway (a home's `ALL_PROXY`). The firewall opens only this, the HTTP port and 53. Must also match `deploy/host/anonrc` and `deploy/host/charter-home-net.sh`, which hard-code it. |
 | `CHARTER_HOME_HTTP_PORT` | no | `9080` | Anon's HTTP tunnel port on the gateway (a home's `HTTP_PROXY` and `HTTPS_PROXY`). Must also match `deploy/host/anonrc` and `deploy/host/charter-home-net.sh`, which hard-code it. |
+| `CHARTER_HOME_WEB_DOMAIN` | no | none | A DNS name with a wildcard record to this machine, such as `homes.example.org`. Set means that each home has the web address `https://h<homeId>.<name>`, on either host. `docs/ops.md`, "Web names for homes", says what you take on with it. |
+| `CHARTER_HOME_WEB_LISTEN_PORT` | no | `7402` | The port of 127.0.0.1 where the host answers web names, behind Caddy (`HOME_WEB_PORT` of `install-host.sh`). |
 
 Fixed, not configurable: the first tick is due within 90 s of the container's creation (published
 as `firstTickGraceSeconds`), later ticks within 10 s of the paid time, a lease may stay booting 120 s,

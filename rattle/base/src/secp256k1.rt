@@ -1,0 +1,229 @@
+//! secp256k1, as far as it takes to find who signed a digest (SEC 1, section 4.1.6). Everything here is public, so the time
+//! that it takes may say what it works on. **Not for a private key.** No contract says that the key is right:
+//! src/rattle-base/signer.test.ts compares it with viem's.
+//!
+//! Numbers are taken modulo p, the prime of the curve's field, or n, how many points it has. Either is given by its `gap`:
+//! how far it is under 2^256. A number is always under its modulus, but where this says otherwise.
+
+/// A number under 2^256, as four words with the lowest first.
+pub type Number = [u64; 4];
+
+const ZERO: Number = [0, 0, 0, 0];
+const ONE: Number = [1, 0, 0, 0];
+
+/// 2^256 - p.
+const FIELD: Number = [0x1000003d1, 0, 0, 0];
+/// p - 2: a number to this power is its inverse.
+const FIELD_INVERSE: Number = [0xfffffffefffffc2d, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff];
+/// (p + 1) / 4: a square to this power is one of its roots.
+const FIELD_ROOT: Number = [0xffffffffbfffff0c, 0xffffffffffffffff, 0xffffffffffffffff, 0x3fffffffffffffff];
+
+/// 2^256 - n.
+const ORDER: Number = [0x402da1732fc9bebf, 0x4551231950b75fc4, 1, 0];
+/// n - 2.
+const ORDER_INVERSE: Number = [0xbfd25e8cd036413f, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff];
+/// (n - 1) / 2: the largest s of the lower half.
+const ORDER_HALF: Number = [0xdfe92f46681b20a0, 0x5d576e7357a4501d, 0xffffffffffffffff, 0x7fffffffffffffff];
+
+/// The key that made the signature `r`, `s` of a digest, as its x and y, where `odd` says which of the two points with an x of
+/// `r` was meant. None if there is no such key: `r` or `s` is 0 or not under n, or `r` is the x of no point. `s` has to be in
+/// the lower half too: n - s with the other point is a signature by the same key, which anyone can make of the first.
+pub fn recover(digest: &[u8; 32], r: &Number, s: &Number, odd: bool) -> Option<(Number, Number)> {
+    if *r == ZERO || plus(r, &ORDER).1 || *s == ZERO || minus(&ORDER_HALF, s).1 {
+        return None;
+    }
+    // y^2 = x^3 + 7. As r is under n it is under p. An x of r + n, which one in 2^127.65 signatures has, is not looked for.
+    let square = add(&times(&times(r, r, &FIELD), r, &FIELD), &[7, 0, 0, 0], &FIELD);
+    let mut y = power(&square, &FIELD_ROOT, &FIELD);
+    if times(&y, &y, &FIELD) != square {
+        return None;
+    }
+    if (y[0] % 2 == 1) != odd {
+        y = subtract(&ZERO, &y, &FIELD);
+    }
+    // The key is (s point - digest G) / r.
+    let digest = below(&number(digest), &ORDER);
+    let inverse = power(r, &ORDER_INVERSE, &ORDER);
+    let of_base = subtract(&ZERO, &times(&digest, &inverse, &ORDER), &ORDER);
+    let of_point = times(s, &inverse, &ORDER);
+    let key = combine(&of_base, &of_point, &Point { x: *r, y, z: ONE });
+    if key.z == ZERO {
+        return None;
+    }
+    let inverse = power(&key.z, &FIELD_INVERSE, &FIELD);
+    Some((times(&key.x, &inverse, &FIELD), times(&key.y, &inverse, &FIELD)))
+}
+
+/// The number that 32 bytes write, the highest first. It may be any under 2^256.
+pub fn number(bytes: &[u8; 32]) -> Number {
+    let mut out = ZERO;
+    let mut i = 0;
+    while i < 4 {
+        out[3 - i] = u64::from_be_bytes([
+            bytes[8 * i], bytes[8 * i + 1], bytes[8 * i + 2], bytes[8 * i + 3],
+            bytes[8 * i + 4], bytes[8 * i + 5], bytes[8 * i + 6], bytes[8 * i + 7],
+        ]);
+        i += 1;
+    }
+    out
+}
+
+// ---- Points
+
+/// The point (x / z, y / z), or the one at infinity, with a z of 0.
+#[derive(Clone, Copy)]
+struct Point {
+    x: Number,
+    y: Number,
+    z: Number,
+}
+
+const INFINITY: Point = Point { x: ZERO, y: ONE, z: ZERO };
+
+/// G, which every key is a multiple of.
+const BASE: Point = Point {
+    x: [0x59f2815b16f81798, 0x029bfcdb2dce28d9, 0x55a06295ce870b07, 0x79be667ef9dcbbac],
+    y: [0x9c47d08ffb10d4b8, 0xfd17b448a6855419, 0x5da4fbfc0e1108a8, 0x483ada7726a3c465],
+    z: ONE,
+};
+
+/// The sum of two points, whichever they are: also of a point and itself, its opposite, or the one at infinity. (Renes, Costello
+/// and Batina, "Complete addition formulas for prime order elliptic curves", 2016, algorithm 7. Its 3 b is 21 here.)
+fn sum(p: &Point, q: &Point) -> Point {
+    let xx = times(&p.x, &q.x, &FIELD);
+    let yy = times(&p.y, &q.y, &FIELD);
+    let zz = times(&times(&p.z, &q.z, &FIELD), &[21, 0, 0, 0], &FIELD);
+    let xy = add(&times(&p.x, &q.y, &FIELD), &times(&q.x, &p.y, &FIELD), &FIELD);
+    let yz = add(&times(&p.y, &q.z, &FIELD), &times(&q.y, &p.z, &FIELD), &FIELD);
+    let xz = add(&times(&p.x, &q.z, &FIELD), &times(&q.x, &p.z, &FIELD), &FIELD);
+    let xz = times(&xz, &[21, 0, 0, 0], &FIELD);
+    let xx = add(&add(&xx, &xx, &FIELD), &xx, &FIELD);
+    let less = subtract(&yy, &zz, &FIELD);
+    let more = add(&yy, &zz, &FIELD);
+    Point {
+        x: subtract(&times(&xy, &less, &FIELD), &times(&yz, &xz, &FIELD), &FIELD),
+        y: add(&times(&less, &more, &FIELD), &times(&xx, &xz, &FIELD), &FIELD),
+        z: add(&times(&more, &yz, &FIELD), &times(&xx, &xy, &FIELD), &FIELD),
+    }
+}
+
+/// A point and itself, which `sum` gives too, in more time. (The same paper, algorithm 9.)
+fn double(p: &Point) -> Point {
+    let yy = times(&p.y, &p.y, &FIELD);
+    let zz = times(&times(&p.z, &p.z, &FIELD), &[21, 0, 0, 0], &FIELD);
+    let xy = times(&p.x, &p.y, &FIELD);
+    let yz = times(&p.y, &p.z, &FIELD);
+    let less = subtract(&yy, &add(&add(&zz, &zz, &FIELD), &zz, &FIELD), &FIELD);
+    let more = add(&yy, &zz, &FIELD);
+    let yy_8 = times(&yy, &[8, 0, 0, 0], &FIELD);
+    Point {
+        x: times(&add(&xy, &xy, &FIELD), &less, &FIELD),
+        y: add(&times(&less, &more, &FIELD), &times(&yy_8, &zz, &FIELD), &FIELD),
+        z: times(&yy_8, &yz, &FIELD),
+    }
+}
+
+/// a G + b p.
+fn combine(a: &Number, b: &Number, p: &Point) -> Point {
+    let both = sum(&BASE, p);
+    let mut out = INFINITY;
+    let mut i = 256;
+    while i > 0 {
+        i -= 1;
+        out = double(&out);
+        if bit(a, i) {
+            out = sum(&out, if bit(b, i) { &both } else { &BASE });
+        } else if bit(b, i) {
+            out = sum(&out, p);
+        }
+    }
+    out
+}
+
+fn bit(a: &Number, i: usize) -> bool
+    requires { i < 256 }
+{
+    (a[i / 64] >> (i % 64)) % 2 == 1
+}
+
+// ---- Numbers
+
+/// a + b, less 2^256 if it is not under that, and whether it was not.
+fn plus(a: &Number, b: &Number) -> (Number, bool) {
+    let (w0, over) = a[0].carrying_add(b[0], false);
+    let (w1, over) = a[1].carrying_add(b[1], over);
+    let (w2, over) = a[2].carrying_add(b[2], over);
+    let (w3, over) = a[3].carrying_add(b[3], over);
+    ([w0, w1, w2, w3], over)
+}
+
+/// a - b, and 2^256 more if b is larger, and whether it is.
+fn minus(a: &Number, b: &Number) -> (Number, bool) {
+    let (w0, under) = a[0].borrowing_sub(b[0], false);
+    let (w1, under) = a[1].borrowing_sub(b[1], under);
+    let (w2, under) = a[2].borrowing_sub(b[2], under);
+    let (w3, under) = a[3].borrowing_sub(b[3], under);
+    ([w0, w1, w2, w3], under)
+}
+
+/// Any number under 2^256, modulo one that is over half of that.
+fn below(a: &Number, gap: &Number) -> Number {
+    // To add the gap and drop 2^256 is to take the modulus away.
+    let (less, over) = plus(a, gap);
+    if over { less } else { *a }
+}
+
+fn add(a: &Number, b: &Number, gap: &Number) -> Number {
+    let (sum, over) = plus(a, b);
+    if over { plus(&sum, gap).0 } else { below(&sum, gap) }
+}
+
+fn subtract(a: &Number, b: &Number, gap: &Number) -> Number {
+    let (difference, under) = minus(a, b);
+    if under { minus(&difference, gap).0 } else { difference }
+}
+
+fn times(a: &Number, b: &Number, gap: &Number) -> Number {
+    let [mut a0, mut a1, mut a2, mut a3, mut high0, mut high1, mut high2, mut high3] = product(a, b, &ZERO);
+    // 2^256 is the gap, modulo either. So what stands above it is taken out, and comes back smaller, times the gap.
+    while (high0 | high1 | high2 | high3) != 0 {
+        [a0, a1, a2, a3, high0, high1, high2, high3] = product(gap, &[high0, high1, high2, high3], &[a0, a1, a2, a3]);
+    }
+    below(&[a0, a1, a2, a3], gap)
+}
+
+/// a b + more, which is under 2^512.
+fn product(a: &Number, b: &Number, more: &Number) -> [u64; 8] {
+    let mut out = [more[0], more[1], more[2], more[3], 0, 0, 0, 0];
+    let mut i = 0;
+    while i < 4 {
+        // Only for speed: most words of a gap are 0.
+        if a[i] != 0 {
+            let (w0, carry) = a[i].carrying_mul_add(b[0], out[i], 0);
+            let (w1, carry) = a[i].carrying_mul_add(b[1], out[i + 1], carry);
+            let (w2, carry) = a[i].carrying_mul_add(b[2], out[i + 2], carry);
+            let (w3, carry) = a[i].carrying_mul_add(b[3], out[i + 3], carry);
+            out[i] = w0;
+            out[i + 1] = w1;
+            out[i + 2] = w2;
+            out[i + 3] = w3;
+            out[i + 4] = carry;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `base` as many times as `exponent` says, multiplied.
+fn power(base: &Number, exponent: &Number, gap: &Number) -> Number {
+    let mut out = ONE;
+    let mut i = 256;
+    while i > 0 {
+        i -= 1;
+        out = times(&out, &out, gap);
+        if bit(exponent, i) {
+            out = times(&out, base, gap);
+        }
+    }
+    out
+}

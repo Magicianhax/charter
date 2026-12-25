@@ -148,6 +148,39 @@ test('normalizeSshKeys refuses a base64 payload that is not an SSH key', () => {
   ] as const) assert.equal(normalizeSshKeys(v as unknown), null, why);
 });
 
+test('normalizeSshKeys refuses an RSA key sshd would refuse', () => {
+  // sshd's authorized_keys floor: odd exponent >= 3, odd modulus of at least 1024 bits.
+  // A junk key that passes is hashed into a homeId and the renter pays for a box they cannot log into (#1601).
+  const field = (b: Buffer) => {
+    const h = Buffer.alloc(4);
+    h.writeUInt32BE(b.length, 0);
+    return Buffer.concat([h, b]);
+  };
+  const rsa = (e: Buffer, n: Buffer) =>
+    'ssh-rsa ' + Buffer.concat([field(Buffer.from('ssh-rsa')), field(e), field(n)]).toString('base64');
+  const e = Buffer.from([1, 0, 1]);
+  const n1024 = Buffer.concat([Buffer.from([0x00, 0x80]), Buffer.alloc(126, 1)]);
+  const n1023 = Buffer.concat([Buffer.from([0x7f]), Buffer.alloc(127, 0xff)]);
+  const real =
+    'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQC8yoPDCF7LDYWpIV2PQypz2RbO1JJfrmw6rbphmEcZ0CB0XT4dzM1RBfOIZ/LkcNdg+H6ZRBoJCmyMYPHuc8fKy0dPSFlcvYkco85F0NZJcaHSDAbG/X2Sf8ccb+qGRAb/8OsZqSi2qgw0OV5VK0pM3u7XIZCDoBuzJPxJGSNZHQ==';
+  assert.deepEqual(normalizeSshKeys([real]), [real], 'a real 1024-bit RSA key still passes');
+  const short =
+    'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAQQD/AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQED';
+  for (const [why, v] of [
+    ['a 512-bit modulus', [short]],
+    ['a 1023-bit modulus', [rsa(e, n1023)]],
+    ['a negative exponent', [rsa(Buffer.from([0x80]), n1024)]],
+    ['a negative modulus', [rsa(e, Buffer.concat([Buffer.from([0x80]), Buffer.alloc(127, 1)]))]],
+    ['a zero exponent', [rsa(Buffer.from([0]), n1024)]],
+    ['a zero modulus', [rsa(e, Buffer.alloc(128, 0))]],
+    ['an exponent of 1', [rsa(Buffer.from([1]), n1024)]],
+    ['an even exponent', [rsa(Buffer.from([2]), n1024)]],
+    ['an even 1024-bit modulus', [rsa(e, Buffer.concat([Buffer.from([0x00, 0x80]), Buffer.alloc(125, 1), Buffer.from([0])]))]],
+  ] as const) assert.equal(normalizeSshKeys(v as unknown), null, why);
+  // A live home opened before this check: the host re-validates with checkBlob: false.
+  assert.deepEqual(normalizeSshKeys([short], { checkBlob: false }), [short]);
+});
+
 test('jobFromBody: { home: { sshKeys } } is a home job and excludes the other two', () => {
   const ok = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGx1bWFueXJhbmRvbWJ5dGVzMTIzNDU2Nzg5MDEyMzQ1 c';
   assert.deepEqual(jobFromBody({ home: { sshKeys: [ok] } }), homeJob(normalizeSshKeys([ok])!));

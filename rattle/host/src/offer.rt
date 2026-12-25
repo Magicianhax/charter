@@ -1,0 +1,118 @@
+//! This host's offer, as `GET /v1/offer` gives it: `offerToJson` of src/offer.ts, member for member and in the same order. No
+//! contract says that it is.
+
+use crate::base::json::Json;
+use crate::base::sha256::{hex, sha256};
+use crate::config::{Config, Home, Size};
+
+/// How long an offer holds.
+const LIFETIME_MS: u64 = 2700000;
+
+/// How long a new lease waits for its first tick.
+const FIRST_TICK_SECONDS: u64 = 90;
+
+/// The days that a closed home's disk is kept, and that of one which has paid for under a day in all.
+const KEPT_DAYS: u64 = 7;
+const KEPT_DAYS_SHORT: u64 = 1;
+
+/// The hours asleep that use one paid hour.
+const SLEEP_HOURS: u64 = 12;
+
+/// `free_homes` is how many places a new home can have now. It is left out if it is not known, or if there are no homes. `now` is in
+/// milliseconds.
+pub fn json(c: &Config, free_homes: Option<u64>, now: u64) -> Json {
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "id", text(&c.offer_id));
+    add(&mut out, "hostId", Json::Str(hex(&sha256(c.host_url.as_str().as_bytes()))));
+    add(&mut out, "url", text(&c.host_url));
+    add(&mut out, "payTo", text(&c.pay_to));
+    add_size(&mut out, c.home_size);
+    if c.job_size.cpu != c.home_size.cpu || c.job_size.memory_mib != c.home_size.memory_mib {
+        let mut job: Vec<(String, Json)> = Vec::new();
+        add_size(&mut job, c.job_size);
+        add(&mut out, "job", Json::Obj(job));
+    }
+    add(&mut out, "intervalSeconds", number(c.interval_seconds));
+    add(&mut out, "firstTickGraceSeconds", number(FIRST_TICK_SECONDS));
+    add(&mut out, "tickPrice", Json::Str(c.tick_price.to_string()));
+    // Only ticks are paid.
+    add(&mut out, "openPrice", Json::Str("0".to_string()));
+    add(&mut out, "statusPrice", Json::Str("0".to_string()));
+    add(&mut out, "images", texts(c.allow_images.as_slice()));
+    add(&mut out, "hiddenHost", Json::Bool(c.is_hidden));
+    add(&mut out, "hiddenEgress", Json::Bool(c.proxy.is_some()));
+    add(&mut out, "expiresAt", number(now.saturating_add(LIFETIME_MS)));
+    if let Some(it) = &c.home {
+        add(&mut out, "home", home(it, free_homes));
+    }
+    if c.does_run || c.does_prove {
+        let mut does: Vec<Json> = Vec::new();
+        if c.does_run {
+            does.push(Json::Str("run".to_string()));
+        }
+        if c.does_prove {
+            does.push(Json::Str("prove".to_string()));
+        }
+        add(&mut out, "rattle", Json::Arr(does));
+    }
+    if let Some(handle) = &c.x_handle {
+        add(&mut out, "xHandle", text(handle));
+    }
+    Json::Obj(out)
+}
+
+fn home(it: &Home, free: Option<u64>) -> Json {
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "diskGiB", number(it.disk_gib));
+    add(&mut out, "retentionDays", number(KEPT_DAYS));
+    add(&mut out, "shortRetentionDays", number(KEPT_DAYS_SHORT));
+    add(&mut out, "slots", number(it.places));
+    if it.is_root {
+        add(&mut out, "root", Json::Bool(true));
+    }
+    if it.web.is_some() {
+        add(&mut out, "http", Json::Bool(true));
+        add(&mut out, "staticWeb", Json::Bool(true));
+    }
+    if it.sleepers > 0 {
+        let mut sleep: Vec<(String, Json)> = Vec::new();
+        add(&mut sleep, "hoursPerPaidHour", number(SLEEP_HOURS));
+        add(&mut sleep, "places", number(it.sleepers));
+        add(&mut out, "sleep", Json::Obj(sleep));
+    }
+    if let Some(free) = free {
+        add(&mut out, "free", number(free));
+    }
+    Json::Obj(out)
+}
+
+fn add_size(out: &mut Vec<(String, Json)>, size: Size) {
+    add(out, "cpu", number(size.cpu));
+    add(out, "memoryMiB", number(size.memory_mib));
+}
+
+// ---- Writing JSON
+
+pub fn add(out: &mut Vec<(String, Json)>, name: &str, value: Json) {
+    out.push((name.to_string(), value));
+}
+
+pub fn text(it: &String) -> Json {
+    Json::Str(it.as_str().to_string())
+}
+
+pub fn texts(items: &[String]) -> Json {
+    let mut out: Vec<Json> = Vec::new();
+    for item in items {
+        out.push(text(item));
+    }
+    Json::Arr(out)
+}
+
+/// A number that is over 2^53 - 1 is written as that, which no setting is over, nor any time.
+pub fn number(n: u64) -> Json {
+    match i64::try_from(if n > crate::config::LARGEST { crate::config::LARGEST } else { n }) {
+        Ok(n) => Json::Int(n),
+        Err(_) => Json::Null,
+    }
+}

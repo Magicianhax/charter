@@ -181,18 +181,18 @@ test('reads a fixed, a chunked and a closed-at-the-end answer', { skip }, async 
   assert.deepEqual(await call(it.port), { status: 200, headers: [['set-cookie', 'a'], ['x', ''], ['set-cookie', 'b'], ['content-length', '0']], body: Buffer.alloc(0) });
 });
 
-test('an answer over the limit is Body', { skip }, async (t) => {
+test('an answer over the limit is Over', { skip }, async (t) => {
   const x = (n: number): string => 'x'.repeat(n);
   // Where the server stays, it is refused for what came, since there are 30 seconds.
   const started = performance.now();
   await each([
     { name: 'fixed, at the limit', text: `${answer(OK, 'Content-Length: 1000')}${x(1_000)}`, then: 'stays', want: `200 ${x(1_000)}` },
-    { name: 'fixed, from its length alone', text: answer(OK, 'Content-Length: 1001'), then: 'stays', want: 'Body' },
-    { name: 'fixed, and far over', text: answer(OK, 'Content-Length: 9999999999999999999'), then: 'stays', want: 'Body' },
+    { name: 'fixed, from its length alone', text: answer(OK, 'Content-Length: 1001'), then: 'stays', want: 'Over' },
+    { name: 'fixed, and far over', text: answer(OK, 'Content-Length: 9999999999999999999'), then: 'stays', want: 'Over' },
     { name: 'chunked, at the limit', text: `${answer(OK, 'Transfer-Encoding: chunked')}1f4\r\n${x(500)}\r\n1f4\r\n${x(500)}\r\n0\r\n\r\n`, then: 'stays', want: `200 ${x(1_000)}` },
-    { name: 'chunked', text: `${answer(OK, 'Transfer-Encoding: chunked')}1f4\r\n${x(500)}\r\n1f5\r\n`, then: 'stays', want: 'Body' },
+    { name: 'chunked', text: `${answer(OK, 'Transfer-Encoding: chunked')}1f4\r\n${x(500)}\r\n1f5\r\n`, then: 'stays', want: 'Over' },
     { name: 'closed at the end, at the limit', text: `${answer(OK)}${x(1_000)}`, then: CLOSED, want: `200 ${x(1_000)}` },
-    { name: 'closed at the end', text: `${answer(OK)}${x(1_001)}`, then: 'stays', want: 'Body' },
+    { name: 'closed at the end', text: `${answer(OK)}${x(1_001)}`, then: 'stays', want: 'Over' },
   ] as const, (it) => answered(t, it.text, it.then));
   assert.ok(performance.now() - started < USUAL.ms / 2);
 });
@@ -215,14 +215,14 @@ test('a body that is cut, late or malformed is Body', { skip }, async (t) => {
 });
 
 test('a 204 and a HEAD have no body', { skip }, async (t) => {
-  // The server stays, so whoever waits for a body gets `Body`.
+  // The server stays, so whoever waits for a body gets `Body`, or `Over` for a length over the limit.
   const lengths = [['Content-Length: 5'], ['Transfer-Encoding: chunked'], [], ['Content-Length: 5000000']];
   await each(lengths.flatMap((lines) => [
     { name: `204 ${lines}`, text: answer('HTTP/1.1 204 No Content', ...lines), method: 'GET', want: '204 ' },
     { name: `304 ${lines}`, text: answer('HTTP/1.1 304 Not Modified', ...lines), method: 'GET', want: '304 ' },
     { name: `HEAD ${lines}`, text: answer(OK, ...lines), method: 'HEAD', want: '200 ' },
     // The method is a word of its own in lower case.
-    { name: `head ${lines}`, text: answer(OK, ...lines), method: 'head', want: 'Body' },
+    { name: `head ${lines}`, text: answer(OK, ...lines), method: 'head', want: String(lines).includes('5000000') ? 'Over' : 'Body' },
   ]), (it) => answered(t, it.text, 'stays', { method: it.method, ms: 3_000 }));
 });
 

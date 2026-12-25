@@ -1,0 +1,478 @@
+//! Homes on this machine: their disks, volumes, folders and records together. It is `ensureHome`, `removeHome`, `homeAccess` and
+//! `writePaidThrough` of src/host/runner.ts.
+//!
+//! **Before every start of a box its home goes through `ensure`**: after a start of the machine nothing is attached, the number of a device goes to
+//! whoever asks first, and the volume still names the old one.
+//!
+//! No lock on the records is held during a call to Docker. What was read before such calls is read again after them.
+
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::sync::Mutex;
+
+use crate::boxes::{BoxBad, BoxCode, bad, below, joined, local, no_boot, volume_name};
+use crate::config::{Config, Home};
+use crate::disks::{self, Identity};
+use crate::docker::{self, DockerBad};
+use crate::kept::{HomeRecord, is_any_paid, is_removal_begun, was_paid};
+use crate::lease::{Door, HomeAccess, Web};
+use crate::records::{Contents, Records, Unsaved};
+use crate::slots::allocate_port;
+
+/// The one of a host, whose homes are made and removed one after another: two at once would race for a disk, a device or a port.
+#[derive(Drop)]
+pub struct Homes {
+    turn: Mutex<()>,
+    /// The bytes of a GiB of a new disk.
+    gib: u64,
+}
+
+impl Homes {
+    pub fn new() -> Homes {
+        Homes { turn: Mutex::new(()), gib: disks::GIB }
+    }
+
+    /// One whose new disks are smaller than the settings say, for tests with real devices.
+    pub fn with_small_disks(gib: u64) -> Homes {
+        Homes { turn: Mutex::new(()), gib }
+    }
+
+    /// Makes what is missing of a home, so that a box can be made with it, and gives its record: a new disk if there is none, the device, the volume
+    /// on that device, the files that the box is given, and the record.
+    ///
+    /// **A home that was paid for never gets a new disk.** If its disk is not there, that is `DiskMissing`, and nothing is made: the
+    /// disk may only be out of sight, as when its file system is not mounted yet. Unless its record says that its removal had begun, and no paid lease
+    /// has it: then the host was stopped in the middle of that. The removal is finished, and the home is a new one.
+    ///
+    /// Remove the lease's old box first, or it keeps a volume that has to be made again. After an error a home that was new is
+    /// gone again, or the error says what is left. A disk that was there stays in any case.
+    #[unconfined]
+    pub fn ensure(&self, socket: &str, records: &Records, c: &Config, home_id: &str, now: u64) -> Result<HomeRecord, BoxBad> {
+        let it = settings(c)?;
+        let volume = volume_name(home_id)?;
+        let volume = volume.as_str();
+        let _turn = self.turn.lock();
+        // Root in a box is only as contained as its sandbox.
+        if it.is_root && c.runtime.as_ref().map(|it| it.as_str()) != Some("runsc") {
+            return Err(bad(BoxCode::NoBoot, "root homes need gVisor (runtime runsc)"));
+        }
+        let mut known = records.with(|r| Known::of(r, home_id));
+        if known.is_root.is_none() && !known.has_port {
+            return Err(no_port());
+        }
+
+        let homes = it.dir.as_str();
+        let folder = disks::folder_of(homes, home_id)?;
+        let folder = folder.as_str();
+        let has_folder = is_folder(homes)?;
+        if !has_folder && known.is_any_paid {
+            return Err(missing(home_id, homes, "the folder of the homes is not there"));
+        }
+        let mut made = None;
+        let mut is_new_folder = false;
+        let is_there = disks::is_there(homes, home_id)?;
+        if !is_there && has_folder && known.is_removal_begun && !known.is_paid_now {
+            forget(records, homes, home_id)?;
+            known = records.with(|r| Known::of(r, home_id));
+        }
+        let is_root = known.is_root.unwrap_or(it.is_root);
+        if !is_there {
+            if known.is_paid {
+                let mut it = missing(home_id, homes, "its disk is not there, and it was paid for");
+                if let Some(path) = disks::unfinished_disk(homes, home_id) {
+                    it.why.push_str(". There is one at ");
+                    it.why.push_str(path.as_str());
+                }
+                return Err(it);
+            }
+            if !has_folder {
+                make_folder(homes)?;
+            }
+            match room(it) {
+                Some(0) => return Err(bad(BoxCode::NoDisk, "a new disk would not leave 3 GiB free")),
+                Some(_) => {}
+                None => return Err(local("can't tell how much free space there is")),
+            }
+            // Before there is a disk that it could be wrong about.
+            no_images(records, home_id)?;
+            is_new_folder = match DirBuilder::new().create(folder) {
+                Ok(()) => true,
+                Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) => false,
+                Err(_) => return Err(local("can't make the folder of the home")),
+            };
+            let done = if is_new_folder && !disks::sync_folder(homes) {
+                Err(local("can't write the folder of the homes"))
+            } else {
+                self.make_disk(socket, it, home_id, is_root)
+            };
+            made = match done {
+                Ok(file) => Some(file),
+                Err(why) => {
+                    if is_new_folder {
+                        // Only while it is empty: what came into it meanwhile is not of this call.
+                        let _ = fs::remove_dir(folder);
+                    }
+                    return Err(why);
+                }
+            };
+        } else {
+            // One that stays does not matter while there is a disk.
+            let _ = disks::clear_unfinished(socket, homes, home_id)?;
+        }
+        let done = match outfit(socket, it, home_id, volume, folder) {
+            Ok(()) => saved(records, home_id, is_root, now),
+            Err(why) => Err(why),
+        };
+        match (done, made) {
+            (Err(why), Some(file)) => Err(undone(socket, homes, home_id, volume, folder, is_new_folder, file, why)),
+            (done, _) => done,
+        }
+    }
+
+    /// A new disk of the size in the settings, for a home that has a folder and no disk.
+    #[unconfined]
+    pub fn make_disk(&self, socket: &str, it: &Home, home_id: &str, is_root: bool) -> Result<Identity, BoxBad> {
+        // In the first layout nothing in the box can change an owner, so the disk's top folder is the tenant's from the start.
+        let owner = if is_root { "0:0" } else { "10001:10001" };
+        disks::make(socket, it.dir.as_str(), home_id, it.disk_gib.saturating_mul(self.gib), owner)
+    }
+
+    /// Removes a home for good, unless `may_go` says no: its volume, its device, its folder with the disk, and then its record. False if it may not go.
+    ///
+    /// `may_go` is asked once this has its turn, and again right before the disk goes, since a renter may have come back meanwhile. It gets the
+    /// records, under their lock.
+    ///
+    /// The record of a paid home says that its removal has begun before anything of its folder is deleted. Without that, a disk that is not there is
+    /// `DiskMissing` and the record stays, for the disk may only be out of sight. So it is if the folder of all homes is not there.
+    /// After any error, call it again.
+    #[unconfined]
+    pub fn remove<F: Fn(&Contents) -> bool + Drop + Unconditional>(
+        &self,
+        socket: &str,
+        records: &Records,
+        c: &Config,
+        home_id: &str,
+        may_go: F,
+    ) -> Result<bool, BoxBad> {
+        let it = settings(c)?;
+        let volume = volume_name(home_id)?;
+        let _turn = self.turn.lock();
+        let (may_go_now, known) = records.with(|r| (may_go(r), Known::of(r, home_id)));
+        if !may_go_now {
+            return Ok(false);
+        }
+        let homes = it.dir.as_str();
+        if !is_folder(homes)? {
+            return Err(missing(home_id, homes, "the folder of the homes is not there"));
+        }
+        if known.is_paid && !known.is_removal_begun && !disks::is_there(homes, home_id)? {
+            return Err(missing(home_id, homes, "its disk is not there, and no removal of it has begun"));
+        }
+        // Docker refuses while a box has it. So once it is gone, no box has the disk.
+        if let Err(from) = docker::volume_remove(socket, volume.as_str()) {
+            return Err(no_boot("remove the volume", from));
+        }
+        // A file that is deleted while a device has it keeps its space, and can't be found by its inode any more.
+        disks::detach(socket, homes, home_id)?;
+        let begun: Result<(), Unsaved<()>> = records.change(|r| {
+            if !may_go(r) {
+                return Err(());
+            }
+            let is_paid = was_paid(r.home(home_id), r.leases(), home_id);
+            if let Some(home) = r.home_mut(home_id) {
+                if is_paid {
+                    home.removing = Some(home.last_closed_at.unwrap_or(0));
+                }
+            }
+            Ok(())
+        });
+        match begun {
+            Ok(()) => {}
+            Err(Unsaved::Declined(())) => return Ok(false),
+            Err(Unsaved::Unwritten(_)) => return Err(local("can't save that the home is being removed")),
+        }
+        forget(records, homes, home_id)?;
+        Ok(true)
+    }
+}
+
+/// The end of a removal: the folder of the home, and then its record.
+#[unconfined]
+fn forget(records: &Records, homes: &str, home_id: &str) -> Result<(), BoxBad> {
+    match fs::remove_dir_all(disks::folder_of(homes, home_id)?) {
+        Err(error) if !matches!(error.kind(), ErrorKind::NotFound) => return Err(local("can't remove the folder of the home")),
+        _ => {}
+    }
+    let saved: Result<(), Unsaved<()>> = records.change(|r| {
+        r.remove_home(home_id);
+        Ok(())
+    });
+    if saved.is_err() {
+        return Err(local("can't save that the home is removed"));
+    }
+    Ok(())
+}
+
+/// What the records say of a home.
+#[derive(Drop)]
+struct Known {
+    /// None if there is no record of it.
+    is_root: Option<bool>,
+    is_paid: bool,
+    /// By a live lease, whatever its record says. The other host leaves the mark of a removal in the record of a home that it opens.
+    is_paid_now: bool,
+    is_removal_begun: bool,
+    is_any_paid: bool,
+    has_port: bool,
+}
+
+impl Known {
+    fn of(r: &Contents, home_id: &str) -> Known {
+        let home = r.home(home_id);
+        Known {
+            is_root: home.map(|it| it.is_root),
+            is_paid: was_paid(home, r.leases(), home_id),
+            is_paid_now: was_paid(None, r.leases(), home_id),
+            is_removal_begun: match home {
+                Some(it) => is_removal_begun(it),
+                None => false,
+            },
+            is_any_paid: is_any_paid(r.homes(), r.leases()),
+            has_port: allocate_port(r.homes()).is_some(),
+        }
+    }
+}
+
+/// For the log: which home, where its disk should be, and what is wrong. docs/ops.md says what to do then.
+fn missing(home_id: &str, homes: &str, what: &str) -> BoxBad {
+    let mut why = joined("home ", home_id);
+    why.push_str(" in ");
+    why.push_str(homes);
+    why.push_str(": ");
+    why.push_str(what);
+    BoxBad { code: BoxCode::DiskMissing, why, may_pass: true }
+}
+
+/// Whether there is a folder here. A failure to look is an error, and not a folder that is missing.
+#[unconfined]
+fn is_folder(path: &str) -> Result<bool, BoxBad> {
+    match fs::metadata(path) {
+        Ok(about) if about.is_dir() => Ok(true),
+        Ok(_) => Err(local("the folder of the homes is not a folder")),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound) => Ok(false),
+        Err(_) => Err(local("can't look at the folder of the homes")),
+    }
+}
+
+/// Writes down that no image's system folders are on the disk of a home.
+#[unconfined]
+fn no_images(records: &Records, home_id: &str) -> Result<(), BoxBad> {
+    if !records.with(|r| r.home(home_id).map(|it| it.sys.is_some()).unwrap_or(false)) {
+        return Ok(());
+    }
+    let done: Result<(), Unsaved<()>> = records.change(|r| {
+        if let Some(home) = r.home_mut(home_id) {
+            home.sys = None;
+        }
+        Ok(())
+    });
+    match done {
+        Ok(()) => Ok(()),
+        Err(_) => Err(local("can't save the record of the home")),
+    }
+}
+
+/// The settings for homes.
+fn settings(c: &Config) -> Result<&Home, BoxBad> {
+    match &c.home {
+        Some(it) => Ok(it),
+        None => Err(bad(BoxCode::ImageNotAllowed, "a home image")),
+    }
+}
+
+/// `why` when every port that a home may have is taken. The door is told these words too.
+pub const NO_PORT: &str = "home port range 22000-22099 is full";
+
+fn no_port() -> BoxBad {
+    bad(BoxCode::NoBoot, NO_PORT)
+}
+
+/// How many more homes the disk of the machine has room for. None if it can't be told.
+#[unconfined]
+pub fn room(it: &Home) -> Option<u64> {
+    let free = disks::free_bytes(it.dir.as_str())?;
+    let pending = disks::pending_growth(it.dir.as_str()).ok()?;
+    Some(disks::fit(free, pending, it.disk_gib))
+}
+
+/// Whether the folder of all homes is there. None if that can't be told.
+#[unconfined]
+pub fn has_folder(it: &Home) -> Option<bool> {
+    is_folder(it.dir.as_str()).ok()
+}
+
+/// Makes the folder of all homes. If that fails, `room` can't look at it either.
+#[unconfined]
+pub fn make_place(it: &Home) {
+    let _ = make_folder(it.dir.as_str());
+}
+
+/// Makes a folder and those that it is in, as `mkdir -p`.
+#[unconfined]
+fn make_folder(path: &str) -> Result<(), BoxBad> {
+    if DirBuilder::new().recursive(true).create(path).is_err() {
+        return Err(local("can't make the folder of the homes"));
+    }
+    Ok(())
+}
+
+/// Makes the folder that the box sees at `/charter`, if it is not there. The home's own has to be: it is where the disk is.
+#[unconfined]
+fn make_charter(path: &str) -> Result<(), BoxBad> {
+    match DirBuilder::new().create(path) {
+        Ok(()) => Ok(()),
+        Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) => Ok(()),
+        Err(_) => Err(local("can't make the folder charter of the home")),
+    }
+}
+
+/// The device, the volume and the files of a home that has its disk.
+#[unconfined]
+fn outfit(socket: &str, it: &Home, home_id: &str, volume: &str, folder: &str) -> Result<(), BoxBad> {
+    let device = disks::attach(socket, it.dir.as_str(), home_id)?;
+    put_on(socket, volume, device.name.as_str())?;
+    disks::check(socket, it.dir.as_str(), home_id, &device)?;
+
+    let charter = below(folder, "charter");
+    make_charter(charter.as_str())?;
+    let mut text = "nameserver ".to_string();
+    text.push_str(it.gateway.as_str());
+    text.push_str("\noptions ndots:0\n");
+    // In its place, since a box that runs has this very file.
+    let path = below(charter.as_str(), "resolv.conf");
+    let is_written = match OpenOptions::new().write(true).create(true).truncate(true).mode(0o644).open(path.as_str()) {
+        Ok(mut file) => file.write_all(text.as_bytes()).is_ok(),
+        Err(_) => false,
+    };
+    if !is_written || fs::set_permissions(path.as_str(), Permissions::from_mode(0o644)).is_err() {
+        return Err(local("can't write resolv.conf"));
+    }
+    Ok(())
+}
+
+/// Puts a volume on this device. One that is on another is made again. If a box has it, that is refused, and nothing may go on: the old
+/// device may be another home's by now.
+#[unconfined]
+fn put_on(socket: &str, volume: &str, device: &str) -> Result<(), BoxBad> {
+    let failed = |from: DockerBad| no_boot("volume", from);
+    match docker::volume_device(socket, volume) {
+        Ok(old) if old.as_str() == device => return Ok(()),
+        Ok(_) => docker::volume_remove(socket, volume).map_err(failed)?,
+        Err(DockerBad::Missing) => {}
+        Err(from) => return Err(failed(from)),
+    }
+    docker::volume_make(socket, volume, device).map_err(failed)?;
+    // Docker says yes for one that is there, and leaves it where it was.
+    let on = docker::volume_device(socket, volume).map_err(failed)?;
+    if on.as_str() != device {
+        let mut why = "the volume is on ".to_string();
+        why.push_str(docker::clean(on.as_bytes()).as_str());
+        why.push_str(" and not on ");
+        why.push_str(device);
+        return Err(local(why.as_str()));
+    }
+    Ok(())
+}
+
+/// The record, as it is now, or a new one with the first free port. A removal that had begun is over.
+#[unconfined]
+fn saved(records: &Records, home_id: &str, is_root: bool, now: u64) -> Result<HomeRecord, BoxBad> {
+    let done: Result<HomeRecord, Unsaved<()>> = records.change(|r| {
+        if let Some(home) = r.home_mut(home_id) {
+            home.removing = None;
+            return Ok(home.clone());
+        }
+        let Some(port) = allocate_port(r.homes()) else { return Err(()); };
+        let home = HomeRecord {
+            home_id: home_id.to_string(),
+            port,
+            created_at: now,
+            paid_once: false,
+            last_closed_at: None,
+            short_hold: true,
+            paid_ms: None,
+            is_root,
+            sys: None,
+            removing: None,
+            other: Vec::new(),
+        };
+        r.put_home(home.clone());
+        Ok(home)
+    });
+    match done {
+        Ok(home) => Ok(home),
+        Err(Unsaved::Declined(())) => Err(no_port()),
+        Err(Unsaved::Unwritten(_)) => Err(local("can't save the record of the home")),
+    }
+}
+
+/// Takes back a disk that was made in this call, and that no box ever had: the volume, the device, and then the file, with the folder if that
+/// was made too. If another disk has the name by then, all of it stays as it is. If one step fails the rest stays, and `why` says so. What stays is a whole disk with nothing on it, which the next open takes.
+#[unconfined]
+fn undone(socket: &str, homes: &str, home_id: &str, volume: &str, folder: &str, is_new_folder: bool, made: Identity, why: BoxBad) -> BoxBad {
+    if !disks::is_it(homes, home_id, made) {
+        return BoxBad { code: why.code, why: joined(why.why.as_str(), "; another disk is there now, and is left"), may_pass: why.may_pass };
+    }
+    let is_free = docker::volume_remove(socket, volume).is_ok() && disks::detach(socket, homes, home_id).is_ok();
+    if is_free && disks::is_it(homes, home_id, made) && fs::remove_file(below(folder, "disk.img").as_str()).is_ok() {
+        if is_new_folder {
+            let _ = fs::remove_dir_all(below(folder, "charter").as_str());
+            let _ = fs::remove_dir(folder);
+        }
+        return why;
+    }
+    BoxBad { code: why.code, why: joined(why.why.as_str(), "; its new disk is left"), may_pass: why.may_pass }
+}
+
+// ---- What the door and the box are told
+
+/// How to reach a home.
+pub fn access(records: &Records, c: &Config, home_id: &str) -> Result<HomeAccess, BoxBad> {
+    let it = settings(c)?;
+    volume_name(home_id)?;
+    let Some(port) = records.with(|r| r.home(home_id).map(|home| home.port)) else {
+        return Err(bad(BoxCode::BadInput, "no home record"));
+    };
+    let ssh = Door { host: it.public_host.as_str().to_string(), port, user: "tenant".to_string(), other: Vec::new() };
+    let mut http = None;
+    if let Some(web) = &it.web {
+        let mut url = "https://h".to_string();
+        url.push_str(home_id);
+        url.push('.');
+        url.push_str(web.domain.as_str());
+        http = Some(Web { url, port: 8080, is_static: false, other: Vec::new() });
+    }
+    Ok(HomeAccess { ssh, onion: None, http, other: Vec::new() })
+}
+
+/// Tells the box how far it is paid, in milliseconds since 1970. The box reads the file over and over, so it is replaced whole.
+#[unconfined]
+pub fn write_paid_through(c: &Config, home_id: &str, paid_through: u64) -> Result<(), BoxBad> {
+    let charter = below(disks::folder_of(settings(c)?.dir.as_str(), home_id)?.as_str(), "charter");
+    make_charter(charter.as_str())?;
+    let path = below(charter.as_str(), "paid-through");
+    let mut temporary = joined(path.as_str(), ".tmp-");
+    temporary.push_str(disks::moment().as_str());
+    let temporary = temporary.as_str();
+    let mut text = paid_through.to_string();
+    text.push('\n');
+    let failed = || local("can't write the paid time");
+    // The tenant's user has to be able to read it, so it has the usual mode.
+    let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(temporary) else { return Err(failed()); };
+    if file.write_all(text.as_bytes()).is_err() || fs::rename(temporary, path.as_str()).is_err() {
+        let _ = fs::remove_file(temporary);
+        return Err(failed());
+    }
+    Ok(())
+}

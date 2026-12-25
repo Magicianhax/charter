@@ -32,6 +32,36 @@ test('parseSshKeys refuses a base64 payload that is not an SSH key blob', () => 
   );
   assert.equal(parseSshKeys('ssh-rsa AAAAB3NzaC1yc2E='), 'Line 1 is not an SSH public key.', 'an RSA key with no mpints');
   assert.equal(
+    parseSshKeys('ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAQQD/AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQED'),
+    'Line 1 is not an SSH public key.',
+    'a 512-bit RSA modulus sshd would refuse',
+  );
+  assert.deepEqual(parseSshKeys(RSA), [RSA], 'a real 2048-bit RSA key still passes');
+  const field = (b: Uint8Array) => {
+    const h = new Uint8Array(4 + b.length);
+    new DataView(h.buffer).setUint32(0, b.length);
+    h.set(b, 4);
+    return h;
+  };
+  const rsa = (e: Uint8Array, n: Uint8Array) => {
+    const type = field(new TextEncoder().encode('ssh-rsa'));
+    const blob = new Uint8Array(type.length + 4 + e.length + 4 + n.length);
+    blob.set(type, 0);
+    blob.set(field(e), type.length);
+    blob.set(field(n), type.length + 4 + e.length);
+    let bin = '';
+    for (const x of blob) bin += String.fromCharCode(x);
+    return 'ssh-rsa ' + btoa(bin);
+  };
+  const n1024 = new Uint8Array(129);
+  n1024[1] = 0x80;
+  n1024[128] = 1;
+  const evenN = new Uint8Array(n1024);
+  evenN[128] = 0;
+  assert.equal(parseSshKeys(rsa(Uint8Array.of(1), n1024)), 'Line 1 is not an SSH public key.', 'an RSA exponent of 1');
+  assert.equal(parseSshKeys(rsa(Uint8Array.of(2), n1024)), 'Line 1 is not an SSH public key.', 'an even RSA exponent');
+  assert.equal(parseSshKeys(rsa(Uint8Array.of(1, 0, 1), evenN)), 'Line 1 is not an SSH public key.', 'an even 1024-bit RSA modulus');
+  assert.equal(
     parseSshKeys('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl='),
     'Line 1 is not an SSH public key.',
     'non-canonical base64',

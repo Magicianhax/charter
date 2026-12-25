@@ -1,0 +1,162 @@
+//! The host's link to its door: who the door is, and registering with it: src/host/door-link.ts. Both calls go to the Caddy on this
+//! machine (deploy/egress/Caddyfile), which takes them on over HTTPS to the door that its own settings name.
+//!
+//! No contract speaks of it. **The address is what the host lets in and takes payments from**, so nothing but a whole answer with 200 to 299 and an
+//! address in it changes it, and a failure leaves the last one.
+
+use crate::base::http::client::{To, call};
+use crate::base::json::{self, Json, get};
+use crate::base::signer::{Address, checksummed, parse_address};
+use crate::host::{Host, log};
+use crate::offer::add;
+
+/// The limit on one call, so that a door that does not answer holds up neither the start nor a retry.
+const TIME_MS: u64 = 20000;
+const LONGEST: usize = 65536;
+/// How often the address is read again.
+pub const READ_EVERY_MS: u64 = 600000;
+/// And how often while no address is known, since nobody is let in until then: a call to a way out that is not up yet fails at once. The TypeScript host waits 10 minutes.
+const ASK_EVERY_MS: u64 = 5000;
+/// Of the calls that fail while none is known, one in so many is written down: one a minute.
+const SAID_EACH: u64 = 12;
+/// A registration that the door did not take is tried again after this long.
+const RETRY_MS: u64 = 60000;
+/// How often the free places are compared with those that the door was told of.
+const FREE_EVERY_MS: u64 = 60000;
+
+/// The status and the JSON of an answer. JSON null if it is none.
+#[unconfined]
+fn ask(host: &Host, method: &str, path: &str, body: &[u8]) -> Option<(u16, Json)> {
+    let mut address = "127.0.0.1:".to_string();
+    address.push_str(host.c.egress_door_port.to_string().as_str());
+    let headers: &[(&str, &str)] = if body.len() > 0 {
+        &[("Accept", "application/json"), ("Content-Type", "application/json")]
+    } else {
+        &[("Accept", "application/json")]
+    };
+    let answer = call(To::Tcp(address.as_str()), address.as_str(), method, path, headers, body, TIME_MS, LONGEST).ok()?;
+    Some((answer.status, json::read(answer.body.as_slice()).unwrap_or(Json::Null)))
+}
+
+/// Asks the door who it is, and keeps what it says. That it says nothing of use goes in the log only if `is_said`.
+#[unconfined]
+pub fn door_address(host: &Host, is_said: bool) {
+    let known = host.door();
+    let said = ask(host, "GET", "/v1/door", b"");
+    let found = match &said {
+        Some((status, body)) if *status >= 200 && *status <= 299 => match get(body, "payer") {
+            Some(Json::Str(text)) => parse_address(text.as_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut line = "door ".to_string();
+    line.push_str(host.c.door_url.as_str());
+    match found {
+        Some(address) => {
+            if known == Some(address) {
+                return;
+            }
+            host.know_door(address);
+            line.push_str(" is ");
+            line.push_str(checksummed(&address).as_str());
+        }
+        None => {
+            if !is_said {
+                return;
+            }
+            match said {
+                Some((status, _)) => {
+                    line.push_str(" gave no payer address (status ");
+                    line.push_str(status.to_string().as_str());
+                    line.push_str("); keeping ");
+                }
+                None => line.push_str(" gave no answer; keeping "),
+            }
+            match known {
+                Some(address) => line.push_str(checksummed(&address).as_str()),
+                None => line.push_str("none"),
+            }
+        }
+    }
+    log(line.as_str());
+}
+
+/// Tells the door that this host is there. True only if it answered 202: it then reads the offer. The door takes one a host in an hour, so a 429 is an
+/// everyday answer.
+#[unconfined]
+pub fn register(host: &Host) -> bool {
+    let mut members: Vec<(String, Json)> = Vec::new();
+    add(&mut members, "url", Json::Str(host.c.host_url.clone()));
+    let mut body: Vec<u8> = Vec::new();
+    json::write(&Json::Obj(members), &mut body);
+    let mut line = "register with ".to_string();
+    line.push_str(host.c.door_url.as_str());
+    match ask(host, "POST", "/v1/hosts", body.as_slice()) {
+        Some((202, _)) => return true,
+        Some((status, _)) => {
+            line.push_str(" answered ");
+            line.push_str(status.to_string().as_str());
+        }
+        None => line.push_str(" gave no answer"),
+    }
+    line.push_str("; trying again in 60 s");
+    log(line.as_str());
+    false
+}
+
+/// What the link does next, and when.
+#[derive(Drop)]
+pub struct Link {
+    read_at: u64,
+    /// The calls for the door's address while none is known, the one at the start among them.
+    asked: u64,
+    /// None once the door has taken the registration, until the free places change.
+    register_at: Option<u64>,
+    look_at: u64,
+    free: Option<u64>,
+}
+
+/// How long until the door's address is read again.
+fn read_wait(host: &Host) -> u64 {
+    if host.door().is_none() && host.read_every > ASK_EVERY_MS { ASK_EVERY_MS } else { host.read_every }
+}
+
+impl Link {
+    /// Of a host that has just read the door's address and starts to serve.
+    pub fn new(host: &Host, now: u64) -> Link {
+        Link {
+            read_at: now.saturating_add(read_wait(host)),
+            asked: 1,
+            register_at: Some(now),
+            look_at: now.saturating_add(FREE_EVERY_MS),
+            free: host.free_homes(now),
+        }
+    }
+
+    /// Does what is due. It is called each second, by one thread.
+    #[unconfined]
+    pub fn every_second(&mut self, host: &Host) {
+        let Some(now) = crate::now() else { return; };
+        if now >= self.read_at {
+            door_address(host, host.door().is_some() || self.asked % SAID_EACH == 0);
+            self.asked = if host.door().is_some() { 0 } else { self.asked.saturating_add(1) };
+            self.read_at = crate::now().unwrap_or(now).saturating_add(read_wait(host));
+        }
+        if now >= self.look_at {
+            self.look_at = now.saturating_add(FREE_EVERY_MS);
+            host.look_at_room();
+            // A place that came or went is told at once, not at the door's next look at the offer.
+            let free = host.free_homes(now);
+            if free != self.free {
+                self.free = free;
+                self.register_at = Some(now);
+            }
+        }
+        if let Some(at) = self.register_at {
+            if now >= at {
+                self.register_at = if register(host) { None } else { Some(crate::now().unwrap_or(now).saturating_add(RETRY_MS)) };
+            }
+        }
+    }
+}

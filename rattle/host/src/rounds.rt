@@ -1,0 +1,1045 @@
+//! What the host does by itself: at its start, each second, and each hour. These are `reconcile`, `windowTick` and `homeSweep` of
+//! src/host/loop.ts. No contract speaks of them. The rules that they call have theirs (lease.rt, sleep.rt).
+//!
+//! One thread goes the rounds, and **it never waits for Docker**. What asks Docker has a thread of its own: the look at what an earlier host left, each lease that is
+//! not up, the boxes that should be gone, each home that wakes, each box that goes with a lease or a sleep, and the wait for a job to end. Whoever makes, starts or removes
+//! the box of a lease takes the lease first (`Host::take`), and whoever finds it taken leaves its box alone. **What was read before a lease was taken is read again after it.**
+//!
+//! **A paid home is never closed because Docker gave no answer, or because its disk is out of sight.** It is tried again until its paid time is over.
+
+use std::sync::{Arc, Mutex};
+use std::thread::{self, Builder};
+use std::time::Duration;
+
+use crate::boxes::{self, BoxBad, BoxCode, code_name, container_name};
+use crate::disks;
+use crate::docker::{self, DockerBad};
+use crate::homes;
+use crate::host::{Host, Needs, Pending, STOP_AGAIN_MS, about, about_home, log};
+use crate::kept::is_sweep_due;
+use crate::lease::{Access, CloseReason, Lease, State, due, fix_tick_price, has_no_price, is_home, is_live, on_home_restarted, on_job_exit, web_off, web_static};
+use crate::leasing::PART;
+use crate::records::Unsaved;
+use crate::shapes::{is_hex, reason_name};
+use crate::sleep::{Phase, asleep, awake_ms_left, box_left, holds_box, wake_due, window_ended, woke_up};
+use crate::slots::is_home_held;
+
+/// How long a lease may be `booting`.
+const BOOT_MS: u64 = 120000;
+/// How long the start waits for Docker, and how often it asks.
+const DOCKER_WAIT_MS: u64 = 120000;
+const DOCKER_POLL_MS: u64 = 2000;
+/// A wake that failed is tried again after this long, times the failures in a row, up to ten of them.
+const WAKE_AGAIN_MS: u64 = 60000;
+/// How long after a home could not be brought back it is tried again.
+const AGAIN_MS: u64 = 60000;
+/// How long the start waits for the homes of an earlier host to be up, before the host serves anyway.
+const BACK_WAIT_MS: u64 = 120000;
+/// The boxes that are removed at the same time at a start.
+const MOST_STOPS: usize = 16;
+/// The jobs whose end is waited for at once. Each is a thread and a connection to Docker.
+const MOST_WATCHES: usize = 32;
+/// How long one wait lasts, so that each has its turn when there are more. It is short with few jobs too, since more may come while it lasts.
+const WATCH_MS: u64 = 20000;
+/// How long a job is left alone after a wait for it failed.
+const WATCH_AGAIN_MS: u64 = 5000;
+
+/// The jobs whose end is waited for.
+#[derive(Drop)]
+struct Watch {
+    lease_id: String,
+    is_on: bool,
+    /// Not before this. The one that has waited longest goes first.
+    at: u64,
+}
+
+/// What the thread that goes the rounds keeps.
+#[derive(Drop)]
+pub struct Rounds {
+    watches: Arc<Mutex<Vec<Watch>>>,
+    /// Whether each of these threads is at work: the look at what an earlier host left, and the one for the boxes that should be gone.
+    is_judging: Arc<Mutex<bool>>,
+    is_clearing: Arc<Mutex<bool>>,
+    /// How many threads see to a lease that is not up.
+    mending: Arc<Mutex<usize>>,
+    /// When Docker is asked again, if it gave no answer at the start.
+    ask_at: u64,
+    /// What the log was last told of how the host is.
+    said: String,
+    say_at: u64,
+}
+
+impl Rounds {
+    pub fn new() -> Rounds {
+        let no = || Arc::new(Mutex::new(false));
+        Rounds { watches: Arc::new(Mutex::new(Vec::new())), is_judging: no(), is_clearing: no(), mending: Arc::new(Mutex::new(0)), ask_at: 0, said: String::new(), say_at: 0 }
+    }
+}
+
+// ---- At the start
+
+/// Waits for Docker, and sees to what an earlier host left. The error ends the program: Docker is there, and is of another version.
+///
+/// If Docker does not answer in 2 minutes no lease is judged, and the host serves. The rounds go on asking.
+#[unconfined]
+pub fn at_start(host: &Arc<Host>, rounds: &mut Rounds) -> Result<(), String> {
+    let price = host.c.tick_price;
+    let fixed: Result<(), Unsaved<()>> = host.records.change(|r| {
+        r.each_lease(has_no_price, |l| fix_tick_price(l, price));
+        Ok(())
+    });
+    if fixed.is_err() {
+        return Err("can't write the records in CHARTER_DATA_DIR".to_string());
+    }
+    let mut waited: u64 = 0;
+    loop {
+        match docker::ready(host.socket.as_str()) {
+            Ok(()) => break,
+            Err(DockerBad::Refused(why)) => return Err(why),
+            Err(_) => {}
+        }
+        if waited >= DOCKER_WAIT_MS {
+            log("Docker did not answer in 120 s: no lease is judged until it does");
+            return Ok(());
+        }
+        let _ = thread::try_sleep(Duration::from_millis(DOCKER_POLL_MS));
+        waited = waited.saturating_add(DOCKER_POLL_MS);
+    }
+    // In threads, so that a call that hangs does not hold up the host for ever.
+    let mut waited: u64 = 0;
+    while waited < BACK_WAIT_MS {
+        if host.is_ready() {
+            mend(host, rounds);
+            if *rounds.mending.lock() == 0 {
+                break;
+            }
+        } else {
+            judge_again(host, rounds);
+        }
+        let _ = thread::try_sleep(Duration::from_millis(50));
+        waited = waited.saturating_add(50);
+    }
+    Ok(())
+}
+
+/// Has a thread look at what an earlier host left, unless one does already, or did a moment ago.
+#[unconfined]
+fn judge_again(host: &Arc<Host>, rounds: &mut Rounds) {
+    let Some(now) = crate::now() else { return; };
+    if now < rounds.ask_at || *rounds.is_judging.lock() {
+        return;
+    }
+    rounds.ask_at = now.saturating_add(DOCKER_POLL_MS);
+    *rounds.is_judging.lock() = true;
+    let (host, flag) = (host.clone(), rounds.is_judging.clone());
+    let started = Builder::new().spawn(move || {
+        if docker::speaks(host.socket.as_str(), DOCKER_POLL_MS).is_ok() && docker::ready(host.socket.as_str()).is_ok() {
+            judge(&host);
+        }
+        *flag.lock() = false;
+    });
+    if started.is_err() {
+        *rounds.is_judging.lock() = false;
+        log("can't start a thread");
+    }
+}
+
+/// Looks at the box of each lease that an earlier host left. If Docker does not give the list of the boxes nothing is judged, and it is asked again.
+///
+/// **Every box that does not run any more, and every one whose lease is over, is removed here, before any home is brought back**, or is on the list of those that go. After
+/// a start of the machine such a box has a volume on a device that may go to another home, and Docker starts the boxes of homes by itself.
+#[unconfined]
+fn judge(host: &Arc<Host>) {
+    end_windows(host);
+    let mut gone = match over(host) {
+        Ok(it) => it,
+        Err(from) => {
+            log(boxes::no_boot("nothing is judged, since the boxes can't be listed", from).why.as_str());
+            return;
+        }
+    };
+    let Some(now) = crate::now() else { return; };
+    let mut dead: Vec<Pending> = Vec::new();
+    // The rounds see to what is left of a home that sleeps.
+    let up = host.records.with(|r| {
+        let mut up: Vec<Lease> = Vec::new();
+        for l in r.leases() {
+            if is_live(l) && !asleep(l) {
+                up.push(l.clone());
+            }
+        }
+        up
+    });
+    for l in up {
+        let Ok(name) = container_name(l.id.as_str()) else { continue; };
+        let pending = |needs: Needs, at: u64| Pending { lease_id: l.id.clone(), home_id: l.home_id.clone(), needs, at };
+        match docker::running(host.socket.as_str(), name.as_str()) {
+            Ok(true) => {
+                if !is_marked(host, l.id.as_str()) {
+                    host.put_pending(pending(Needs::Look, now.saturating_add(STOP_AGAIN_MS)));
+                }
+            }
+            Ok(false) | Err(DockerBad::Missing) => {
+                gone.push(l.id.clone());
+                dead.push(pending(Needs::Box, now));
+            }
+            Err(from) => {
+                about(l.id.as_str(), "left as it is: ", boxes::no_boot("look", from).why.as_str());
+                host.put_pending(pending(Needs::Look, now.saturating_add(STOP_AGAIN_MS)));
+            }
+        }
+    }
+    stop_all(host, gone);
+    // Before the host is ready, since from then on a tick is taken for all that is not on the list.
+    for mut it in dead {
+        if !is_restarted(host, it.lease_id.as_str()) {
+            it.needs = Needs::Close { reason: CloseReason::HostRestart, is_unpaid: false };
+        }
+        host.put_pending(it);
+    }
+    host.now_ready();
+}
+
+/// Removes the boxes of these leases, all at the same time: one that hangs takes 2 minutes, and with it all of them do.
+#[unconfined]
+fn stop_all(host: &Arc<Host>, ids: Vec<String>) {
+    let left = Arc::new(Mutex::new(ids));
+    let at_work: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let mut threads: usize = 0;
+    while threads < MOST_STOPS {
+        threads += 1;
+        one_more(&at_work);
+        let (host, left, mine) = (host.clone(), left.clone(), at_work.clone());
+        let started = Builder::new().spawn(move || {
+            stop_each(&host, &left);
+            one_less(&mine);
+        });
+        if started.is_err() {
+            one_less(&at_work);
+            break;
+        }
+    }
+    // What no thread has taken, if none could be had.
+    stop_each(host, &left);
+    while *at_work.lock() > 0 {
+        let _ = thread::try_sleep(Duration::from_millis(10));
+    }
+}
+
+#[unconfined]
+fn stop_each(host: &Host, left: &Mutex<Vec<String>>) {
+    loop {
+        let Some(id) = left.lock().pop() else { return; };
+        let _ = host.stop(id.as_str());
+    }
+}
+
+/// Writes down that a lease runs since now, if its box does and the record does not say since when: a host was killed right after it started the box. Without that its address
+/// is never given, it can't sleep, and the end of a job is not seen. False if it could not be saved.
+#[unconfined]
+fn is_marked(host: &Host, id: &str) -> bool {
+    let is_missing = |l: &Lease| matches!(l.state, State::Running) && !asleep(l) && l.started_at.is_none();
+    if !host.records.with(|r| r.lease(id).map(is_missing).unwrap_or(false)) {
+        return true;
+    }
+    let saved: Result<(), Unsaved<()>> = host.records.change(|r| {
+        let Some(l) = r.lease_mut(id) else { return Err(()); };
+        if !is_missing(l) {
+            return Err(());
+        }
+        l.started_at = crate::now();
+        Ok(())
+    });
+    match saved {
+        Ok(()) | Err(Unsaved::Declined(())) => true,
+        Err(Unsaved::Unwritten(_)) => {
+            about(id, "can't save that it runs", "");
+            false
+        }
+    }
+}
+
+/// Whether a lease whose box is gone is brought back: only a home whose first tick was paid.
+fn is_restarted(host: &Host, id: &str) -> bool {
+    host.records.with(|r| match r.lease(id) {
+        Some(l) => is_home(l) && matches!(l.state, State::Running),
+        None => false,
+    })
+}
+
+/// The leases on record that are over or asleep and have a box. The TypeScript host leaves these boxes. A box of no lease on record is named in the log,
+/// and is left: it may be another host's.
+#[unconfined]
+fn over(host: &Host) -> Result<Vec<String>, DockerBad> {
+    let mut out: Vec<String> = Vec::new();
+    for name in docker::boxes(host.socket.as_str())? {
+        let Some(id) = name.as_str().strip_prefix("charter-") else { continue; };
+        if !is_hex(id, 32) {
+            continue;
+        }
+        match host.records.with(|r| r.lease(id).map(|l| is_live(l) && !asleep(l))) {
+            Some(true) => {}
+            Some(false) => out.push(id.to_string()),
+            None => about(id, "there is a box, and no such lease on record: left", ""),
+        }
+    }
+    Ok(out)
+}
+
+/// Has a thread for each lease that is not up and is due for it. Their disks are attached one after another all the same: `ensure` takes turns.
+#[unconfined]
+fn mend(host: &Arc<Host>, rounds: &Rounds) {
+    let Some(now) = crate::now() else { return; };
+    for it in host.all_pending(now) {
+        if !host.take(it.lease_id.as_str()) {
+            continue;
+        }
+        one_more(&rounds.mending);
+        let (other, mending, of) = (host.clone(), rounds.mending.clone(), it.lease_id.clone());
+        let started = Builder::new().spawn(move || {
+            look_again(&other, of.as_str());
+            other.let_go(of.as_str());
+            one_less(&mending);
+        });
+        if started.is_err() {
+            host.let_go(it.lease_id.as_str());
+            one_less(&rounds.mending);
+            log("can't start a thread");
+            return;
+        }
+    }
+}
+
+fn one_more(count: &Mutex<usize>) {
+    let mut n = count.lock();
+    *n = n.saturating_add(1);
+}
+
+fn one_less(count: &Mutex<usize>) {
+    let mut n = count.lock();
+    *n = n.saturating_sub(1);
+}
+
+/// Sees to one lease that is not up, and that the caller has taken. It stays on the list until it is up, or is closed on record. Docker may take long over it, so what
+/// was put on the list of it meanwhile stays there, and is seen to next.
+#[unconfined]
+fn look_again(host: &Host, id: &str) {
+    // Whoever had it before may have seen to it.
+    let Some(it) = host.pending(id) else { return; };
+    match seen_to(host, id, it.needs) {
+        None => host.after_pending(&it, None),
+        Some(needs) => {
+            let wait = if matches!(needs, Needs::Box) { AGAIN_MS } else { STOP_AGAIN_MS };
+            let at = crate::now().unwrap_or(it.at).saturating_add(wait);
+            host.after_pending(&it, Some(Pending { lease_id: it.lease_id.clone(), home_id: it.home_id.clone(), needs, at }));
+        }
+    }
+}
+
+/// None once nothing is left to do, or what it needs next.
+#[unconfined]
+fn seen_to(host: &Host, id: &str, needs: Needs) -> Option<Needs> {
+    let Some(now) = crate::now() else { return Some(needs); };
+    // Nobody paid, so it is closed whether it sleeps or not. A lease that is over is left as it is.
+    if let Needs::Close { reason, is_unpaid: true } = needs {
+        return close_again(host, id, reason, true);
+    }
+    // It may have closed, or been put to sleep, and then the rounds have its box.
+    let is_due = host.records.with(|r| match r.lease(id) {
+        Some(l) if is_live(l) && !asleep(l) => Some(due(l, now).is_some()),
+        _ => None,
+    })?;
+    if let Needs::Close { reason, is_unpaid } = needs {
+        return close_again(host, id, reason, is_unpaid);
+    }
+    // The rounds close it. Until that is saved it stays on the list.
+    if is_due {
+        return Some(needs);
+    }
+    if matches!(needs, Needs::Look) {
+        let Ok(name) = container_name(id) else { return Some(needs); };
+        match docker::running(host.socket.as_str(), name.as_str()) {
+            Ok(true) => return if is_marked(host, id) { None } else { Some(needs) },
+            Ok(false) | Err(DockerBad::Missing) => {}
+            Err(_) => return Some(needs),
+        }
+        if !is_restarted(host, id) {
+            return close_again(host, id, CloseReason::HostRestart, false);
+        }
+    }
+    match bring_back(host, id) {
+        Ok(true) => None,
+        Ok(false) => Some(Needs::Look),
+        Err(why) => {
+            about(id, "its home is not brought back: ", why.why.as_str());
+            if why.may_pass || disks::missing_image(host.socket.as_str()).is_some() {
+                return Some(Needs::Box);
+            }
+            close_again(host, id, CloseReason::HostRestart, false)
+        }
+    }
+}
+
+/// Closes a lease that is not up, and removes its box once that is saved. If it can't be saved, that is what the lease needs next.
+#[unconfined]
+fn close_again(host: &Host, id: &str, reason: CloseReason, is_unpaid: bool) -> Option<Needs> {
+    let is_settled = host.close_and_stop(id, reason, |l: &mut Lease| {
+        if !is_live(l) || (asleep(l) && !is_unpaid) {
+            return false;
+        }
+        if is_unpaid {
+            l.paid_intervals = 0;
+            l.paid_through = None;
+        }
+        true
+    });
+    if is_settled { None } else { Some(Needs::Close { reason, is_unpaid }) }
+}
+
+/// Makes and starts the box of a paid home again. False if it runs, and that can't be saved.
+#[unconfined]
+fn bring_back(host: &Host, id: &str) -> Result<bool, BoxBad> {
+    let wants = |l: &Lease| matches!(l.state, State::Running) && !asleep(l);
+    host.remove_box(id)?;
+    if !host.make_box(id, wants)? {
+        return Ok(true);
+    }
+    // It reads this as it starts.
+    host.tell_paid(id);
+    start(host, id)?;
+    let saved: Result<(), Unsaved<()>> = host.records.change(|r| {
+        let Some(l) = r.lease_mut(id) else { return Err(()); };
+        if !matches!(l.state, State::Running) || asleep(l) {
+            return Err(());
+        }
+        on_home_restarted(l);
+        if l.started_at.is_none() {
+            l.started_at = crate::now();
+        }
+        Ok(())
+    });
+    match saved {
+        Ok(()) => about(id, "its home is back", ""),
+        // Nobody wants the box any more.
+        Err(Unsaved::Declined(())) => {
+            let _ = host.stop(id);
+        }
+        Err(Unsaved::Unwritten(_)) => {
+            about(id, "its home is back, but the records can't be written", "");
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Starts a box that was just made, and removes it if that fails.
+#[unconfined]
+fn start(host: &Host, id: &str) -> Result<(), BoxBad> {
+    let done = host.start_box(id);
+    if let Err(why) = &done {
+        host.remove_failed(id, why.may_pass);
+    }
+    done
+}
+
+// ---- Each second
+
+/// Closes the leases that are not paid or stuck, puts homes to sleep and wakes them, and minds the jobs. It does not wait for a wake.
+///
+/// Each lease is read again right before it is judged, and the write goes before the call to Docker.
+#[unconfined]
+pub fn every_second(host: &Arc<Host>, rounds: &mut Rounds) {
+    let Some(now) = crate::now() else { return; };
+    if !host.is_ready() {
+        judge_again(host, rounds);
+    }
+    end_windows(host);
+    if host.is_ready() {
+        mend(host, rounds);
+        clear_left(host, rounds, now);
+    }
+    let ids = host.records.with(|r| {
+        let mut out: Vec<String> = Vec::new();
+        for l in r.leases() {
+            if is_live(l) || box_left(l) {
+                out.push(l.id.clone());
+            }
+        }
+        out
+    });
+    for id in ids {
+        tend(host, id.as_str());
+    }
+    watch_jobs(host, rounds);
+    if host.is_ready() {
+        start_wakes(host);
+    }
+    let state = host.state();
+    if state != rounds.said || now >= rounds.say_at {
+        log(state.as_str());
+        rounds.said = state;
+        rounds.say_at = now.saturating_add(host.say_every);
+    }
+}
+
+/// Puts every home to sleep whose time awake has ended, before anything judges its paid time.
+#[unconfined]
+fn end_windows(host: &Host) {
+    let Some(now) = crate::now() else { return; };
+    let is_ended = |l: &Lease| is_home(l) && l.started_at.is_some() && window_ended(&mut l.clone(), now);
+    if !host.records.with(|r| r.leases().iter().any(is_ended)) {
+        return;
+    }
+    let done: Result<(), Unsaved<()>> = host.records.change(|r| {
+        r.each_lease(is_ended, |l| {
+            let _ = window_ended(l, now);
+        });
+        Ok(())
+    });
+    if done.is_err() {
+        log("can't save that homes fall asleep");
+    }
+}
+
+/// Tries again to remove the boxes that should be gone, one after another, in a thread.
+#[unconfined]
+fn clear_left(host: &Arc<Host>, rounds: &Rounds, now: u64) {
+    let due = host.left_boxes(now);
+    if due.len() == 0 || *rounds.is_clearing.lock() {
+        return;
+    }
+    *rounds.is_clearing.lock() = true;
+    let (host, flag) = (host.clone(), rounds.is_clearing.clone());
+    let started = Builder::new().spawn(move || {
+        for it in due {
+            let id = it.lease_id.as_str();
+            if !host.take(id) {
+                continue;
+            }
+            // The one before it may have taken minutes. Meanwhile this lease may have got a new box, which took the old one off the list.
+            if host.is_left(id, now) {
+                let _ = host.stop(id);
+            }
+            host.let_go(id);
+        }
+        *flag.lock() = false;
+    });
+    if started.is_err() {
+        *rounds.is_clearing.lock() = false;
+        log("can't start a thread");
+    }
+}
+
+/// What a thread does with the box of a lease that it has taken.
+#[derive(Drop)]
+enum Work {
+    /// The lease is closed: its box goes, and then its home if nobody paid.
+    Closed(Lease),
+    /// Its home falls asleep.
+    Sleep,
+    /// Its home was waking when it closed.
+    AfterWake,
+}
+
+fn is_stopping(l: &Lease) -> bool {
+    match &l.sleep {
+        Some(it) => matches!(it.phase, Phase::Stopping),
+        None => false,
+    }
+}
+
+/// Has a thread do this. The caller has taken the lease, and the thread lets it go. If there is no thread, the next round finds it as it was, and the box of a lease that is
+/// closed on the list of those that go.
+#[unconfined]
+fn at_box(host: &Arc<Host>, id: &str, work: Work) {
+    if let Work::Closed(_) = &work {
+        host.leave(id, STOP_AGAIN_MS);
+    }
+    let (other, of) = (host.clone(), id.to_string());
+    let started = Builder::new().spawn(move || {
+        let id = of.as_str();
+        match work {
+            Work::Closed(lease) => other.clear_closed(&lease),
+            // Read again, now that the lease is taken: it may have been woken since.
+            Work::Sleep => {
+                if other.records.with(|r| r.lease(id).map(is_stopping).unwrap_or(false)) {
+                    turn_sleep(&other, id, false, if other.stop(id) { Turn::Asleep } else { Turn::Again });
+                }
+            }
+            Work::AfterWake => {
+                if other.records.with(|r| r.lease(id).map(box_left).unwrap_or(false)) {
+                    clear_after_wake(&other, id);
+                }
+            }
+        }
+        other.let_go(id);
+    });
+    if started.is_err() {
+        host.let_go(id);
+        log("can't start a thread");
+    }
+}
+
+/// Closes a lease, and has a thread remove its box. If somebody is at its box now, it goes right after that: they may have looked at the lease before it was over.
+#[unconfined]
+fn close<F: FnOnce(&mut Lease) -> bool + Unconditional + Drop>(host: &Arc<Host>, id: &str, reason: CloseReason, judge: F) {
+    let is_mine = host.take(id);
+    match host.close(id, reason, judge) {
+        Ok(closed) => {
+            about(id, "closed: ", reason_name(reason));
+            if is_mine {
+                at_box(host, id, Work::Closed(closed));
+            } else {
+                host.leave(id, STOP_AGAIN_MS);
+            }
+        }
+        Err(_) => {
+            if is_mine {
+                host.let_go(id);
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn tend(host: &Arc<Host>, id: &str) {
+    let (Some(l), Some(now)) = (host.records.with(|r| r.lease(id).cloned()), crate::now()) else { return; };
+    if box_left(&l) {
+        let retry_at = match &l.sleep {
+            Some(it) => it.retry_at.unwrap_or(0),
+            None => 0,
+        };
+        // Only once its box is gone may the home have another lease.
+        if retry_at <= now && host.take(id) {
+            at_box(host, id, Work::AfterWake);
+        }
+        return;
+    }
+    if matches!(l.state, State::Booting) {
+        if now > l.created_at.saturating_add(BOOT_MS) {
+            close(host, id, CloseReason::BootFailed, |l: &mut Lease| matches!(l.state, State::Booting));
+        }
+        return;
+    }
+    if due(&l, now).is_some() {
+        let still = |l: &mut Lease| match crate::now() {
+            Some(now) => due(l, now).is_some(),
+            None => false,
+        };
+        close(host, id, CloseReason::MissedTick, still);
+        return;
+    }
+    if is_home(&l) && matches!(l.state, State::Running) && l.started_at.is_some() && !tend_sleep(host, &l, now) {
+        tend_access(host, &l);
+    }
+}
+
+/// What becomes of a home's sleep.
+#[derive(Clone, Copy)]
+enum Turn {
+    /// Its box may be there, and has to go.
+    Stopping,
+    /// Its box is gone.
+    Asleep,
+    /// Its box could not be removed.
+    Again,
+    /// It could not be woken, for the reason with this code.
+    Failed(&'static str),
+}
+
+/// Changes the sleep of a lease that is still live, and still stopping or waking, as `was_waking` says.
+#[unconfined]
+fn turn_sleep(host: &Host, id: &str, was_waking: bool, turn: Turn) {
+    let now = crate::now().unwrap_or(0);
+    let _: Result<(), Unsaved<()>> = host.records.change(|r| {
+        let Some(l) = r.lease_mut(id) else { return Err(()); };
+        let is_over = !is_live(l);
+        let Some(it) = &mut l.sleep else { return Err(()); };
+        let is_as_it_was = match it.phase {
+            Phase::Waking => was_waking,
+            Phase::Stopping => !was_waking,
+            _ => false,
+        };
+        if is_over || !is_as_it_was {
+            return Err(());
+        }
+        match turn {
+            Turn::Stopping => it.phase = Phase::Stopping,
+            Turn::Asleep => {
+                it.phase = Phase::Asleep;
+                let failures = it.failures.unwrap_or(0);
+                it.retry_at = if failures > 0 {
+                    Some(now.saturating_add(WAKE_AGAIN_MS.saturating_mul(if failures > 10 { 10 } else { failures })))
+                } else {
+                    None
+                };
+            }
+            Turn::Again => it.retry_at = Some(now.saturating_add(STOP_AGAIN_MS)),
+            Turn::Failed(code) => {
+                it.phase = Phase::Stopping;
+                it.failures = Some(it.failures.unwrap_or(0).saturating_add(1));
+                it.wake_error = Some(code.to_string());
+            }
+        }
+        Ok(())
+    });
+}
+
+/// One step of a home's sleep. True if its box is not up, so that there is nothing else to tend.
+#[unconfined]
+fn tend_sleep(host: &Arc<Host>, l: &Lease, now: u64) -> bool {
+    let id = l.id.as_str();
+    let Some(it) = &l.sleep else { return false; };
+    if matches!(it.phase, Phase::Awake) {
+        return false;
+    }
+    if host.is_taken(id) {
+        return true;
+    }
+    // Nobody here wakes it: the host stopped in the middle of that. Its box may be up, and was never billed.
+    if matches!(it.phase, Phase::Waking) {
+        turn_sleep(host, id, true, Turn::Stopping);
+    }
+    if !matches!(it.phase, Phase::Stopping) || it.retry_at.unwrap_or(0) > now {
+        return true;
+    }
+    if host.take(id) {
+        at_box(host, id, Work::Sleep);
+    }
+    true
+}
+
+/// Removes the box of a lease that closed while its home was waking.
+#[unconfined]
+fn clear_after_wake(host: &Host, id: &str) {
+    let is_gone = host.stop(id);
+    let again = crate::now().unwrap_or(0).saturating_add(STOP_AGAIN_MS);
+    let saved: Result<(), Unsaved<()>> = host.records.change(|r| {
+        let Some(l) = r.lease_mut(id) else { return Err(()); };
+        if is_gone {
+            l.sleep = None;
+        } else if let Some(it) = &mut l.sleep {
+            it.retry_at = Some(again);
+        }
+        Ok(())
+    });
+    if saved.is_err() {
+        about(id, "can't save that its box is gone", "");
+    }
+}
+
+/// Writes down where a running home is reached, if the record does not say.
+#[unconfined]
+fn tend_access(host: &Host, l: &Lease) {
+    if matches!(l.access, Access::At(_)) {
+        return;
+    }
+    let (id, Some(home_id)) = (l.id.as_str(), &l.home_id) else { return; };
+    let Ok(found) = homes::access(&host.records, &host.c, home_id.as_str()) else { return; };
+    let _: Result<(), Unsaved<()>> = host.records.change(|r| {
+        let Some(l) = r.lease_mut(id) else { return Err(()); };
+        if !matches!(l.state, State::Running) || matches!(l.access, Access::At(_)) {
+            return Err(());
+        }
+        let mut found = found;
+        if web_off(l) {
+            found.http = None;
+        } else if web_static(l) {
+            if let Some(web) = &mut found.http {
+                web.is_static = true;
+            }
+        }
+        l.access = Access::At(found);
+        Ok(())
+    });
+}
+
+// ---- Waking
+
+/// Starts every wake that is due and has a free place, the earliest first. **The place is counted and taken in one change of the records.**
+#[unconfined]
+fn start_wakes(host: &Arc<Host>) {
+    loop {
+        let Some(now) = crate::now() else { return; };
+        let (most, most_homes) = (host.c.max_leases, host.max_homes());
+        let claimed: Result<String, Unsaved<()>> = host.records.change(|r| {
+            let mut held: u64 = 0;
+            let mut held_homes: u64 = 0;
+            let mut first: Option<(u64, String)> = None;
+            for l in r.leases() {
+                if !is_live(l) {
+                    continue;
+                }
+                if holds_box(l) {
+                    held = held.saturating_add(1);
+                    if is_home(l) {
+                        held_homes = held_homes.saturating_add(1);
+                    }
+                } else if wake_due(l, now) && !host.is_taken(l.id.as_str()) {
+                    let at = match &l.sleep {
+                        Some(it) => it.schedule.wake_at.unwrap_or(0),
+                        None => 0,
+                    };
+                    let is_earlier = match &first {
+                        Some((old, _)) => at < *old,
+                        None => true,
+                    };
+                    if is_earlier {
+                        first = Some((at, l.id.clone()));
+                    }
+                }
+            }
+            if held >= most || held_homes >= most_homes {
+                return Err(());
+            }
+            let Some((_, id)) = first else { return Err(()); };
+            let Some(l) = r.lease_mut(id.as_str()) else { return Err(()); };
+            let Some(it) = &mut l.sleep else { return Err(()); };
+            it.phase = Phase::Waking;
+            it.retry_at = None;
+            Ok(id)
+        });
+        let id = match claimed {
+            Ok(id) => id,
+            Err(Unsaved::Declined(())) => return,
+            Err(Unsaved::Unwritten(_)) => {
+                log("can't save that a home wakes");
+                return;
+            }
+        };
+        // Only now, since a change that can't be saved did not happen. If another thread was quicker, the next round finds it waking with nobody at it.
+        if !host.take(id.as_str()) {
+            return;
+        }
+        let (other, wakes) = (host.clone(), id.clone());
+        let started = Builder::new().spawn(move || {
+            wake(&other, wakes.as_str());
+            other.let_go(wakes.as_str());
+        });
+        if started.is_err() {
+            // The next round finds it waking with nobody at it.
+            host.let_go(id.as_str());
+            log("can't start a thread");
+            return;
+        }
+    }
+}
+
+/// Makes and starts the box of a home that is waking. Only once it has started does the lease run at the full rate.
+#[unconfined]
+fn wake(host: &Host, id: &str) {
+    match try_to_wake(host, id) {
+        // If the lease is over, it stays `waking`, and the rounds remove the box.
+        Ok(()) => {}
+        Err(why) => {
+            about(id, "a wake failed, and is not billed: ", why.why.as_str());
+            let code = match why.code {
+                BoxCode::DiskMissing => code_name(BoxCode::NoBoot),
+                code => code_name(code),
+            };
+            // `stopping` again: whatever was made is removed before the next try.
+            turn_sleep(host, id, true, Turn::Failed(code));
+        }
+    }
+}
+
+#[unconfined]
+fn try_to_wake(host: &Host, id: &str) -> Result<(), BoxBad> {
+    let wants = |l: &Lease| {
+        is_live(l) && match &l.sleep {
+            Some(it) => matches!(it.phase, Phase::Waking),
+            None => false,
+        }
+    };
+    host.remove_box(id)?;
+    if !host.make_box(id, wants)? {
+        return Ok(());
+    }
+    // The box reads this as it starts: the time awake, not the stretched one.
+    let left = host.records.with(|r| match r.lease(id) {
+        Some(l) if wants(l) => {
+            let now = crate::now().unwrap_or(0);
+            l.home_id.clone().map(|home_id| (home_id, now.saturating_add(awake_ms_left(l, now))))
+        }
+        _ => None,
+    });
+    let Some((home_id, through)) = left else { return Ok(()); };
+    host.tell(home_id.as_str(), through);
+    start(host, id)?;
+    let saved: Result<(), Unsaved<()>> = host.records.change(|r| {
+        let (Some(l), Some(now)) = (r.lease_mut(id), crate::now()) else { return Err(()); };
+        if !wants(l) {
+            return Err(());
+        }
+        woke_up(l, now);
+        Ok(())
+    });
+    match saved {
+        Ok(()) => {
+            // It may have been put to sleep while it was not up.
+            host.is_up(id);
+            host.tell_paid(id);
+            Ok(())
+        }
+        Err(Unsaved::Declined(())) => Ok(()),
+        Err(Unsaved::Unwritten(_)) => Err(boxes::local("can't save that it is awake")),
+    }
+}
+
+// ---- Jobs
+
+/// Has a thread wait for the end of each job that runs, `MOST_WATCHES` at once at most.
+///
+/// Only a box that was started is waited for: one that was only made has no end.
+#[unconfined]
+fn watch_jobs(host: &Arc<Host>, rounds: &Rounds) {
+    let Some(now) = crate::now() else { return; };
+    let running = host.records.with(|r| {
+        let mut out: Vec<String> = Vec::new();
+        for l in r.leases() {
+            if !is_home(l) && matches!(l.state, State::Running) && l.started_at.is_some() {
+                out.push(l.id.clone());
+            }
+        }
+        out
+    });
+    let mut next: Vec<String> = Vec::new();
+    {
+        let mut watches = rounds.watches.lock();
+        let mut rest: Vec<Watch> = Vec::new();
+        for it in std::mem::replace(&mut *watches, Vec::new()) {
+            if it.is_on || running.as_slice().contains(&it.lease_id) {
+                rest.push(it);
+            }
+        }
+        for id in running {
+            if !rest.as_slice().iter().any(|it| it.lease_id.as_str() == id.as_str()) {
+                rest.push(Watch { lease_id: id, is_on: false, at: now });
+            }
+        }
+        let mut on: usize = 0;
+        for it in rest.as_slice() {
+            if it.is_on {
+                on = on.saturating_add(1);
+            }
+        }
+        while on < MOST_WATCHES {
+            let mut first: Option<&mut Watch> = None;
+            for it in rest.as_mut_slice() {
+                if it.is_on || it.at > now {
+                    continue;
+                }
+                let is_earlier = match &first {
+                    Some(old) => it.at < old.at,
+                    None => true,
+                };
+                if is_earlier {
+                    first = Some(it);
+                }
+            }
+            let Some(it) = first else { break; };
+            it.is_on = true;
+            next.push(it.lease_id.clone());
+            on = on.saturating_add(1);
+        }
+        *watches = rest;
+    }
+    for id in next {
+        let (host, watches, of) = (host.clone(), rounds.watches.clone(), id.clone());
+        let started = Builder::new().spawn(move || {
+            let wait = watch(&host, of.as_str());
+            rest_watch(&watches, of.as_str(), wait);
+        });
+        if started.is_err() {
+            rest_watch(&rounds.watches, id.as_str(), WATCH_AGAIN_MS);
+        }
+    }
+}
+
+/// Lets a job be waited for again, after `wait` milliseconds.
+#[unconfined]
+fn rest_watch(watches: &Mutex<Vec<Watch>>, id: &str, wait: u64) {
+    let at = crate::now().unwrap_or(0).saturating_add(wait);
+    for it in watches.lock().as_mut_slice() {
+        if it.lease_id.as_str() == id {
+            it.is_on = false;
+            it.at = at;
+        }
+    }
+}
+
+/// Waits once for a job to end, and writes it down. How long to leave the job alone after it.
+#[unconfined]
+fn watch(host: &Host, id: &str) -> u64 {
+    let Ok(name) = container_name(id) else { return WATCH_AGAIN_MS; };
+    let code = match docker::wait(host.socket.as_str(), name.as_str(), WATCH_MS) {
+        Ok(Some(code)) => code,
+        Ok(None) => return 0,
+        // That says nothing of the job.
+        Err(from) => {
+            about(id, "can't wait for its end: ", boxes::no_boot("wait", from).why.as_str());
+            return WATCH_AGAIN_MS;
+        }
+    };
+    let parts = if code == 0 { parts_of(host, id) } else { 0 };
+    let saved: Result<(), Unsaved<()>> = host.records.change(|r| {
+        let Some(l) = r.lease_mut(id) else { return Err(()); };
+        if !matches!(l.state, State::Running) {
+            return Err(());
+        }
+        on_job_exit(l, parts);
+        Ok(())
+    });
+    if matches!(saved, Err(Unsaved::Unwritten(_))) {
+        about(id, "can't save that its job is done", "");
+        return WATCH_AGAIN_MS;
+    }
+    // What it gave is in a folder of the host.
+    let _ = host.stop(id);
+    0
+}
+
+/// How many parts the output of a job has. One that can't be read has none, and the job is done all the same.
+#[unconfined]
+fn parts_of(host: &Host, id: &str) -> u64 {
+    match boxes::output(host.c.data_dir.as_str(), id) {
+        Ok(bytes) => (bytes.len() as u64).div_ceil(PART),
+        Err(why) => {
+            about(id, "its output can't be read: ", why.why.as_str());
+            0
+        }
+    }
+}
+
+// ---- Each hour
+
+/// Removes the homes whose time to be kept is over, and those that nobody ever paid for.
+#[unconfined]
+pub fn sweep_homes(host: &Host) {
+    let Some(now) = crate::now() else { return; };
+    let is_due = |home: &crate::kept::HomeRecord, r: &crate::records::Contents| {
+        let id = home.home_id.as_str();
+        is_sweep_due(home, is_home_held(r.leases(), id, None), crate::now().unwrap_or(0))
+    };
+    let due = host.records.with(|r| {
+        let mut out: Vec<String> = Vec::new();
+        for home in r.homes() {
+            if is_sweep_due(home, is_home_held(r.leases(), home.home_id.as_str(), None), now) {
+                out.push(home.home_id.clone());
+            }
+        }
+        out
+    });
+    for id in due {
+        let id = id.as_str();
+        let may_go = |r: &crate::records::Contents| match r.home(id) {
+            Some(home) => is_due(home, r),
+            None => false,
+        };
+        match host.homes.remove(host.socket.as_str(), &host.records, &host.c, id, may_go) {
+            Ok(true) => about_home(id, "removed", ""),
+            Ok(false) => {}
+            Err(why) => about_home(id, "not removed: ", why.why.as_str()),
+        }
+    }
+}

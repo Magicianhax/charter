@@ -1,0 +1,604 @@
+//! The records of leases and homes as JSON, with the names that src/types.ts and src/host/homes.ts have for their members, so that
+//! either host reads what the other wrote.
+//!
+//! Reading refuses a record that says something else than these types do, and says where. Writing refuses a number over 2^53 - 1,
+//! which JavaScript would round.
+
+use crate::base::json::{self, Json};
+use crate::config::LARGEST;
+use crate::kept::HomeRecord;
+use crate::lease::{Access, CloseReason, Door, HomeAccess, Job, Lease, State, Web};
+use crate::offer::{add, text};
+use crate::sleep::{MAX_EVERY_MINUTES, Phase, Repeat, Schedule, Sleep};
+
+type Members = Vec<(String, Json)>;
+
+/// What a file is a list of.
+pub trait Record {
+    /// `Err` is the name of the member that is not what it has to be.
+    fn read(v: Json) -> Result<Self, String>;
+
+    /// None if a number is over 2^53 - 1.
+    fn json(&self) -> Option<Json>;
+
+    fn id(&self) -> &str;
+}
+
+impl Record for Lease {
+    fn read(v: Json) -> Result<Lease, String> {
+        read_lease(v)
+    }
+
+    fn json(&self) -> Option<Json> {
+        lease_json(self)
+    }
+
+    fn id(&self) -> &str {
+        self.id.as_str()
+    }
+}
+
+impl Record for HomeRecord {
+    fn read(v: Json) -> Result<HomeRecord, String> {
+        read_home(v)
+    }
+
+    fn json(&self) -> Option<Json> {
+        home_json(self)
+    }
+
+    fn id(&self) -> &str {
+        self.home_id.as_str()
+    }
+}
+
+const STATES: [(&str, State); 5] = [
+    ("booting", State::Booting),
+    ("awaiting_first_tick", State::AwaitingFirstTick),
+    ("running", State::Running),
+    ("done", State::Done),
+    ("closed", State::Closed),
+];
+
+const REASONS: [(&str, CloseReason); 6] = [
+    ("boot_failed", CloseReason::BootFailed),
+    ("missed_tick", CloseReason::MissedTick),
+    ("max_intervals", CloseReason::MaxIntervals),
+    ("host_restart", CloseReason::HostRestart),
+    ("busy", CloseReason::Busy),
+    ("home_in_use", CloseReason::HomeInUse),
+];
+
+const PHASES: [(&str, Phase); 4] =
+    [("stopping", Phase::Stopping), ("asleep", Phase::Asleep), ("waking", Phase::Waking), ("awake", Phase::Awake)];
+
+/// As records and answers have it.
+pub fn state_name(state: State) -> &'static str {
+    match state {
+        State::Booting => "booting",
+        State::AwaitingFirstTick => "awaiting_first_tick",
+        State::Running => "running",
+        State::Done => "done",
+        State::Closed => "closed",
+    }
+}
+
+pub fn reason_name(reason: CloseReason) -> &'static str {
+    match reason {
+        CloseReason::BootFailed => "boot_failed",
+        CloseReason::MissedTick => "missed_tick",
+        CloseReason::MaxIntervals => "max_intervals",
+        CloseReason::HostRestart => "host_restart",
+        CloseReason::Busy => "busy",
+        CloseReason::HomeInUse => "home_in_use",
+    }
+}
+
+fn phase_name(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Stopping => "stopping",
+        Phase::Asleep => "asleep",
+        Phase::Waking => "waking",
+        Phase::Awake => "awake",
+    }
+}
+
+// ---- Copies
+
+impl Clone for Json {
+    fn clone(&self) -> Json {
+        copy(self)
+    }
+}
+
+fn copy(v: &Json) -> Json {
+    match v {
+        Json::Null => Json::Null,
+        Json::Bool(it) => Json::Bool(*it),
+        Json::Int(n) => Json::Int(*n),
+        Json::Raw(it) => Json::Raw(it.as_str().to_string()),
+        Json::Str(it) => Json::Str(it.as_str().to_string()),
+        Json::Arr(items) => {
+            let mut out: Vec<Json> = Vec::new();
+            for item in items.as_slice() {
+                out.push(copy(item));
+            }
+            Json::Arr(out)
+        }
+        Json::Obj(members) => {
+            let mut out: Members = Vec::new();
+            for (name, item) in members.as_slice() {
+                out.push((name.as_str().to_string(), copy(item)));
+            }
+            Json::Obj(out)
+        }
+    }
+}
+
+// ---- The text of a file
+
+/// The text with U+FFFD for each `\u` escape that is half of a surrogate pair, alone, which `json::read` refuses. The host in
+/// TypeScript writes them, if a job has them. It gives docker the job as UTF-8, where each is U+FFFD, so that is what the box got.
+///
+/// A backslash stands only in a string, or the text is not JSON, and then it is not JSON after this either. What this gives is never
+/// longer than the text.
+pub fn whole_pairs(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = text;
+    while let Some((first, after)) = json::next(rest) {
+        if first != b'\\' {
+            out.push(first);
+            rest = after;
+            continue;
+        }
+        let length = match unit(rest) {
+            // Another escape, of two bytes: what follows a backslash that is escaped is plain.
+            None => 2,
+            Some(high) if is_high(high) => match unit(tail(rest, 6)) {
+                Some(low) if is_low(low) => 12,
+                _ => 0,
+            },
+            Some(low) if is_low(low) => 0,
+            Some(_) => 6,
+        };
+        if length == 0 {
+            out.extend_from_slice(b"\xef\xbf\xbd");
+            rest = tail(rest, 6);
+        } else {
+            out.extend_from_slice(head(rest, length));
+            rest = tail(rest, length);
+        }
+    }
+    out
+}
+
+/// The number of the `\u` escape that the text starts with.
+fn unit(text: &[u8]) -> Option<u32> {
+    let [b'\\', b'u', a, b, c, d, ..] = text else { return None; };
+    let mut n: u32 = 0;
+    for byte in [*a, *b, *c, *d] {
+        let digit = match byte {
+            b'0'..=b'9' => byte.saturating_sub(b'0'),
+            b'a'..=b'f' => byte.saturating_sub(b'a').saturating_add(10),
+            b'A'..=b'F' => byte.saturating_sub(b'A').saturating_add(10),
+            _ => return None,
+        };
+        n = n.saturating_mul(16).saturating_add(digit as u32);
+    }
+    Some(n)
+}
+
+fn is_high(n: u32) -> bool {
+    n >= 0xd800 && n <= 0xdbff
+}
+
+fn is_low(n: u32) -> bool {
+    n >= 0xdc00 && n <= 0xdfff
+}
+
+/// The first `count` bytes, or all if there are fewer.
+fn head(text: &[u8], count: usize) -> &[u8] {
+    if count < text.len() { text.split_at(count).0 } else { text }
+}
+
+/// What follows them.
+fn tail(text: &[u8], count: usize) -> &[u8] {
+    if count < text.len() { text.split_at(count).1 } else { text.split_at(text.len()).1 }
+}
+
+// ---- Reading
+//
+// `Err` is the name of the member that is not what it has to be.
+
+pub fn read_lease(v: Json) -> Result<Lease, String> {
+    let mut from = object(v, "it")?;
+    let id = needed(string(&mut from, "id")?, "id")?;
+    if !is_hex(id.as_str(), 32) {
+        return Err("id".to_string());
+    }
+    let home_id = string(&mut from, "homeId")?;
+    if let Some(id) = &home_id {
+        if !is_hex(id.as_str(), 16) {
+            return Err("homeId".to_string());
+        }
+    }
+    let closed_reason = match string(&mut from, "closedReason")? {
+        Some(name) => Some(needed(named(&REASONS, name.as_str()), "closedReason")?),
+        None => None,
+    };
+    let state = needed(string(&mut from, "state")?, "state")?;
+    Ok(Lease {
+        id,
+        offer_id: needed(string(&mut from, "offerId")?, "offerId")?,
+        job: read_job(needed(take(&mut from, "job"), "job")?)?,
+        state: needed(named(&STATES, state.as_str()), "state")?,
+        created_at: needed(count(&mut from, "createdAt")?, "createdAt")?,
+        booted_at: count(&mut from, "bootedAt")?,
+        started_at: count(&mut from, "startedAt")?,
+        paid_intervals: needed(count(&mut from, "paidIntervals")?, "paidIntervals")?,
+        paid_through: count(&mut from, "paidThrough")?,
+        tick_price: string(&mut from, "tickPrice")?,
+        closed_reason,
+        output_parts: count(&mut from, "outputParts")?,
+        home_id,
+        restarts: count(&mut from, "restarts")?,
+        access: match take(&mut from, "access") {
+            None => Access::Unsaid,
+            Some(Json::Null) => Access::Unknown,
+            Some(v) => Access::At(read_access(v)?),
+        },
+        sleep: match take(&mut from, "sleep") {
+            None => None,
+            Some(v) => Some(read_sleep(v)?),
+        },
+        other: from,
+    })
+}
+
+fn read_job(v: Json) -> Result<Job, String> {
+    let mut from = object(v, "job")?;
+    let image = needed(string(&mut from, "image")?, "image")?;
+    let mut args: Vec<(String, String)> = Vec::new();
+    for (name, value) in object(needed(take(&mut from, "args"), "args")?, "args")? {
+        let Json::Str(value) = value else { return Err("args".to_string()); };
+        args.push((name, value));
+    }
+    Ok(Job { image, args, other: from })
+}
+
+fn read_access(v: Json) -> Result<HomeAccess, String> {
+    let mut from = object(v, "access")?;
+    Ok(HomeAccess {
+        ssh: read_door(needed(take(&mut from, "ssh"), "ssh")?, "ssh")?,
+        onion: match take(&mut from, "onion") {
+            None => None,
+            Some(v) => Some(read_door(v, "onion")?),
+        },
+        http: match take(&mut from, "http") {
+            None => None,
+            Some(v) => {
+                let mut from = object(v, "http")?;
+                Some(Web {
+                    url: needed(string(&mut from, "url")?, "url")?,
+                    port: port(&mut from)?,
+                    is_static: is_true(&mut from, "static")?,
+                    other: from,
+                })
+            }
+        },
+        other: from,
+    })
+}
+
+fn read_door(v: Json, name: &str) -> Result<Door, String> {
+    let mut from = object(v, name)?;
+    Ok(Door {
+        host: needed(string(&mut from, "host")?, "host")?,
+        port: port(&mut from)?,
+        user: needed(string(&mut from, "user")?, "user")?,
+        other: from,
+    })
+}
+
+fn read_sleep(v: Json) -> Result<Sleep, String> {
+    let mut from = object(v, "sleep")?;
+    let phase = needed(string(&mut from, "phase")?, "phase")?;
+    let hours_per_paid_hour = needed(count(&mut from, "hoursPerPaidHour")?, "hoursPerPaidHour")?;
+    if hours_per_paid_hour == 0 {
+        return Err("hoursPerPaidHour".to_string());
+    }
+    let repeat = match (count(&mut from, "everyMinutes")?, count(&mut from, "awakeMinutes")?) {
+        (None, None) => None,
+        (Some(every_minutes), Some(awake_minutes)) => {
+            if every_minutes == 0 || every_minutes > MAX_EVERY_MINUTES {
+                return Err("everyMinutes".to_string());
+            }
+            if awake_minutes > MAX_EVERY_MINUTES {
+                return Err("awakeMinutes".to_string());
+            }
+            Some(Repeat { every_minutes, awake_minutes })
+        }
+        (None, _) => return Err("everyMinutes".to_string()),
+        _ => return Err("awakeMinutes".to_string()),
+    };
+    Ok(Sleep {
+        phase: needed(named(&PHASES, phase.as_str()), "phase")?,
+        hours_per_paid_hour,
+        schedule: Schedule { wake_at: count(&mut from, "wakeAt")?, repeat },
+        sleep_at: count(&mut from, "sleepAt")?,
+        retry_at: count(&mut from, "retryAt")?,
+        failures: count(&mut from, "failures")?,
+        wake_error: string(&mut from, "wakeError")?,
+        other: from,
+    })
+}
+
+pub fn read_home(v: Json) -> Result<HomeRecord, String> {
+    let mut from = object(v, "it")?;
+    let home_id = needed(string(&mut from, "homeId")?, "homeId")?;
+    if !is_hex(home_id.as_str(), 16) {
+        return Err("homeId".to_string());
+    }
+    let is_root = match take(&mut from, "layout") {
+        None => false,
+        Some(Json::Int(2)) => true,
+        // How such a disk is laid out is not known here.
+        Some(_) => return Err("layout".to_string()),
+    };
+    let sys = match take(&mut from, "sys") {
+        None => None,
+        Some(Json::Arr(items)) => {
+            let mut images: Vec<String> = Vec::new();
+            for item in items {
+                let Json::Str(image) = item else { return Err("sys".to_string()); };
+                images.push(image);
+            }
+            Some(images)
+        }
+        Some(_) => return Err("sys".to_string()),
+    };
+    let paid_once = match take(&mut from, "paidOnce") {
+        Some(Json::Bool(it)) => it,
+        _ => return Err("paidOnce".to_string()),
+    };
+    Ok(HomeRecord {
+        home_id,
+        port: port(&mut from)?,
+        created_at: needed(count(&mut from, "createdAt")?, "createdAt")?,
+        paid_once,
+        last_closed_at: count(&mut from, "lastClosedAt")?,
+        short_hold: is_true(&mut from, "shortHold")?,
+        paid_ms: count(&mut from, "paidMs")?,
+        is_root,
+        sys,
+        removing: count(&mut from, "removing")?,
+        other: from,
+    })
+}
+
+fn object(v: Json, name: &str) -> Result<Members, String> {
+    match v {
+        Json::Obj(members) => Ok(members),
+        _ => Err(name.to_string()),
+    }
+}
+
+/// Takes out every member with this name, and gives the last, which is the one that JavaScript has.
+fn take(from: &mut Members, wanted: &str) -> Option<Json> {
+    let mut found = None;
+    let mut rest: Members = Vec::new();
+    for (name, item) in std::mem::replace(from, Vec::new()) {
+        if name.as_str() == wanted {
+            found = Some(item);
+        } else {
+            rest.push((name, item));
+        }
+    }
+    *from = rest;
+    found
+}
+
+fn needed<T: Drop>(it: Option<T>, name: &str) -> Result<T, String> {
+    match it {
+        Some(it) => Ok(it),
+        None => Err(name.to_string()),
+    }
+}
+
+fn string(from: &mut Members, name: &str) -> Result<Option<String>, String> {
+    match take(from, name) {
+        None => Ok(None),
+        Some(Json::Str(it)) => Ok(Some(it)),
+        Some(_) => Err(name.to_string()),
+    }
+}
+
+/// A whole number from 0 to 2^53 - 1.
+fn count(from: &mut Members, name: &str) -> Result<Option<u64>, String> {
+    let n = match take(from, name) {
+        None => return Ok(None),
+        Some(Json::Int(n)) => n,
+        Some(_) => return Err(name.to_string()),
+    };
+    match u64::try_from(n) {
+        Ok(n) => Ok(Some(n)),
+        Err(_) => Err(name.to_string()),
+    }
+}
+
+fn port(from: &mut Members) -> Result<u16, String> {
+    match u16::try_from(count(from, "port")?.unwrap_or(0)) {
+        Ok(port) if port > 0 => Ok(port),
+        _ => Err("port".to_string()),
+    }
+}
+
+/// A member that is `true` or not there.
+fn is_true(from: &mut Members, name: &str) -> Result<bool, String> {
+    match take(from, name) {
+        None => Ok(false),
+        Some(Json::Bool(true)) => Ok(true),
+        Some(_) => Err(name.to_string()),
+    }
+}
+
+fn named<T: Copy>(names: &[(&str, T)], wanted: &str) -> Option<T> {
+    for (name, it) in names {
+        if *name == wanted {
+            return Some(*it);
+        }
+    }
+    None
+}
+
+/// Lower case, as both hosts make ids. A home's id is in the path of its disk, and a lease's in that of its output.
+pub fn is_hex(text: &str, length: usize) -> bool {
+    for &byte in text.as_bytes() {
+        if !(byte >= b'0' && byte <= b'9') && !(byte >= b'a' && byte <= b'f') {
+            return false;
+        }
+    }
+    text.len() == length
+}
+
+// ---- Writing
+//
+// None if a number is over 2^53 - 1. What is not known here comes last, and else the order is that of src/types.ts.
+
+pub fn lease_json(l: &Lease) -> Option<Json> {
+    let mut out: Members = Vec::new();
+    add(&mut out, "id", text(&l.id));
+    add(&mut out, "offerId", text(&l.offer_id));
+    add(&mut out, "job", job_json(&l.job));
+    add(&mut out, "state", name(state_name(l.state)));
+    add(&mut out, "createdAt", number(l.created_at)?);
+    add_number(&mut out, "bootedAt", l.booted_at)?;
+    add_number(&mut out, "startedAt", l.started_at)?;
+    add(&mut out, "paidIntervals", number(l.paid_intervals)?);
+    add_number(&mut out, "paidThrough", l.paid_through)?;
+    add_text(&mut out, "tickPrice", &l.tick_price);
+    if let Some(reason) = l.closed_reason {
+        add(&mut out, "closedReason", name(reason_name(reason)));
+    }
+    add_number(&mut out, "outputParts", l.output_parts)?;
+    add_text(&mut out, "homeId", &l.home_id);
+    add_number(&mut out, "restarts", l.restarts)?;
+    match &l.access {
+        Access::Unsaid => {}
+        Access::Unknown => add(&mut out, "access", Json::Null),
+        Access::At(it) => add(&mut out, "access", access_json(it)),
+    }
+    if let Some(it) = &l.sleep {
+        add(&mut out, "sleep", sleep_json(it)?);
+    }
+    Some(with_other(out, &l.other))
+}
+
+fn job_json(job: &Job) -> Json {
+    let mut args: Members = Vec::new();
+    for (key, value) in job.args.as_slice() {
+        add(&mut args, key.as_str(), text(value));
+    }
+    let mut out: Members = Vec::new();
+    add(&mut out, "image", text(&job.image));
+    add(&mut out, "args", Json::Obj(args));
+    with_other(out, &job.other)
+}
+
+pub fn access_json(it: &HomeAccess) -> Json {
+    let mut out: Members = Vec::new();
+    add(&mut out, "ssh", door_json(&it.ssh));
+    if let Some(onion) = &it.onion {
+        add(&mut out, "onion", door_json(onion));
+    }
+    if let Some(web) = &it.http {
+        let mut http: Members = Vec::new();
+        add(&mut http, "url", text(&web.url));
+        add(&mut http, "port", Json::Int(web.port as i64));
+        if web.is_static {
+            add(&mut http, "static", Json::Bool(true));
+        }
+        add(&mut out, "http", with_other(http, &web.other));
+    }
+    with_other(out, &it.other)
+}
+
+fn door_json(it: &Door) -> Json {
+    let mut out: Members = Vec::new();
+    add(&mut out, "host", text(&it.host));
+    add(&mut out, "port", Json::Int(it.port as i64));
+    add(&mut out, "user", text(&it.user));
+    with_other(out, &it.other)
+}
+
+fn sleep_json(it: &Sleep) -> Option<Json> {
+    let mut out: Members = Vec::new();
+    add(&mut out, "phase", name(phase_name(it.phase)));
+    add(&mut out, "hoursPerPaidHour", number(it.hours_per_paid_hour)?);
+    add_number(&mut out, "wakeAt", it.schedule.wake_at)?;
+    if let Some(repeat) = it.schedule.repeat {
+        add(&mut out, "everyMinutes", number(repeat.every_minutes)?);
+        add(&mut out, "awakeMinutes", number(repeat.awake_minutes)?);
+    }
+    add_number(&mut out, "sleepAt", it.sleep_at)?;
+    add_number(&mut out, "retryAt", it.retry_at)?;
+    add_number(&mut out, "failures", it.failures)?;
+    add_text(&mut out, "wakeError", &it.wake_error);
+    Some(with_other(out, &it.other))
+}
+
+pub fn home_json(home: &HomeRecord) -> Option<Json> {
+    let mut out: Members = Vec::new();
+    add(&mut out, "homeId", text(&home.home_id));
+    add(&mut out, "port", Json::Int(home.port as i64));
+    add(&mut out, "createdAt", number(home.created_at)?);
+    add(&mut out, "paidOnce", Json::Bool(home.paid_once));
+    add_number(&mut out, "lastClosedAt", home.last_closed_at)?;
+    if home.short_hold {
+        add(&mut out, "shortHold", Json::Bool(true));
+    }
+    add_number(&mut out, "paidMs", home.paid_ms)?;
+    if home.is_root {
+        add(&mut out, "layout", Json::Int(2));
+    }
+    if let Some(images) = &home.sys {
+        add(&mut out, "sys", crate::offer::texts(images.as_slice()));
+    }
+    add_number(&mut out, "removing", home.removing)?;
+    Some(with_other(out, &home.other))
+}
+
+fn with_other(mut out: Members, other: &Members) -> Json {
+    for (name, item) in other.as_slice() {
+        add(&mut out, name.as_str(), copy(item));
+    }
+    Json::Obj(out)
+}
+
+fn name(it: &str) -> Json {
+    Json::Str(it.to_string())
+}
+
+fn number(n: u64) -> Option<Json> {
+    if n > LARGEST {
+        return None;
+    }
+    match i64::try_from(n) {
+        Ok(n) => Some(Json::Int(n)),
+        Err(_) => None,
+    }
+}
+
+/// Adds nothing for one that is not there.
+fn add_number(out: &mut Members, name: &str, n: Option<u64>) -> Option<()> {
+    if let Some(n) = n {
+        add(out, name, number(n)?);
+    }
+    Some(())
+}
+
+fn add_text(out: &mut Members, name: &str, it: &Option<String>) {
+    if let Some(it) = it {
+        add(out, name, text(it));
+    }
+}

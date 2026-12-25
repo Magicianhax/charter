@@ -1,0 +1,101 @@
+//! Who gets a place: src/host/server.ts and src/host/loop.ts, where they count leases, and `allocatePort` of src/host/homes.ts.
+//!
+//! What is counted and what is written after it have to be under one lock (`Records::change`), or two could take the last place.
+
+use crate::kept::HomeRecord;
+use crate::lease::{CloseReason, Lease, is_home, is_live};
+use crate::sleep::{box_left, holds_box, wake_due};
+
+/// The ports that homes may have, the last one too.
+const FIRST_PORT: u16 = 22000;
+const LAST_PORT: u16 = 22099;
+
+/// Whether one lease more fits, by the counts of those that hold a place now, and of the homes among them.
+#[total]
+pub fn may_open(live: u64, max: u64, homes: u64, max_homes: u64, is_home: bool) -> bool
+    ensures under_the_limits { result ≡ true → (live < max) × (is_home ≡ true → homes < max_homes) }
+{
+    live < max && (!is_home || homes < max_homes)
+}
+
+/// The leases that hold a place now, and the homes among them.
+#[derive(Clone, Copy)]
+pub struct Held {
+    pub leases: u64,
+    pub homes: u64,
+}
+
+pub fn held(leases: &[Lease], now: u64) -> Held {
+    let mut held = Held { leases: 0, homes: 0 };
+    for l in leases {
+        // A home that sleeps holds none, until it is due to wake: then it goes before a new lease.
+        if is_live(l) && (holds_box(l) || wake_due(l, now)) {
+            held.leases = held.leases.saturating_add(1);
+            if is_home(l) {
+                held.homes = held.homes.saturating_add(1);
+            }
+        }
+    }
+    held
+}
+
+/// Why a new lease gets no place, or None if it may be put among the others.
+pub fn refusal(leases: &[Lease], new: &Lease, now: u64, max: u64, max_homes: u64) -> Option<CloseReason> {
+    if is_home(new) {
+        for l in leases {
+            // One disk, one box: two leases of one home would mount it twice.
+            if is_same_home(l, new) && ((is_live(l) && is_home(l)) || box_left(l)) {
+                return Some(CloseReason::HomeInUse);
+            }
+        }
+    }
+    let held = held(leases, now);
+    if may_open(held.leases, max, held.homes, max_homes, is_home(new)) { None } else { Some(CloseReason::Busy) }
+}
+
+fn is_same_home(a: &Lease, b: &Lease) -> bool {
+    let (Some(a), Some(b)) = (&a.home_id, &b.home_id) else { return false; };
+    a.as_str() == b.as_str()
+}
+
+/// Whether a live lease has this home, but for the one with the id `except`.
+pub fn is_home_held(leases: &[Lease], home_id: &str, except: Option<&str>) -> bool {
+    for l in leases {
+        if let Some(id) = &l.home_id {
+            if id.as_str() == home_id && is_live(l) && Some(l.id.as_str()) != except {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The places that a new home can have, and no more than `disks_fit` if that is known.
+pub fn homes_free(leases: &[Lease], max_homes: u64, disks_fit: Option<u64>, now: u64) -> u64 {
+    let free = max_homes.saturating_sub(held(leases, now).homes);
+    match disks_fit {
+        Some(fit) => if fit < free { fit } else { free },
+        None => free,
+    }
+}
+
+/// The first port that no home has, or None if all are taken.
+pub fn allocate_port(homes: &[HomeRecord]) -> Option<u16> {
+    let mut port = FIRST_PORT;
+    while port <= LAST_PORT {
+        if !has_port(homes, port) {
+            return Some(port);
+        }
+        port = port.saturating_add(1);
+    }
+    None
+}
+
+fn has_port(homes: &[HomeRecord], port: u16) -> bool {
+    for home in homes {
+        if home.port == port {
+            return true;
+        }
+    }
+    false
+}

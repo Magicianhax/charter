@@ -78,6 +78,8 @@ If the diff is not empty, stop here and merge Edison's changes into the new file
 
 ## 4. Re-create the box from the new image
 
+If the Rattle host runs on this server, never restart `charter-host`: restart `charter-host-rattle`, here and in "Rollback", and read its log. See docs/ops.md, "On a switched server".
+
 ```bash
 docker stop "$c"
 systemctl --user restart charter-host
@@ -105,7 +107,7 @@ docker exec "$c" sh -c 'grep "^boot:" ~/.charter/boot.log | tail -6; ps -eo pid,
 docker tag charter-hermes:pre-1106 charter-hermes:latest
 docker tag charter-home:pre-1106 charter-home:latest
 docker exec "$c" sh -c 'mv -f ~/.charter/boot.sh.pre-1106 ~/.charter/boot.sh'
-docker stop "$c"; systemctl --user restart charter-host
+docker stop "$c"; systemctl --user restart charter-host     # charter-host-rattle, if that is the one that runs here
 ```
 
 ## Not covered

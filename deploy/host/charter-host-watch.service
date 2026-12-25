@@ -1,0 +1,18 @@
+# systemd --user unit, beside charter-host-rattle, which wants it: alerts through charter-alert.sh (deploy/host/charter-host-watch.sh says of
+# what). On a server that runs the TypeScript host, charter-host-core-watch does that instead. This one stops when its host is stopped: hence PartOf=. Not
+# Conflicts= with the other host, which works both ways: a start of this watch would stop that host.
+# Install: cp deploy/host/charter-host-watch.sh and deploy/ops/charter-alert.sh to ~/.local/bin/ (mode 755), and this to ~/.config/systemd/user/.
+# The alerts need ~/.config/charter/ops.env (deploy/host/ops.env.example).
+[Unit]
+Description=Watch the Rattle host of this Charter server, and its collector
+PartOf=charter-host-rattle.service
+StartLimitIntervalSec=0
+
+[Service]
+# The host's own settings: where its data is, its port, its images.
+EnvironmentFile=%h/.config/charter/env
+Environment=CHARTER_OPS_ENV=%h/.config/charter/ops.env
+Environment=CHARTER_OPS_STATE=%h/.local/state/charter-ops
+ExecStart=%h/.local/bin/charter-host-watch.sh --watch
+Restart=always
+RestartSec=5
