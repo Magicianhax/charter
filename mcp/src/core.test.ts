@@ -21,6 +21,7 @@ import {
   allowanceLink,
   allowanceStatus,
   allowanceStop,
+  isSshKeyLine,
   rent,
   referralStatus,
   sshHow,
@@ -575,6 +576,29 @@ test('extend refuses a lease that is over and pays nothing', async () => {
 
 const KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL6GHRl6kuACvtyvt4Dact1/vOFOty0ZmRPBMUeSCR2k test@charter';
 const JUNK_KEY = 'ssh-ed25519 AAAA one';
+const RSA_1024 = 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQC8yoPDCF7LDYWpIV2PQypz2RbO1JJfrmw6rbphmEcZ0CB0XT4dzM1RBfOIZ/LkcNdg+H6ZRBoJCmyMYPHuc8fKy0dPSFlcvYkco85F0NZJcaHSDAbG/X2Sf8ccb+qGRAb/8OsZqSi2qgw0OV5VK0pM3u7XIZCDoBuzJPxJGSNZHQ==';
+test('isSshKeyLine refuses an RSA key sshd would refuse', () => {
+  const field = (b: Buffer) => {
+    const h = Buffer.alloc(4);
+    h.writeUInt32BE(b.length, 0);
+    return Buffer.concat([h, b]);
+  };
+  const rsa = (e: Buffer, n: Buffer) =>
+    'ssh-rsa ' + Buffer.concat([field(Buffer.from('ssh-rsa')), field(e), field(n)]).toString('base64');
+  const e = Buffer.from([1, 0, 1]);
+  const n1024 = Buffer.concat([Buffer.from([0x00, 0x80]), Buffer.alloc(126, 1)]);
+  assert.equal(isSshKeyLine(RSA_1024), true, 'a real 1024-bit RSA key still passes');
+  const short =
+    'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAQQD/AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQED';
+  for (const [why, line] of [
+    ['a 512-bit modulus', short],
+    ['a 1023-bit modulus', rsa(e, Buffer.concat([Buffer.from([0x7f]), Buffer.alloc(127, 0xff)]))],
+    ['a negative exponent', rsa(Buffer.from([0x80]), n1024)],
+    ['a negative modulus', rsa(e, Buffer.concat([Buffer.from([0x80]), Buffer.alloc(127, 1)]))],
+    ['a zero exponent', rsa(Buffer.from([0]), n1024)],
+    ['a zero modulus', rsa(e, Buffer.alloc(128, 0))],
+  ] as const) assert.equal(isSshKeyLine(line), false, why);
+});
 test('the door\'s 409 busy is a payment already in flight, not a full machine; the host\'s busy still says full', async () => {
   const notFull = (e: unknown) => !/slot is taken/.test((e as Error).message);
   // The door's tick guard: another payment on this lease has not answered yet (src/door/server.ts tickGuard).
