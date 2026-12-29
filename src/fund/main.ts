@@ -8,6 +8,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
 import { doorClient, usdcBalance, type DoorClient } from './door-client.js';
+import { LOCK_BEAT_MS, takeLock } from '../allow/lock.js';
 import { judge, JUDGE_API_VERSION, JUDGE_TIMEOUT_MS, uncountedJudgeError } from './judge.js';
 import { cycle, DEFAULT_GRANT_HOMES_PER_HOST, DEFAULT_GRANT_MIN_LEASES, GRANT_HOURS, makeJudgeOne, MAX_TICK_MICRO, type CycleDeps } from './paymaster.js';
 import { emptyState, loadState, saveState, type FundState } from './state.js';
@@ -105,8 +106,22 @@ function liveCount(s: FundState): number {
   return Object.values(s.grants).filter((g) => g.endedAt === undefined && g.watchUntil === undefined).length;
 }
 
-/** The offers' summed home slots and the highest tick price a grant can pay, or undefined when the door gave none. */
-async function readOffers(door: DoorClient): Promise<{ slots: number; tick: bigint } | undefined> {
+/**
+ * How many more grants the pot covers: the one number both the public page and the judge get. An approved grant
+ * still waiting at the door counts as promised, unless the fund's own state already has it. Undefined when no home
+ * offer has a price the fund can pay; throws when the door does not answer.
+ */
+export async function fundLeft(door: DoorClient, state: FundState, balance: bigint): Promise<number | undefined> {
+  const offers = await readOffers(door);
+  if (!offers) return undefined;
+  const a = await door.fund('GET', '/v1/fund/grants?state=approved_waiting');
+  if (a.status !== 200 || !isObj(a.body) || !Array.isArray(a.body.grants)) throw new Error(`listing approved_waiting grants answered ${a.status}`);
+  const waiting = a.body.grants.filter((g: unknown) => isObj(g) && typeof g.grantId === 'string' && !Object.hasOwn(state.grants, g.grantId)).length;
+  return grantsLeft(balance, offers.tick, liveCount(state) + waiting);
+}
+
+/** The payable home offers' summed home slots and highest tick price a grant can pay, or undefined when the door gave none. */
+export async function readOffers(door: DoorClient): Promise<{ slots: number; tick: bigint } | undefined> {
   const a = await door.get('/v1/offers');
   const list = Array.isArray(a.body) ? a.body : isObj(a.body) && Array.isArray(a.body.offers) ? a.body.offers : undefined;
   if (a.status !== 200 || !list) throw new Error(`GET /v1/offers answered ${a.status}`);
@@ -118,10 +133,12 @@ async function readOffers(door: DoorClient): Promise<{ slots: number; tick: bigi
     // (paymaster priceOf): an unrelated job offer at a higher tick must not close intake.
     const home = isObj(o.home) ? o.home : undefined;
     const homeSlots = home && Number.isSafeInteger(home.slots) && (home.slots as number) > 0 ? (home.slots as number) : 0;
-    slots += homeSlots;
     if (homeSlots > 0 && typeof o.tickPrice === 'string' && /^\d{1,12}$/.test(o.tickPrice)) {
       const p = BigInt(o.tickPrice);
-      if (p > 0n && p <= MAX_TICK_MICRO && p > tick) tick = p;
+      if (p > 0n && p <= MAX_TICK_MICRO) {
+        slots += homeSlots;
+        if (p > tick) tick = p;
+      }
     }
   }
   return tick > 0n ? { slots, tick } : undefined;
@@ -244,16 +261,16 @@ async function report(d: OnceDeps, stopAll: boolean): Promise<void> {
     balanceErr = new Error(`balance: ${errText(e)}`);
   }
   if (balance === undefined && !stopAll) throw balanceErr;
-  let offers: Awaited<ReturnType<typeof readOffers>>;
-  let offersErr: unknown;
+  // Not known is reported as 0 and closed, then thrown for health.json.
+  let left = 0;
+  let leftErr: unknown;
   if (balance !== undefined && !stopAll) {
     try {
-      offers = await readOffers(d.door);
+      left = (await fundLeft(d.door, d.state, balance)) ?? 0;
     } catch (e) {
-      offersErr = e;
+      leftErr = e;
     }
   }
-  const left = balance !== undefined && offers ? grantsLeft(balance, offers.tick, liveCount(d.state)) : 0;
   const open = !stopAll && left > 0;
   const balanceMicro = balance !== undefined ? balance.toString() : lastBalance(d.dir) ?? '0';
   const body = { address: d.address, balanceMicro, grantsLeft: open ? left : 0, open };
@@ -261,7 +278,7 @@ async function report(d: OnceDeps, stopAll: boolean): Promise<void> {
   const r = await d.door.fund('PUT', '/v1/fund/public', body);
   if (r.status !== 200) throw new Error(`PUT /v1/fund/public answered ${r.status}`);
   if (balanceErr) throw balanceErr;
-  if (offersErr) throw offersErr;
+  if (leftErr) throw leftErr;
 }
 
 export async function runLoop(o: {
@@ -364,6 +381,18 @@ async function run(env: NodeJS.ProcessEnv): Promise<void> {
   const address = privateKeyToAccount(key).address;
   addSecrets(rpcUrl, fundToken, judgeKey, key, key.slice(2));
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // One loop per data dir, and before the state is read: a second one (a `docker compose run`, a stray
+  // `node dist/fund/main.js`) stops here.
+  const lock = takeLock(dir, undefined, (m) => console.log(m), { name: 'fund', harm: 'pay the same hour twice', commands: 'stop, stop-all, status' });
+  process.on('exit', () => lock.release());
+  const beat = setInterval(() => {
+    try {
+      lock.beat();
+    } catch (e) {
+      console.error(`loop lock not refreshed: ${errText(e)}`);
+    }
+  }, LOCK_BEAT_MS);
+  beat.unref();
   const state = existsSync(join(dir, 'state.json')) ? loadState(join(dir, 'state.json')) : emptyState();
   // Before anything is paid: a CHARTER_CORE_GRANT ahead of the installed program stops the fund here (docs/ops.md).
   const core = await grantCore(env, dir);
@@ -374,7 +403,7 @@ async function run(env: NodeJS.ProcessEnv): Promise<void> {
   const judgeOne = makeJudgeOne({
     door,
     judge: (p, ctx) => judge(gemini, p, ctx),
-    slots: async () => (await readOffers(door).catch(() => undefined))?.slots ?? 0,
+    grantsLeft: async () => fundLeft(door, state, await usdcBalance(address, rpcUrl)),
     state,
     save: () => saveState(join(dir, 'state.json'), state),
     transient: uncountedJudgeError,
@@ -392,7 +421,15 @@ async function run(env: NodeJS.ProcessEnv): Promise<void> {
   const grantCap = grantHomesPerHost(env);
   await runLoop({
     signal,
-    once: () => runOnce({ dir, state, door, address, balance: () => usdcBalance(address, rpcUrl), now: Date.now, judgeOne, minLeases: grantMinLeases, grantHomesPerHost: grantCap, ...(core ? { core } : {}) }),
+    once: async () => {
+      // A lock taken over by another loop (only after this one stopped beating): this one stops at once.
+      if (!lock.mine()) {
+        console.error(`the loop lock in ${dir} is no longer this process's; stopping so two loops never run`);
+        signal.stopped = true;
+        return;
+      }
+      await runOnce({ dir, state, door, address, balance: () => usdcBalance(address, rpcUrl), now: Date.now, judgeOne, minLeases: grantMinLeases, grantHomesPerHost: grantCap, ...(core ? { core } : {}) });
+    },
     sleep: (ms) => new Promise<void>((r) => {
       const t = setTimeout(r, ms);
       wake = () => {
@@ -401,7 +438,9 @@ async function run(env: NodeJS.ProcessEnv): Promise<void> {
       };
     }),
   });
+  clearInterval(beat);
   core?.stop();
+  lock.release();
   console.log('charter-fund stopped');
 }
 

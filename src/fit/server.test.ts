@@ -114,6 +114,25 @@ test('while a run is going, or with no free home, a paid call is refused 503 and
   }
 });
 
+test('a daily_cap refusal carries a Retry-After to the UTC midnight the cap resets at', async () => {
+  const s = await start();
+  try {
+    const now = Date.UTC(2026, 11, 13, 12);
+    for (let i = 0; i < MAX_RUNS_DAY; i++) {
+      const job = s.store.start({ script: 'a', as: 'tenant' }, now);
+      s.store.done(job.id, { report: REPORT }, now);
+    }
+    const r = await s.post('/v1/fit', { script: 'a' }, true);
+    assert.equal(r.status, 503);
+    assert.equal(((await r.json()) as { error: string }).error, 'daily_cap');
+    // Noon UTC: the cap resets in 12 hours, not in the hour a fixed 3600 would name.
+    assert.equal(r.headers.get('retry-after'), '43200');
+    assert.equal(s.settles(), 0);
+  } finally {
+    await s.close();
+  }
+});
+
 test('a payment that does not settle starts nothing and frees the run', async () => {
   const s = await start({ settle: async () => ({ ok: false, answer: { status: 402, body: { error: 'insufficient_funds' } } }) });
   try {

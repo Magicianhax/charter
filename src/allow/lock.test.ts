@@ -93,3 +93,26 @@ test('a lock file with a non-positive pid is treated as corrupt rather than live
   assert.equal(held.mine(), true);
   held.release();
 });
+
+test('losing the stale-lock takeover race throws LockHeld instead of raw EEXIST', () => {
+  const d = dir();
+  const file = join(d, LOCK_FILE);
+  writeFileSync(file, JSON.stringify({ pid: 100, host: 'box', nonce: 'stale', at: T0 }));
+  let nowCalls = 0;
+  assert.throws(
+    () => takeLock(d, who({
+      pid: 200,
+      alive: () => false,
+      now: () => {
+        nowCalls++;
+        if (nowCalls === 2) {
+          writeFileSync(file, JSON.stringify({ pid: 300, host: 'winner', nonce: 'live', at: T0 + 1000 }));
+        }
+        return T0 + 1000;
+      },
+    })),
+    (e: unknown) => e instanceof LockHeld && /pid 300/.test((e as Error).message) && /winner/.test((e as Error).message),
+  );
+  const onDisk = JSON.parse(readFileSync(file, 'utf8')) as { pid: number; host: string; nonce: string; at: number };
+  assert.deepEqual(onDisk, { pid: 300, host: 'winner', nonce: 'live', at: T0 + 1000 });
+});

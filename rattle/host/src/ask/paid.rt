@@ -1,0 +1,300 @@
+//! Questions about payments and the channel records, for `charter-host ask`. rattle/README.md has a table of them.
+
+use crate::base::json::{self, Json};
+use crate::base::sha256::hex;
+use crate::base::signer::{Address, parse_address};
+use crate::channels::{self, Place, Reservation, Trouble};
+use crate::offer::{add, number};
+use crate::payment::{self, Charge, Kind, Numbers, Payment, Refusal, Settled, Standing, Terms, Verdict, Verified, amount, parse_id, write_id};
+
+#[unconfined]
+pub fn answer(operation: u8, bytes: &[u8], place: Option<&Place>) -> Result<Json, String> {
+    match operation {
+        b'p' => Ok(said(&payment_in(bytes)?)),
+        b'c' => match payment::channel_config(&value(bytes)?) {
+            Some(config) => Ok(Json::Str(write_id(&payment::channel_id(&config)))),
+            None => Err(shape()),
+        },
+        b'v' => signer(bytes),
+        b'g' => charge(bytes),
+        b'A' => Ok(payment::requirements(&terms(&value(bytes)?)?)),
+        b'J' => judge(bytes),
+        _ => {
+            let Some(place) = place else { return Err("folder".to_string()); };
+            in_folder(operation, bytes, place)
+        }
+    }
+}
+
+/// The questions that need the folder of the records.
+#[unconfined]
+fn in_folder(operation: u8, bytes: &[u8], place: &Place) -> Result<Json, String> {
+    let v = value(bytes)?;
+    match operation {
+        b'B' => match channels::load(place, &id(&v)?) {
+            Ok(Some(record)) => Ok(record.whole),
+            Ok(None) => Ok(Json::Null),
+            Err(trouble) => Err(troubled(trouble)),
+        },
+        b'C' => {
+            let mut out: Vec<Json> = Vec::new();
+            for (id, record) in listed(channels::list(place))? {
+                let mut pair: Vec<Json> = Vec::new();
+                pair.push(Json::Str(write_id(&id)));
+                pair.push(match record {
+                    Some(it) => it.whole,
+                    None => Json::Null,
+                });
+                out.push(Json::Arr(pair));
+            }
+            Ok(Json::Arr(out))
+        }
+        b'D' => {
+            let Json::Arr(items) = &v else { return Err(shape()); };
+            let [asked, Json::Bool(had_record), seen, now, header] = items.as_slice() else { return Err(shape()); };
+            match channels::reserve(place, &terms(asked)?, &payment_of(header)?, *had_record, verified(seen)?, time(now)?) {
+                Ok(it) => Ok(Json::Str(it.pending_id)),
+                Err(trouble) => Err(troubled(trouble)),
+            }
+        }
+        b'E' => {
+            let Json::Arr(items) = &v else { return Err(shape()); };
+            let [asked, settled, now, header, Json::Str(pending_id)] = items.as_slice() else { return Err(shape()); };
+            let it = payment_of(header)?;
+            let reservation = Reservation { channel: payment::channel_id(&it.channel), pending_id: pending_id.as_str().to_string(), expires_at: 0 };
+            match channels::commit(place, &reservation, &terms(asked)?, &it, settled_in(settled)?, time(now)?) {
+                Ok(it) => Ok(Json::Str(it.total.to_string())),
+                Err(trouble) => Err(troubled(trouble)),
+            }
+        }
+        b'F' => {
+            let Json::Arr(items) = &v else { return Err(shape()); };
+            let [channel, now, Json::Str(pending_id)] = items.as_slice() else { return Err(shape()); };
+            let reservation = Reservation { channel: id(channel)?, pending_id: pending_id.as_str().to_string(), expires_at: 0 };
+            match channels::clear(place, &reservation, time(now)?) {
+                Ok(()) => Ok(Json::Null),
+                Err(trouble) => Err(troubled(trouble)),
+            }
+        }
+        b'G' => match channels::clear_all_at_start(place, time(&v)?) {
+            Ok(it) => {
+                let mut out: Vec<Json> = Vec::new();
+                out.push(number(it.cleared));
+                out.push(ids(it.unreadable));
+                Ok(Json::Arr(out))
+            }
+            Err(trouble) => Err(troubled(trouble)),
+        },
+        b'H' => match channels::sweep(place, time(&v)?) {
+            Ok(it) => {
+                let mut out: Vec<Json> = Vec::new();
+                out.push(ids(it.removed));
+                out.push(ids(it.failed));
+                Ok(Json::Arr(out))
+            }
+            Err(trouble) => Err(troubled(trouble)),
+        },
+        _ => Err("op".to_string()),
+    }
+}
+
+fn listed<T>(result: Result<T, Trouble>) -> Result<T, String> {
+    match result {
+        Ok(it) => Ok(it),
+        Err(trouble) => Err(troubled(trouble)),
+    }
+}
+
+fn shape() -> String {
+    "shape".to_string()
+}
+
+fn value(bytes: &[u8]) -> Result<Json, String> {
+    match json::read(bytes) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(shape()),
+    }
+}
+
+fn payment_in(header: &[u8]) -> Result<Payment, String> {
+    let Ok(header) = str::from_utf8(header) else { return Err(shape()); };
+    match payment::read(header) {
+        Some(it) => Ok(it),
+        None => Err("None".to_string()),
+    }
+}
+
+fn payment_of(header: &Json) -> Result<Payment, String> {
+    let Json::Str(header) = header else { return Err(shape()); };
+    payment_in(header.as_bytes())
+}
+
+fn id(v: &Json) -> Result<[u8; 32], String> {
+    let Json::Str(text) = v else { return Err(shape()); };
+    match parse_id(text.as_str()) {
+        Some(it) => Ok(it),
+        None => Err(shape()),
+    }
+}
+
+fn ids(list: Vec<[u8; 32]>) -> Json {
+    let mut out: Vec<Json> = Vec::new();
+    for id in list {
+        out.push(Json::Str(write_id(&id)));
+    }
+    Json::Arr(out)
+}
+
+fn time(v: &Json) -> Result<u64, String> {
+    let Json::Int(n) = v else { return Err(shape()); };
+    match u64::try_from(*n) {
+        Ok(n) => Ok(n),
+        Err(_) => Err(shape()),
+    }
+}
+
+/// `[door, payTo, claim address, price]`, the price as text.
+fn terms(v: &Json) -> Result<Terms, String> {
+    let Json::Arr(items) = v else { return Err(shape()); };
+    let [Json::Str(door), Json::Str(pay_to), Json::Str(claim), Json::Str(price)] = items.as_slice() else { return Err(shape()); };
+    let (Some(door), Some(claim), Some(price)) = (parse_address(door.as_str()), parse_address(claim.as_str()), amount(price.as_str())) else {
+        return Err(shape());
+    };
+    match Terms::new(door, pay_to.as_str(), claim, price) {
+        Some(it) => Ok(it),
+        None => Err("None".to_string()),
+    }
+}
+
+/// What the facilitator said, with the names and the forms that a record has, or null.
+fn numbers(v: &Json) -> Result<Option<Numbers>, String> {
+    if let Json::Null = v {
+        return Ok(None);
+    }
+    match channels::numbers(v) {
+        Some(it) => Ok(Some(it)),
+        None => Err(shape()),
+    }
+}
+
+fn verified(v: &Json) -> Result<Option<Verified>, String> {
+    match numbers(v)? {
+        Some(numbers) => Ok(Some(Verified { numbers })),
+        None => Ok(None),
+    }
+}
+
+fn settled_in(v: &Json) -> Result<Option<Settled>, String> {
+    match numbers(v)? {
+        Some(numbers) => Ok(Some(Settled { numbers })),
+        None => Ok(None),
+    }
+}
+
+/// What was read of a payment.
+fn said(it: &Payment) -> Json {
+    let mut config: Vec<(String, Json)> = Vec::new();
+    let c = &it.channel;
+    for (name, who) in [("payer", &c.payer), ("payerAuthorizer", &c.payer_authorizer), ("receiver", &c.receiver), ("receiverAuthorizer", &c.receiver_authorizer), ("token", &c.token)] {
+        add(&mut config, name, address(who));
+    }
+    add(&mut config, "withdrawDelay", number(c.withdraw_delay));
+    add(&mut config, "salt", Json::Str(write_id(&c.salt)));
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "channelConfig", Json::Obj(config));
+    add(&mut out, "channelId", Json::Str(write_id(&it.named)));
+    add(&mut out, "signed", Json::Str(it.signed.to_string()));
+    add(&mut out, "signature", Json::Str(it.signature.as_str().to_string()));
+    if let Kind::Deposit { amount } = it.kind {
+        add(&mut out, "deposit", Json::Str(amount.to_string()));
+    }
+    Json::Obj(out)
+}
+
+fn address(it: &Address) -> Json {
+    let mut out = "0x".to_string();
+    out.push_str(hex(it).as_str());
+    Json::Str(out)
+}
+
+/// Who signed, for `[channel id, total, signature]`.
+fn signer(bytes: &[u8]) -> Result<Json, String> {
+    let Json::Arr(items) = value(bytes)? else { return Err(shape()); };
+    let [channel, Json::Str(max), Json::Str(signature)] = items.as_slice() else { return Err(shape()); };
+    let Some(max) = amount(max.as_str()) else { return Err(shape()); };
+    match payment::voucher_signer(&id(channel)?, max, signature.as_str()) {
+        Some(it) => Ok(address(&it)),
+        None => Err("None".to_string()),
+    }
+}
+
+/// For `[old, price, signed, balance, claimed]`, five texts.
+fn charge(bytes: &[u8]) -> Result<Json, String> {
+    let Json::Arr(items) = value(bytes)? else { return Err(shape()); };
+    let mut all: Vec<u64> = Vec::new();
+    for item in items {
+        let Json::Str(it) = item else { return Err(shape()); };
+        let Some(n) = amount(it.as_str()) else { return Err(shape()); };
+        all.push(n);
+    }
+    let &[old, price, signed, balance, claimed] = all.as_slice() else { return Err(shape()); };
+    match payment::charge(old, price, signed, balance, claimed) {
+        Charge::To(total) => Ok(Json::Str(total.to_string())),
+        refused => Err(refusal(payment::because(refused))),
+    }
+}
+
+/// For `[terms, record, seen, now, header]`, where the record and what was seen may be null: the new total, or `ask`.
+fn judge(bytes: &[u8]) -> Result<Json, String> {
+    let Json::Arr(mut items) = value(bytes)? else { return Err(shape()); };
+    if items.len() != 5 {
+        return Err(shape());
+    }
+    let record = items.remove(1);
+    let [asked, seen, now, header] = items.as_slice() else { return Err(shape()); };
+    let it = payment_of(header)?;
+    let standing: Option<Standing> = match record {
+        Json::Null => None,
+        whole => match channels::read(whole, &payment::channel_id(&it.channel)) {
+            Some(record) => Some(record.standing),
+            None => return Err("unreadable".to_string()),
+        },
+    };
+    match payment::judge(&terms(asked)?, &it, standing, verified(seen)?, time(now)?) {
+        Ok(Verdict::Charge(total)) => Ok(Json::Str(total.to_string())),
+        Ok(Verdict::Ask) => Ok(Json::Str("ask".to_string())),
+        Err(it) => Err(refusal(it)),
+    }
+}
+
+fn refusal(it: Refusal) -> String {
+    let name = match it {
+        Refusal::Terms => "terms",
+        Refusal::Channel => "channel",
+        Refusal::Amount => "amount",
+        Refusal::Receiver => "receiver",
+        Refusal::Claimer => "claimer",
+        Refusal::Token => "token",
+        Refusal::Delay => "delay",
+        Refusal::Payer => "payer",
+        Refusal::Signature => "signature",
+        Refusal::Balance => "balance",
+        Refusal::Claimed => "claimed",
+    };
+    name.to_string()
+}
+
+fn troubled(it: Trouble) -> String {
+    let name = match it {
+        Trouble::Busy => "busy",
+        Trouble::Ask => "ask",
+        Trouble::Refused(it) => return refusal(it),
+        Trouble::Changed => "changed",
+        Trouble::OtherPayment => "other_payment",
+        Trouble::NotReserved => "not_reserved",
+        Trouble::Locked => "locked",
+        Trouble::Unreadable => "unreadable",
+        Trouble::File(_) => "file",
+    };
+    name.to_string()
+}

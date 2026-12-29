@@ -5,6 +5,7 @@ import {
   shouldFollowRedirect,
   downgradeForRedirect,
   stripContentHeaders,
+  stripCrossOriginHeaders,
 } from './redirect.mjs';
 
 test('only 301/302/303/307/308 are followed, like fetch', () => {
@@ -39,4 +40,17 @@ test('stripContentHeaders drops the body headers and keeps the rest', () => {
   const headers = { 'content-length': '11', 'content-type': 'application/json', accept: '*/*' };
   assert.deepEqual(stripContentHeaders(headers), { accept: '*/*' });
   assert.deepEqual(headers, { 'content-length': '11', 'content-type': 'application/json', accept: '*/*' });
+});
+
+test('a cross-origin hop drops Authorization and Cookie, a same-origin hop keeps them', () => {
+  const headers = { authorization: 'Bearer t', cookie: 's=1', host: 'api.example', accept: '*/*', 'content-type': 'application/json' };
+  assert.deepEqual(
+    stripCrossOriginHeaders(headers, 'https://api.example/dl', 'https://storage.example/file'),
+    { accept: '*/*', 'content-type': 'application/json' },
+  );
+  assert.deepEqual(stripCrossOriginHeaders(headers, 'https://api.example/dl', 'https://api.example/next'), headers);
+  // A scheme or port change is another origin too.
+  assert.equal(stripCrossOriginHeaders(headers, 'https://api.example/dl', 'http://api.example/dl').authorization, undefined);
+  assert.equal(stripCrossOriginHeaders(headers, 'https://api.example/dl', 'https://api.example:8443/dl').authorization, undefined);
+  assert.deepEqual(headers.authorization, 'Bearer t', 'the original headers are not mutated');
 });

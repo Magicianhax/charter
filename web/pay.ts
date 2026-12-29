@@ -41,7 +41,8 @@ export interface PayDeps {
 /**
  * Batch off for the rest of this page: set when the door answered a batch payment with a 402 twice in a
  * row, once with the page's record and once rebuilt from chain (the facilitator would not take the
- * deposit, or the channel is out of step in a way the chain does not explain). The ticker's retry then pays exact.
+ * deposit, or the channel is out of step in a way the chain does not explain). The same tick then pays
+ * exact, and every later tick on this page pays exact directly.
  */
 export const batchState = { disabled: false };
 
@@ -60,17 +61,25 @@ export function makePost(d: PayDeps): (index: number) => Promise<Answer> {
       if (door.network !== BASE_NETWORK) throw new Error(UNEXPECTED_PAYMENT);
       const batch = d.store !== undefined && !batchState.disabled;
       const expected = { network: BASE_NETWORK, asset: BASE_USDC, amount: BigInt(offer.tickPrice), payTo: door.payTo };
-      const channel = d.store === undefined ? undefined : { session: sessionSigner(d.wallet.address, d.store), storage: channelStorage(d.wallet.address, d.store), batch };
+      let scheme: string | undefined;
+      const channel =
+        d.store === undefined
+          ? undefined
+          : { session: sessionSigner(d.wallet.address, d.store), storage: channelStorage(d.wallet.address, d.store), batch, onScheme: (s: string) => void (scheme = s) };
       const url = new URL(`/v1/leases/${d.leaseId}/ticks`, d.origin).href;
       const init = { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ index }) };
       let answer = await call(payFetchFor(d.wallet.address, d.wallet.eth, expected, d.fetch, channel), url, init);
-      if (batch && answer.status === 402 && d.store !== undefined) {
+      if (batch && scheme === 'batch-settlement' && answer.status === 402 && d.store !== undefined) {
         // The batch payment was refused. The page's record of the channel is the usual reason (the door
         // refunded it after the last lease): forget it and pay once more, this time from the chain's view.
         forgetChannels(d.wallet.address, d.store);
+        scheme = undefined;
         answer = await call(payFetchFor(d.wallet.address, d.wallet.eth, expected, d.fetch, channel), url, init);
-        // Refused again with the chain's own numbers: this page pays exact from here on.
-        if (answer.status === 402) batchState.disabled = true;
+        // Refused again with the chain's own numbers: fall back to exact now, and keep batch off for this page.
+        if (scheme === 'batch-settlement' && answer.status === 402) {
+          batchState.disabled = true;
+          answer = await call(payFetchFor(d.wallet.address, d.wallet.eth, expected, d.fetch, { ...channel!, batch: false }), url, init);
+        }
       }
       return answer;
     }

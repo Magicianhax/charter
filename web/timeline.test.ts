@@ -55,3 +55,18 @@ test('a stale status never adds an event: the lease only moves forward', () => {
   observe(s, { ...base, state: 'awaiting_first_tick' }, 3_000);
   assert.equal(s.events.length, 1);
 });
+
+test('a closed reason named like an Object.prototype member reads as a plain close (#627)', () => {
+  const s = newTimeline();
+  observe(s, { ...base, state: 'closed', closedReason: 'constructor' as Lease['closedReason'] }, 2_000);
+  assert.ok(texts(s).includes('Lease closed.'), texts(s).join(' | '));
+});
+
+test('a first state named like an Object.prototype member does not hide the machine starting (#627)', () => {
+  const s = newTimeline();
+  observe(s, { ...base, state: 'constructor' as Lease['state'], paidIntervals: 0 }, 1_000);
+  observe(s, { ...base, state: 'running', paidIntervals: 1, paidThrough: 31_000 }, 2_000);
+  observe(s, { ...base, state: 'done', paidIntervals: 2 }, 3_000);
+  assert.equal(texts(s).filter((t) => t === 'Machine started. The job is running.').length, 1, texts(s).join(' | '));
+  assert.ok(texts(s).includes('Job finished.'), texts(s).join(' | '));
+});

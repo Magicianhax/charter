@@ -53,6 +53,8 @@ export interface ChannelOptions {
   storage: ClientChannelStorage;
   /** False after the door refused a batch payment: this page then pays exact only. */
   batch: boolean;
+  /** Called with the chosen x402 scheme ('batch-settlement' or 'exact') right before signing. */
+  onScheme?: (scheme: string) => void;
 }
 
 const SCHEMES = ['batch-settlement', 'exact'] as const;
@@ -93,7 +95,10 @@ export function payFetchFor(address: `0x${string}`, eth: Eip1193, expected: Expe
         .filter((r) => matches(r, expected) && (batch || r.scheme === 'exact'))
         .sort((a, b) => SCHEMES.indexOf(a.scheme as (typeof SCHEMES)[number]) - SCHEMES.indexOf(b.scheme as (typeof SCHEMES)[number])))
     // And once one is chosen, check it again before anything is signed.
-    .onBeforePaymentCreation(async ({ selectedRequirements }) =>
-      matches(selectedRequirements, expected) ? undefined : { abort: true, reason: UNEXPECTED_PAYMENT });
+    .onBeforePaymentCreation(async ({ selectedRequirements }) => {
+      if (!matches(selectedRequirements, expected)) return { abort: true, reason: UNEXPECTED_PAYMENT };
+      channel?.onScheme?.(selectedRequirements.scheme);
+      return undefined;
+    });
   return wrapFetchWithPayment(fetchImpl, client) as typeof fetch;
 }

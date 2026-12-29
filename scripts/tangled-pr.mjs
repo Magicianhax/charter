@@ -146,7 +146,8 @@ export function tangled({ fetcher, git, account }) {
       throw new Refused(`${branch} is not pushed at ${head.slice(0, 10)}. Push it first: git push ${pushAddress(fork)} ${branch}`);
     git('fetch', '--quiet', `https://tangled.org/${UPSTREAM}`, `refs/heads/${TARGET}`);
     const base = git('merge-base', 'FETCH_HEAD', head);
-    const files = git('diff', '--name-only', base, head).split('\n').filter(Boolean);
+    // -z: raw NUL-separated paths; plain --name-only quotes non-ASCII names, hiding a .github/ prefix.
+    const files = git('diff', '--name-only', '-z', base, head).split('\0').filter(Boolean);
     if (files.length === 0) throw new Refused(`${branch} changes nothing against ${TARGET}`);
     const held = files.filter((file) => file.startsWith('.github/'));
     if (held.length > 0) throw new Refused(`changes under .github/ are not taken through Tangled: ${held.join(', ')}`);

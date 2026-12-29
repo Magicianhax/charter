@@ -1,4 +1,5 @@
-// Bundles the storefront into web/dist: app.js, grants.js, allow.js, residents.js and bounties.js (esbuild); index.html, home.html, home.css, agents.html, grants.html, residents.html, bounties.html, rattle.html, rattle-checks.json, allow.html, privacy.html, llms.txt, style.css, fonts/, openhuman/SKILL.md, well-known/x402list.txt, well-known/sealkeeper-claim.txt and well-known/agent-registration.json (copied).
+// Bundles the storefront into web/dist: app.js, grants.js, allow.js, residents.js and bounties.js (esbuild); index.html, home.html, home.css, agents.html, grants.html, residents.html, bounties.html, rattle.html, rattle-checks.json, allow.html, privacy.html, llms.txt, robots.txt, sitemap.xml, style.css, fonts/, openhuman/SKILL.md, well-known/x402list.txt, well-known/sealkeeper-claim.txt and well-known/agent-registration.json (copied).
+// With a folder as its argument it writes there instead.
 import { copyFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,7 +7,7 @@ import { build } from 'esbuild';
 import { buildRattlePage } from './rattle-page.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const out = join(root, 'web', 'dist');
+const out = process.argv[2] ?? join(root, 'web', 'dist');
 mkdirSync(out, { recursive: true });
 
 await build({
@@ -21,7 +22,7 @@ await build({
   logLevel: 'info',
 });
 
-for (const f of ['index.html', 'home.html', 'home.css', 'agents.html', 'grants.html', 'residents.html', 'bounties.html', 'allow.html', 'privacy.html', 'llms.txt', 'style.css', 'favicon.svg']) copyFileSync(join(root, 'web', f), join(out, f));
+for (const f of ['index.html', 'home.html', 'home.css', 'agents.html', 'grants.html', 'residents.html', 'bounties.html', 'allow.html', 'privacy.html', 'llms.txt', 'robots.txt', 'sitemap.xml', 'style.css', 'favicon.svg']) copyFileSync(join(root, 'web', f), join(out, f));
 // The /rattle page, its list written into the HTML, and the rows served at /v1/rattle-checks.
 await buildRattlePage(root, out);
 // The skill an OpenHuman agent in a home installs: served at /openhuman/SKILL.md.

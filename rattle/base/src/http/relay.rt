@@ -1,0 +1,707 @@
+//! Passes a request on to a port of this machine, and its answer back, in pieces: the bodies may have any size, and only a few pieces of 64 KiB are held at
+//! once. For the web names of homes (src/web.rt of the host), where both sides are strangers.
+//!
+//! **What is passed is written anew.** The heads are read by the rules of head.rt and written by its functions, and of a body only the bytes that it holds
+//! go on: no extension, no trailer, and nothing that comes after its end. So what one reader could take for the end of a message is not left for the next one to judge.
+//! A request, or an answer, that says its length in two ways or in a way that others read otherwise is refused.
+//!
+//! One thread waits for both sides at once, so an answer may come while the request still goes on. No wait is without end (`Waits`), and
+//! while anything is passed `still` is asked every `still_ms` whether it may be.
+//!
+//! No contract speaks of any of this: that it does not panic, if `still` never does, is proved, and what it passes, and when, is tested.
+
+use std::io::{ErrorKind, Read, Write};
+use std::marker::Unconditional;
+use std::mem;
+use std::net::TcpStream;
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::time::{Duration, Instant};
+
+use super::body::{BodyBad, Chunks, Length, length_of};
+use super::head::{LONGEST, Request, Response, cut, is_called, read_response, says_length, trim, write_request, write_response};
+use super::server::says;
+use super::socket::{after, connect_tcp, head_end, read_some, take, write_by};
+use super::wide::{Values, narrow, widen};
+
+/// The most bytes that are read at once.
+const PIECE: usize = 65536;
+
+/// The most that a length may say: 2^53 - 1. No body here is ever held whole.
+const LARGEST: usize = 9007199254740991;
+
+/// The most in one chunk that comes, which is what 8 hex digits can say. It too is passed as it comes.
+const CHUNK: usize = 4294967295;
+
+/// Headers that belong to one connection, beside those that `Connection` names.
+const HOP: [&[u8]; 8] = [b"connection", b"keep-alive", b"proxy-authenticate", b"proxy-authorization", b"proxy-connection", b"te", b"trailer", b"upgrade"];
+
+// What epoll tells of, or is asked for: bytes to read, room to write, an error, that both sides ended, and that the other side sends no more.
+const IN: u32 = 1;
+const OUT: u32 = 4;
+const GONE: u32 = 24;
+const ENDED: u32 = 8192;
+
+/// How long is waited for what, in milliseconds.
+#[derive(Clone, Copy)]
+pub struct Waits {
+    /// For the head of the answer, from the last byte of the request that the other side took.
+    pub answer_ms: u64,
+    /// For the whole request, from its head.
+    pub request_ms: u64,
+    /// For a client to take any of what waits for it.
+    pub taken_ms: u64,
+    /// How many bytes a second a client has to take of what `give` sends, on average since it began, beyond `taken_ms`.
+    pub least_rate: u64,
+    /// Between two questions of whether this may go on.
+    pub still_ms: u64,
+}
+
+/// What became of a request.
+#[derive(Clone, Copy)]
+pub enum Relayed {
+    /// All of the answer was passed. The client may ask again on this connection if it `goes_on`.
+    Done { goes_on: bool },
+    /// Only a part of the answer was passed, or the client left. The connection has to be closed, so that the client does not take the part for the whole.
+    Cut,
+    /// The client was sent nothing of an answer. It `is_late` if the other side was there, or may have been, and gave none in time, or `still` said no.
+    NoAnswer { is_late: bool },
+}
+
+/// Whether a request may be passed on: its length is said in one way, or not at all, and `Connection` does not name what says where it goes or where it ends.
+/// Someone who drops what is named there would read another request.
+pub fn may_pass(request: &Request) -> bool {
+    request.method.as_str() != "CONNECT" && length_of(request.headers.as_slice(), LARGEST).is_ok() && names_no_frame(request.headers.as_slice())
+}
+
+/// Whether a request has a body.
+pub fn has_body(request: &Request) -> bool {
+    !matches!(length_of(request.headers.as_slice(), 0), Ok(Length::None) | Ok(Length::Fixed(0)))
+}
+
+fn names_no_frame(headers: &[(String, String)]) -> bool {
+    !says(headers, b"connection", b"host") && !says(headers, b"connection", b"content-length") && !says(headers, b"connection", b"transfer-encoding")
+}
+
+/// Passes `request` to `port` of 127.0.0.1, and the answer to `client`. `values` are those of its headers that head.rt does not take, as in the answer too. `buffer` has what came from the client after the head, and gets what comes after the
+/// request. If it `closes`, the client is told that this is the last answer.
+///
+/// `still` is asked once the connection is there and before a byte goes over it, and then every `still_ms`. **So a port that has become another's since it
+/// was looked up is sent nothing.**
+#[unconfined]
+pub fn pass<F>(client: &TcpStream, buffer: &mut Vec<u8>, request: &Request, values: &Values, port: u16, closes: bool, waits: Waits, still: &F) -> Relayed
+where
+    F: Fn() -> bool + Unconditional,
+    requires never_panics { (call self it : _) → F-Fn.call-allows call self it panic → ⊥ }
+    panics_only_if { ⊥ }
+{
+    let late = Relayed::NoAnswer { is_late: true };
+    let absent = Relayed::NoAnswer { is_late: false };
+    let Ok(length) = length_of(request.headers.as_slice(), LARGEST) else { return absent; };
+    let Some(head) = request_head(request, values, length) else { return absent; };
+    let Ok(until) = after(waits.answer_ms) else { return late; };
+    let mut address = "127.0.0.1:".to_string();
+    address.push_str(port.to_string().as_str());
+    let Ok(home) = connect_tcp(address.as_str(), until) else {
+        return if after(0).is_ok_and(|now| now < until) { absent } else { late };
+    };
+    if !still() {
+        return late;
+    }
+    let body = Body::new(length, matches!(length, Length::Chunked));
+    // It waits to be asked for its body, and has sent none.
+    if !body.is_over && buffer.len() == 0 && !request.is_old && says(request.headers.as_slice(), b"expect", b"100-continue") {
+        if write_by(client, b"HTTP/1.1 100 Continue\r\n\r\n", until).is_err() {
+            return Relayed::Cut;
+        }
+    }
+    let Ok(epoll) = u32::try_from(linux::epoll_create1(0x80000)) else { return absent; };
+    let mut it = Relay {
+        epoll,
+        client: Side { stream: client, waiting: Vec::new(), asked: 0, is_dead: false },
+        home: Side { stream: &home, waiting: head, asked: 0, is_dead: false },
+        request: body,
+        answer: None,
+        from_home: Vec::new(),
+        room: LONGEST,
+        is_head: request.method.as_str() == "HEAD",
+        is_old: request.is_old,
+        closes: closes || request.is_old || says(request.headers.as_slice(), b"connection", b"close"),
+    };
+    let done = if client.set_nonblocking(true).is_ok() && home.set_nonblocking(true).is_ok() { it.run(buffer, waits, still) } else { absent };
+    // Nothing else has this descriptor.
+    unsafe { linux::close(epoll) };
+    if client.set_nonblocking(false).is_err() { Relayed::Cut } else { done }
+}
+
+/// Sends a head and a body that is in memory, in pieces, and asks `still` in between, also when nothing is taken. False if the client left, took nothing for `taken_ms`, was
+/// slower than `least_rate`, or `still` said no: then the connection has to be closed.
+///
+/// So a body is in memory for no longer than `taken_ms` and the time that it takes at that rate, however its client behaves, and one who is never slower than that gets all of it.
+#[unconfined]
+pub fn give<F>(client: &TcpStream, head: &[u8], body: &[u8], waits: Waits, still: &F) -> bool
+where
+    F: Fn() -> bool + Unconditional,
+    requires never_panics { (call self it : _) → F-Fn.call-allows call self it panic → ⊥ }
+    panics_only_if { ⊥ }
+{
+    let Ok(begun) = Instant::try_now() else { return false; };
+    let (mut asked_at, mut taken_at, mut taken): (u64, u64, u64) = (0, 0, 0);
+    let mut first = head;
+    let mut rest = body;
+    let mut client = client;
+    loop {
+        if first.len() == 0 {
+            if rest.len() == 0 {
+                return true;
+            }
+            (first, rest) = rest.split_at(if rest.len() < PIECE { rest.len() } else { PIECE });
+        }
+        if client.set_write_timeout(Some(Duration::from_millis(slice(waits)))).is_err() {
+            return false;
+        }
+        let written = client.write(first);
+        let Some(now) = since(begun) else { return false; };
+        match written {
+            Ok(0) => return false,
+            Ok(count) => {
+                let Some((_, after)) = first.split_at_checked(count) else { return false; };
+                first = after;
+                taken_at = now;
+                taken = taken.saturating_add(count as u64);
+            }
+            Err(error) if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
+                if now.saturating_sub(taken_at) >= waits.taken_ms {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+        let earned = taken.saturating_mul(1000).checked_div(waits.least_rate).unwrap_or(u64::MAX);
+        if first.len() > 0 && now > waits.taken_ms.saturating_add(earned) {
+            return false;
+        }
+        if now.saturating_sub(asked_at) >= waits.still_ms {
+            asked_at = now;
+            if !still() {
+                return false;
+            }
+        }
+    }
+}
+
+/// Writes a few bytes, which take no longer than that. False if they were not all taken.
+#[unconfined]
+pub fn put(client: &TcpStream, bytes: &[u8], ms: u64) -> bool {
+    match after(ms) {
+        Ok(until) => write_by(client, bytes, until).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Waits for the first bytes of the next request. False if the client left, or sent none for so long.
+#[unconfined]
+pub fn waits_for_next(client: &TcpStream, buffer: &mut Vec<u8>, ms: u64) -> bool {
+    if buffer.len() > 0 {
+        return true;
+    }
+    match after(ms) {
+        Ok(until) => read_some(client, buffer, until).is_ok(),
+        Err(_) => false,
+    }
+}
+
+// ---- Time
+
+/// Milliseconds since then.
+#[unconfined]
+fn since(begun: Instant) -> Option<u64> {
+    let Ok(now) = Instant::try_now() else { return None; };
+    u64::try_from(now.saturating_duration_since(begun).as_millis()).ok()
+}
+
+/// The longest that one wait lasts, so that every other time is looked at in time.
+fn slice(waits: Waits) -> u64 {
+    let mut least = waits.still_ms;
+    for ms in [waits.answer_ms, waits.request_ms, waits.taken_ms, 1000] {
+        if ms < least {
+            least = ms;
+        }
+    }
+    if least == 0 { 1 } else { least }
+}
+
+// ---- Heads
+
+/// The head of the request as the other side gets it.
+fn request_head(request: &Request, values: &Values, length: Length) -> Option<Vec<u8>> {
+    let (mut headers, raw) = passed(request.headers.as_slice(), values);
+    headers.push(("connection", "close"));
+    let said = match length {
+        Length::Fixed(count) => count,
+        _ => 0,
+    };
+    let head = write_request(request.method.as_str(), request.target.as_str(), headers.as_slice(), said)?;
+    let head = widen(head, raw.as_slice())?;
+    match length {
+        Length::Fixed(_) => Some(head),
+        Length::Chunked => framed(head, b"Transfer-Encoding: chunked\r\n"),
+        Length::None => framed(head, b""),
+    }
+}
+
+/// The headers that go on, in the order that they came, and one that came twice goes on twice. With them, for each, what `values` has of it.
+///
+/// `Expect` goes on too, as RFC 9110 asks. This side has answered a `100-continue` itself by then, and the home's 100 is passed over.
+fn passed<'a>(headers: &'a [(String, String)], values: &'a Values) -> (Vec<(&'a str, &'a str)>, Vec<&'a [u8]>) {
+    let mut out: Vec<(&str, &str)> = Vec::new();
+    let mut raw: Vec<&[u8]> = Vec::new();
+    let mut place: usize = 0;
+    for (name, value) in headers {
+        let bytes = name.as_bytes();
+        if !is_hop(bytes) && !says_length(bytes) && !says(headers, b"connection", bytes) {
+            out.push((name.as_str(), value.as_str()));
+            raw.push(values.at(place));
+        }
+        place = place.saturating_add(1);
+    }
+    (out, raw)
+}
+
+fn is_hop(name: &[u8]) -> bool {
+    for key in HOP {
+        if is_called(name, key) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A head that was written for a body of no bytes, with this line in the place of its last one, `Content-Length: 0`.
+fn framed(head: Vec<u8>, line: &[u8]) -> Option<Vec<u8>> {
+    let kept = head.as_slice().strip_suffix(b"Content-Length: 0\r\n\r\n")?;
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(kept);
+    out.extend_from_slice(line);
+    out.extend_from_slice(b"\r\n");
+    Some(out)
+}
+
+// ---- Bodies
+
+/// A body on its way through.
+#[derive(Drop)]
+struct Body {
+    /// What is still to come: so many bytes, or chunks, or all until the other side ends.
+    form: Length,
+    chunks: Chunks,
+    /// Whether it is written in chunks. If not, only its bytes are.
+    to_chunks: bool,
+    is_over: bool,
+}
+
+impl Body {
+    /// `None` is a body of no bytes.
+    fn new(form: Length, to_chunks: bool) -> Body {
+        let is_over = matches!(form, Length::None | Length::Fixed(0));
+        Body { form, chunks: Chunks::new(CHUNK), to_chunks, is_over }
+    }
+
+    /// One that lasts until the other side ends.
+    fn to_end(to_chunks: bool) -> Body {
+        Body { form: Length::None, chunks: Chunks::new(CHUNK), to_chunks, is_over: false }
+    }
+
+    /// Moves what it can from `from` to `to`.
+    fn pass(&mut self, from: &mut Vec<u8>, to: &mut Vec<u8>) -> Result<(), BodyBad> {
+        if self.is_over || from.len() == 0 {
+            return Ok(());
+        }
+        match self.form {
+            Length::Fixed(left) => {
+                let piece = take(from, left);
+                let left = left.saturating_sub(piece.len());
+                self.form = Length::Fixed(left);
+                self.is_over = left == 0;
+                self.write(piece.as_slice(), to);
+            }
+            Length::Chunked => {
+                let mut chunks = mem::replace(&mut self.chunks, Chunks::new(CHUNK));
+                if !chunks.is_within() {
+                    return Err(BodyBad::Syntax);
+                }
+                let (used, is_whole) = chunks.add(from.as_slice())?;
+                let _ = take(from, used);
+                let piece = chunks.take_body();
+                self.chunks = chunks;
+                self.is_over = is_whole;
+                self.write(piece.as_slice(), to);
+            }
+            Length::None => {
+                let count = from.len();
+                let piece = take(from, count);
+                self.write(piece.as_slice(), to);
+            }
+        }
+        if self.is_over {
+            self.finish(to);
+        }
+        Ok(())
+    }
+
+    /// The other side sends no more. False if there should have been more.
+    fn end(&mut self, to: &mut Vec<u8>) -> bool {
+        if !self.is_over && matches!(self.form, Length::None) {
+            self.is_over = true;
+            self.finish(to);
+        }
+        self.is_over
+    }
+
+    fn write(&self, piece: &[u8], to: &mut Vec<u8>) {
+        if piece.len() == 0 {
+            return;
+        }
+        if self.to_chunks {
+            write_hex(piece.len(), to);
+            to.extend_from_slice(b"\r\n");
+        }
+        to.extend_from_slice(piece);
+        if self.to_chunks {
+            to.extend_from_slice(b"\r\n");
+        }
+    }
+
+    fn finish(&self, to: &mut Vec<u8>) {
+        if self.to_chunks {
+            to.extend_from_slice(b"0\r\n\r\n");
+        }
+    }
+}
+
+/// The number in hex, with no zero before it.
+fn write_hex(n: usize, to: &mut Vec<u8>) {
+    let mut shift: u32 = 64;
+    let mut is_led = false;
+    while shift > 0 {
+        shift = shift.saturating_sub(4);
+        let digit = (n.checked_shr(shift).unwrap_or(0) % 16) as u8;
+        if digit > 0 || is_led || shift == 0 {
+            is_led = true;
+            to.push(if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) });
+        }
+    }
+}
+
+// ---- Both sides at once
+
+/// One of the two connections, and what waits to be written to it.
+#[derive(Drop)]
+struct Side<'a> {
+    stream: &'a TcpStream,
+    waiting: Vec<u8>,
+    /// What epoll was last asked about it. 0: it does not have it.
+    asked: u32,
+    /// It takes nothing more.
+    is_dead: bool,
+}
+
+/// What a read or a write gave.
+#[derive(Clone, Copy)]
+enum Moved {
+    Some,
+    /// Not now.
+    Nothing,
+    End,
+    Failed,
+}
+
+#[derive(Drop)]
+struct Relay<'a> {
+    epoll: u32,
+    client: Side<'a>,
+    home: Side<'a>,
+    request: Body,
+    /// None until its head is there.
+    answer: Option<Body>,
+    /// What came from the home and was not passed yet.
+    from_home: Vec<u8>,
+    /// How long the heads that are still to come may be, all together.
+    room: usize,
+    is_head: bool,
+    is_old: bool,
+    /// Whether this is the last answer on the client's connection. It counts once the head is written.
+    closes: bool,
+}
+
+impl<'a> Relay<'a> {
+    #[unconfined]
+    fn run<F>(&mut self, buffer: &mut Vec<u8>, waits: Waits, still: &F) -> Relayed
+    where
+        F: Fn() -> bool + Unconditional,
+        panics_only_if { (call it : _) × F-Fn.call-allows call still it panic }
+    {
+        let late = Relayed::NoAnswer { is_late: true };
+        let Ok(begun) = Instant::try_now() else { return late; };
+        // When `still` was last asked, when the home last took a byte, and when the client did or had nothing to take.
+        let (mut asked_at, mut sent_at, mut taken_at): (u64, u64, u64) = (0, 0, 0);
+        let mut room: Vec<u8> = Vec::new();
+        room.resize(PIECE, 0);
+        let slice = slice(waits);
+        loop {
+            // What came with the head goes first.
+            if self.home.waiting.len() < PIECE && self.request.pass(buffer, &mut self.home.waiting).is_err() {
+                return self.broken();
+            }
+            let is_answered = self.answer.is_some();
+            if self.is_answer_over() && self.client.waiting.len() == 0 {
+                return Relayed::Done { goes_on: !self.closes };
+            }
+
+            let mut of_client = if self.request.is_over { ENDED } else { 0 };
+            if !self.request.is_over && !self.home.is_dead && self.home.waiting.len() < PIECE {
+                of_client |= IN;
+            }
+            if self.client.waiting.len() > 0 {
+                of_client |= OUT;
+            }
+            let mut of_home = 0;
+            if !self.is_answer_over() && self.client.waiting.len() == 0 {
+                of_home |= IN;
+            }
+            if self.home.waiting.len() > 0 && !self.home.is_dead {
+                of_home |= OUT;
+            }
+            if !self.client.ask(self.epoll, of_client, 0) || !self.home.ask(self.epoll, of_home, 1) {
+                return self.broken();
+            }
+            let Some((at_client, at_home)) = told(self.epoll, slice) else { return self.broken(); };
+            let Some(now) = since(begun) else { return self.broken(); };
+
+            if at_home & (OUT | GONE) > 0 && of_home & OUT > 0 {
+                match self.home.write() {
+                    Moved::Some => sent_at = now,
+                    // It may have answered before it closed.
+                    Moved::End | Moved::Failed => {
+                        self.home.is_dead = true;
+                        self.home.waiting.clear();
+                    }
+                    Moved::Nothing => {}
+                }
+            }
+            if at_client & (OUT | GONE) > 0 && of_client & OUT > 0 {
+                match self.client.write() {
+                    Moved::Some => taken_at = now,
+                    Moved::End | Moved::Failed => return Relayed::Cut,
+                    Moved::Nothing => {}
+                }
+            }
+            if at_client & (IN | GONE) > 0 && of_client & IN > 0 {
+                match read(self.client.stream, room.as_mut_slice(), buffer) {
+                    Moved::End | Moved::Failed => return Relayed::Cut,
+                    _ => {}
+                }
+            } else if at_client & (GONE | ENDED) > 0 && of_client & ENDED > 0 {
+                return Relayed::Cut;
+            }
+            if at_home & (IN | GONE) > 0 && of_home & IN > 0 {
+                match read(self.home.stream, room.as_mut_slice(), &mut self.from_home) {
+                    Moved::Some => {
+                        if !self.take_answer() {
+                            return self.broken();
+                        }
+                    }
+                    Moved::End => {
+                        let is_whole = match &mut self.answer {
+                            Some(body) => body.end(&mut self.client.waiting),
+                            None => false,
+                        };
+                        if !is_whole {
+                            return self.broken();
+                        }
+                    }
+                    Moved::Failed => return self.broken(),
+                    Moved::Nothing => {}
+                }
+                if self.client.waiting.len() > 0 {
+                    taken_at = now;
+                }
+            }
+
+            if !is_answered && self.answer.is_none() && now.saturating_sub(sent_at) >= waits.answer_ms {
+                return late;
+            }
+            if !self.request.is_over && now >= waits.request_ms {
+                return if self.answer.is_some() { Relayed::Cut } else { late };
+            }
+            if self.client.waiting.len() > 0 && now.saturating_sub(taken_at) >= waits.taken_ms {
+                return Relayed::Cut;
+            }
+            if now.saturating_sub(asked_at) >= waits.still_ms {
+                asked_at = now;
+                if !still() {
+                    return if self.answer.is_some() { Relayed::Cut } else { late };
+                }
+            }
+        }
+    }
+
+    /// What a failure comes to: nothing was sent, or a part.
+    fn broken(&self) -> Relayed {
+        if self.answer.is_some() { Relayed::Cut } else { Relayed::NoAnswer { is_late: false } }
+    }
+
+    fn is_answer_over(&self) -> bool {
+        match &self.answer {
+            Some(body) => body.is_over,
+            None => false,
+        }
+    }
+
+    /// Takes the head of the answer, once it is whole, and passes what there is of its body. False if it is refused.
+    fn take_answer(&mut self) -> bool {
+        while self.answer.is_none() {
+            let Some(end) = head_end(self.from_home.as_slice()) else { return self.from_home.len() < self.room; };
+            if end > self.room {
+                return false;
+            }
+            self.room = self.room.saturating_sub(end);
+            let head = take(&mut self.from_home, end);
+            let (head, values) = narrow(head.as_slice());
+            let Ok(response) = read_response(head.as_slice()) else { return false; };
+            if response.status == 101 {
+                return false;
+            }
+            // One before the answer is passed over.
+            if response.status >= 200 && !self.begin(&response, &values) {
+                return false;
+            }
+        }
+        let Some(body) = &mut self.answer else { return false; };
+        body.pass(&mut self.from_home, &mut self.client.waiting).is_ok()
+    }
+
+    /// Writes the head of the answer for the client. False if it is refused.
+    fn begin(&mut self, response: &Response, values: &Values) -> bool {
+        let Ok(length) = length_of(response.headers.as_slice(), LARGEST) else { return false; };
+        if !names_no_frame(response.headers.as_slice()) {
+            return false;
+        }
+        // What the client still sends goes on to the home, and nobody could tell where the next request starts if the home has gone.
+        if !self.request.is_over {
+            self.closes = true;
+        }
+        let has_none = response.status == 204 || response.status == 304;
+        // No chunks for a client of HTTP/1.0: there the end is that of the connection, and `closes` holds.
+        let to_chunks = !has_none && !self.is_old && (matches!(length, Length::Chunked) || (matches!(length, Length::None) && !self.is_head));
+        let (mut headers, raw) = passed(response.headers.as_slice(), values);
+        if self.closes {
+            headers.push(("Connection", "close"));
+        }
+        let said = match length {
+            Length::Fixed(count) if !has_none => Some(count),
+            _ => None,
+        };
+        let Some(head) = write_response(response.status, headers.as_slice(), said.unwrap_or(0)) else { return false; };
+        let Some(head) = widen(head, raw.as_slice()) else { return false; };
+        let head = if said.is_some() {
+            Some(head)
+        } else {
+            framed(head, if to_chunks { b"Transfer-Encoding: chunked\r\n" } else { b"" })
+        };
+        let Some(head) = head else { return false; };
+        self.client.waiting.extend_from_slice(head.as_slice());
+        self.answer = Some(if has_none || self.is_head {
+            Body::new(Length::None, false)
+        } else if matches!(length, Length::None) {
+            Body::to_end(to_chunks)
+        } else {
+            Body::new(length, to_chunks)
+        });
+        true
+    }
+}
+
+impl<'a> Side<'a> {
+    /// Asks epoll for these events of it, if that is not what it was asked last. With 0 it is taken out, since epoll tells of an error unasked.
+    #[unconfined]
+    fn ask(&mut self, epoll: u32, events: u32, name: u8) -> bool {
+        if events == self.asked {
+            return true;
+        }
+        let Ok(descriptor) = u32::try_from(self.stream.as_raw_fd()) else { return false; };
+        let [a, b, c, d] = events.to_le_bytes();
+        let event = [a, b, c, d, name, 0, 0, 0, 0, 0, 0, 0];
+        let done = if events == 0 {
+            linux::epoll_ctl_del(epoll, 2, descriptor)
+        } else if self.asked == 0 {
+            linux::epoll_ctl_add(epoll, 1, descriptor, Some(event.as_slice()))
+        } else {
+            linux::epoll_ctl_mod(epoll, 3, descriptor, Some(event.as_slice()))
+        };
+        self.asked = events;
+        done == 0
+    }
+
+    /// Writes some of what waits.
+    #[unconfined]
+    fn write(&mut self) -> Moved {
+        let mut stream = self.stream;
+        match stream.write(self.waiting.as_slice()) {
+            Ok(0) => Moved::End,
+            Ok(count) if count >= self.waiting.len() => {
+                self.waiting.clear();
+                Moved::Some
+            }
+            Ok(count) => {
+                let _ = take(&mut self.waiting, count);
+                Moved::Some
+            }
+            Err(error) if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => Moved::Nothing,
+            Err(_) => Moved::Failed,
+        }
+    }
+}
+
+/// Adds what there is to `to`, at most a piece.
+#[unconfined]
+fn read(mut stream: &TcpStream, room: &mut [u8], to: &mut Vec<u8>) -> Moved {
+    match stream.read(room) {
+        Ok(0) => Moved::End,
+        Ok(count) => match room.split_at_checked(count) {
+            Some((came, _)) => {
+                to.extend_from_slice(came);
+                Moved::Some
+            }
+            None => Moved::Failed,
+        },
+        Err(error) if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => Moved::Nothing,
+        Err(_) => Moved::Failed,
+    }
+}
+
+/// Waits at most `ms`, and gives what happened at the client and at the home. None if Linux does not say.
+#[unconfined]
+fn told(epoll: u32, ms: u64) -> Option<(u32, u32)> {
+    let Ok(ms) = u32::try_from(ms) else { return None; };
+    let mut events = [0; 24];
+    let count = linux::epoll_wait(epoll, events.as_mut_slice(), 2, ms);
+    // A signal ended it.
+    if count == -4 {
+        return Some((0, 0));
+    }
+    if count < 0 {
+        return None;
+    }
+    let (mut at_client, mut at_home): (u32, u32) = (0, 0);
+    let [a, b, c, d, first, _, _, _, _, _, _, _, e, f, g, h, second, _, _, _, _, _, _, _] = events;
+    if count > 0 {
+        let it = u32::from_le_bytes([a, b, c, d]);
+        if first == 0 { at_client = it; } else { at_home = it; }
+    }
+    if count > 1 {
+        let it = u32::from_le_bytes([e, f, g, h]);
+        if second == 0 { at_client = it; } else { at_home = it; }
+    }
+    Some((at_client, at_home))
+}

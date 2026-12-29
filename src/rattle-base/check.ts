@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** Answers questions about rattle/base (rattle/check/src/main.rt). x86-64 Linux with AVX2 only. */
@@ -12,13 +13,19 @@ function frame(first: number, bytes: Uint8Array): Buffer {
   return Buffer.concat([head, bytes]);
 }
 
+/** `op` is one ASCII character. */
+export type Question = { op: string; bytes: Uint8Array };
+/** The bytes of a refusal are its name. */
+export type Answer = { ok: boolean; bytes: Buffer };
+
 /**
- * Asks one base-check, started with `args`, every question in turn, and gives its answers in that order. `op` is one ASCII
- * character. The bytes of a refusal are its name. Fails when the program ends with a status other than 0, or with another
- * number of answers, or has not ended after `limitMs`, when it is stopped.
+ * Asks one process of a program that answers as rattle/base/src/framed.rt does every question in turn, and gives its answers in
+ * that order. Fails when the program ends with a status other than 0, or with another number of answers, or has not ended
+ * after `limitMs`, when it is stopped.
  */
-export async function ask(questions: Array<{ op: string; bytes: Uint8Array }>, args: string[] = [], limitMs = 60_000): Promise<Array<{ ok: boolean; bytes: Buffer }>> {
-  const child = spawn(CHECK_PROGRAM, args, { stdio: ['pipe', 'pipe', 'inherit'] });
+export async function askProgram(program: string, args: string[], questions: Question[], limitMs = 60_000): Promise<Answer[]> {
+  const name = basename(program);
+  const child = spawn(program, args, { stdio: ['pipe', 'pipe', 'inherit'] });
   const chunks: Buffer[] = [];
   child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
   // A program that ended early takes no more input. Its status says why.
@@ -30,17 +37,20 @@ export async function ask(questions: Array<{ op: string; bytes: Uint8Array }>, a
     child.on('error', reject);
     child.on('close', (status, signal) => resolve(signal ?? `status ${status}`));
   }).finally(() => clearTimeout(timer));
-  if (late) throw new Error(`base-check did not end within ${limitMs} ms`);
-  if (ended !== 'status 0') throw new Error(`base-check ended with ${ended}`);
+  if (late) throw new Error(`${name} did not end within ${limitMs} ms`);
+  if (ended !== 'status 0') throw new Error(`${name} ended with ${ended}`);
 
   const out = Buffer.concat(chunks);
-  const answers: Array<{ ok: boolean; bytes: Buffer }> = [];
+  const answers: Answer[] = [];
   let at = 0;
   while (at < out.length) {
     const end = at + 5 + out.readUInt32LE(at + 1);
     answers.push({ ok: out[at] === 0, bytes: out.subarray(at + 5, end) });
     at = end;
   }
-  if (at !== out.length || answers.length !== questions.length) throw new Error(`base-check gave ${answers.length} answers to ${questions.length} questions`);
+  if (at !== out.length || answers.length !== questions.length) throw new Error(`${name} gave ${answers.length} answers to ${questions.length} questions`);
   return answers;
 }
+
+/** Asks one base-check, started with `args`, as `askProgram` does. */
+export const ask = (questions: Question[], args: string[] = [], limitMs?: number): Promise<Answer[]> => askProgram(CHECK_PROGRAM, args, questions, limitMs);

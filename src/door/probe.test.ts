@@ -9,7 +9,7 @@ import { HostError, type HostApi } from '../tenant/host-api.js';
 import type { JobSpec, Lease, Offer } from '../types.js';
 import { CapitalCapError } from './host-http.js';
 import { capitalAllocator, HostRegistry, hostIdOf } from './hosts.js';
-import { DEFAULT_PROBE_MAX_TICK, PROBE_MAX_WAIT_MS, PROBE_SCRIPT, probeHost, startProbes } from './probe.js';
+import { DEFAULT_PROBE_MAX_TICK, PROBE_MAX_WAIT_MS, PROBE_ROUND_MS, PROBE_SCRIPT, probeHost, startProbes } from './probe.js';
 
 const NONCE = '0123456789abcdef0123456789abcdef';
 const DIGEST = createHash('sha256').update(NONCE).digest('hex');
@@ -372,7 +372,7 @@ async function busyRound(reg: HostRegistry, o: { now: number; perDay: number; bu
   }
 }
 
-test('a listed host answering busy records nothing; the next round probes it again', async () => {
+test('a listed host answering busy records nothing; a door that starts again probes it at once', async () => {
   const reg = newRegistry();
   // A listed host, due again: three busy rounds in a row must not drop it.
   const listed = (reg.register('https://listed.example', 2) as { hostId: string }).hostId;
@@ -380,7 +380,7 @@ test('a listed host answering busy records nothing; the next round probes it aga
   const busyHosts = new Set([listed]);
   const opens: string[] = [];
   for (let i = 0; i < 3; i++) await busyRound(reg, { now: NOW, perDay: 10, busyHosts, opens });
-  assert.equal(opens.length, 3, 'asked every round');
+  assert.equal(opens.length, 3, 'asked at each start');
   assert.equal(reg.get(listed)!.state, 'listed');
   assert.equal(reg.get(listed)!.probes.consecutiveFailed, 0);
   assert.equal(reg.get(listed)!.probes.failed, 0);
@@ -389,6 +389,61 @@ test('a listed host answering busy records nothing; the next round probes it aga
   await busyRound(reg, { now: NOW, perDay: 10, busyHosts, opens });
   assert.equal(reg.get(listed)!.probes.lastAt, NOW);
   assert.equal(reg.get(listed)!.probes.passed, 2);
+});
+
+test('a full host is asked for a lease once an hour, while its offer is read every round', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const reg = newRegistry();
+  const url = 'https://full.example';
+  const full = (reg.register(url, 2) as { hostId: string }).hostId;
+  reg.probeResult(full, true, NOW - 2 * 86_400_000);
+  let now = NOW;
+  let isFull = true;
+  let isDown = false;
+  let reads = 0;
+  const opens: string[] = [];
+  const stop = startProbes({
+    registry: reg, perDay: 10, now: () => now, log: () => undefined, sleep: async () => undefined,
+    depositFor: () => 100_000n, locked: () => 0n, probeMaxTick: DEFAULT_PROBE_MAX_TICK,
+    fetchOffer: async () => (reads++, isDown ? 'bad_offer' : { ...OFFER, id: url }),
+    apiOf: () => {
+      const h = honestHost(new Map(), full, opens);
+      return isFull ? { ...h, open: async (job) => (await h.open(job), { leaseId: 'l1', state: 'closed', closedReason: 'busy' }) } : h;
+    },
+  });
+  // The rounds after the first, each run to its end.
+  const settle = async (): Promise<void> => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+  const rounds = async (n: number): Promise<void> => {
+    for (let i = 0; i < n; i++) {
+      now += PROBE_ROUND_MS;
+      t.mock.timers.tick(PROBE_ROUND_MS);
+      await settle();
+    }
+  };
+  try {
+    await settle();
+    assert.equal(opens.length, 1);
+    await rounds(5);
+    assert.equal(opens.length, 1, 'no lease asked for within the hour');
+    assert.equal(reads, 6, 'the offer is read every round');
+    await rounds(1);
+    assert.equal(opens.length, 2, 'asked again after an hour');
+    assert.equal(reg.get(full)!.probes.failed, 0);
+    isFull = false;
+    await rounds(6);
+    assert.equal(opens.length, 3);
+    assert.equal(reg.get(full)!.probes.lastAt, now, 'a host with room again is probed');
+    // Full again a day later, and then down: seen at the next round, not after the hour.
+    isFull = true;
+    now += 86_400_000;
+    await rounds(1);
+    assert.equal(opens.length, 4);
+    isDown = true;
+    await rounds(1);
+    assert.equal(reg.get(full)!.state, 'hidden');
+  } finally {
+    stop();
+  }
 });
 
 test('a probing host answering busy is a failed probe that uses a first-probe slot, so it cannot hold the line', async () => {
@@ -411,4 +466,14 @@ test('a probing host answering busy is a failed probe that uses a first-probe sl
   assert.equal(reg.get(late)!.state, 'listed');
   assert.equal(reg.get(old)!.state, 'hidden', 'a hidden host answering busy records nothing');
   assert.equal(reg.get(old)!.probes.failed, 1);
+});
+
+test("a probe's tick is said to be booked once it has ended, however it did: no ledger has its cost", async () => {
+  for (const tickError of [undefined, new HostError(500, 'boom')]) {
+    const f = fakeHost(tickError ? { tickError } : {});
+    const told: Array<[string, number, string | undefined]> = [];
+    f.api.booked = (id, index) => void told.push([id, index, f.calls.at(-1)]);
+    await probeHost(f.api, OFFER, { nonce: NONCE, probeMaxTick: DEFAULT_PROBE_MAX_TICK, ...clock() });
+    assert.deepEqual(told, [['l1', 0, 'tick l1 0']]);
+  }
 });

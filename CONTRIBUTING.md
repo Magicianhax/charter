@@ -21,6 +21,13 @@ These are not bugs on the live service, and a pull request for one is closed wit
   the docs do not allow;
 - a date or number beyond what the code's own writers ever produce.
 
+**The door is moving to Rattle.** Until that is done, `src/door/` and `src/x402/` change only for faults that
+touch money or safety on the live service. Say in the description which one it is and how it happens. Other
+pull requests for the door are put on hold, not declined, and are checked again when the new door is in place.
+
+Charter's own servers run the host in `rattle/host/`. A fix in `src/host/` alone does not reach them, so say
+whether the Rattle host has the same fault.
+
 ### Limits
 
 - Have at most three pull requests open at a time. Past three, the newest are closed without review;

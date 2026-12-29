@@ -7,7 +7,7 @@ import { DEFAULT_BANNED } from '../social/files.js';
 import type { Model } from '../social/model.js';
 import { StateStore } from '../social/state.js';
 import { MoltbookError, type MbComment, type MbPost } from './moltbook.js';
-import { approvedPosts, disclosure, liveFacts, OUTSIDE_JUDGE, OUTSIDE_MAX_DAY, outsideGate, proactiveTick, splitPost, TOPICS, type ProactiveDeps } from './proactive.js';
+import { approvedPosts, disclosure, draftCommand, liveFacts, OUTSIDE_JUDGE, OUTSIDE_MAX_DAY, outsideGate, proactiveTick, splitPost, TOPICS, type ProactiveDeps } from './proactive.js';
 import { ResidentStore } from './store.js';
 import { residentTick } from './tick.js';
 
@@ -236,4 +236,51 @@ test('live facts count seven days and leave the operator out', () => {
     'In the last 7 days I sold 1 fit run to customers who are not my operator.',
   ]);
   assert.deepEqual(liveFacts(undefined, 'broken', [], TUE), []);
+});
+
+const bounty = (id: string, status: string) => ({ id, title: `T ${id}`, pay: '4.00', summary: 'S.', checks: 'C.', status, slotsLeft: 1 });
+const APPROVED = [{ topic: 'b', title: 'Old', text: 'Old text', bounties: ['x'] }, { topic: 'next', title: 'Next', text: 'N' }];
+
+test('an approved draft that names bounties is checked against the door before it goes out', async () => {
+  const cases = [
+    { list: [bounty('x', 'open'), bounty('y', 'taken')], title: 'Old' },
+    { list: [bounty('x', 'taken'), bounty('y', 'open')], title: 'My operator pays agents for small tasks. One is open' },
+    { list: [bounty('x', 'taken')], title: 'Next' },
+  ];
+  for (const c of cases) {
+    const r = rig({ approved: APPROVED });
+    r.deps.bounties = async () => ({ closesAt: TUE + 30 * DAY, list: c.list });
+    await r.tick();
+    assert.deepEqual(r.made.map((m) => m.title), [c.title]);
+  }
+});
+
+test('with no answer from the door the draft waits, tells the operator once, and goes out when it answers', async () => {
+  const r = rig({ approved: APPROVED });
+  r.deps.bounties = async () => { throw new Error('door down'); };
+  await r.tick();
+  await r.tick();
+  assert.equal(r.made.length, 0);
+  assert.equal(r.told.filter((t) => /waits/.test(t)).length, 1);
+  r.deps.bounties = async () => ({ closesAt: TUE + 30 * DAY, list: [bounty('x', 'open')] });
+  r.to(TUE + 10 * 60_000);
+  await r.tick();
+  assert.deepEqual(r.made.map((m) => m.title), ['Old']);
+});
+
+test('approved-posts.json with bounties that are not a list of ids is refused', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'appr-'));
+  writeFileSync(join(dir, 'approved-posts.json'), JSON.stringify([{ topic: 'x', title: 'T', text: 'B', bounties: 'watch-door' }]));
+  assert.throws(() => approvedPosts(dir), /bounties/);
+});
+
+test('with the door down, the approved preview still shows the drafts that need no bounty list', async () => {
+  const r = rig({ approved: [
+    { topic: 'future', title: 'Future', text: 'F', bounties: ['x'], notBefore: new Date(TUE + 3 * DAY).toISOString() },
+    { topic: 'ready', title: 'Ready', text: 'R' },
+  ] });
+  r.deps.bounties = async () => { throw new Error('door down'); };
+  const out: string[] = [];
+  await draftCommand(r.deps, ['approved'], (line) => out.push(line));
+  assert.match(out.join('\n'), /future waits until[^]*## future waits: the bounty list cannot be read[^]*## ready\nReady/);
 });

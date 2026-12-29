@@ -47,9 +47,8 @@ Decided earlier and not reopened: all in on Rattle (2026-12-20); the wording rul
   deploy it or to verify untrusted code with it. Charter pins one compiler commit (`core/bin/built.json`) and in practice
   owns that compiler: an upstream change is taken on purpose, never by accident.
 - Its standard library has no HTTP, TLS, JSON, Keccak or secp256k1. Charter writes them, but for TLS, which stays with Caddy.
-- It can't start a process. The host runs `losetup`, `mkfs.ext4` and `truncate` for the disks of homes, so something outside
-  Rattle has to do that. A small helper with a fixed list of actions would be a "not Rattle" row on the public list, and goal 1
-  would have to allow it. Drew has not decided this yet, and stage 3 needs it. Docker needs no process: it has a socket.
+- It can't start a process. The host's disk tools (`losetup`, `mkfs.ext4`) run in containers started over Docker's socket
+  instead, tested 2026-12-23, so no helper outside Rattle is needed.
 - Proving needs the Rattle server (`charter-rattle-hel1`). Builds happen there; binaries are committed with what they were
   built from, and a test fails when source changed and the binary did not.
 - A proof covers the contract as written, and nothing about speed, timing or the runtime's own system calls.
@@ -72,7 +71,7 @@ Sizes are lines of TypeScript today, tests left out.
 |---|---|---|---|
 | 1 | The money rules in `charter-core` | 4 rules | Each rule below is proved and in charge |
 | 2 | Building blocks | new code | JSON, HTTP/1.1 and a signed-request client exist in Rattle with tests against the TypeScript ones |
-| 3 | The host | 2,900 | A listed host runs the Rattle host for 14 days with no TypeScript process |
+| 3 | The host (`2026-12-23-rattle-stage-3-host-design.md`) | 2,900 | hel1 runs the Rattle host, its checks passed, with the collector (claim key, until stage 6) as the only TypeScript process |
 | 4 | The door | 10,300 | Every route is answered by Rattle; the TypeScript door is off |
 | 5 | Fund, allowances, residents, bots, the rest of `src/` | about 11,000 | Same, per service |
 | 6 | Signing | new code | Keys are held and used by a Rattle program; no key is in a TypeScript process |

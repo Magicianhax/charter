@@ -1,0 +1,747 @@
+//! The channel records: a JSON file for each channel, in the folder and the form of `FileChannelStorage` of @x402/evm 2.28.0. The
+//! collector, a TypeScript program with that library, reads and writes the same files at the same time. So whoever changes one
+//! holds its lock file, `<id>.json.lock`, and puts the new record in the old one's place whole.
+//!
+//! No contract speaks of what is in a file. src/rattle-host/channels.test.ts tests it, with the library on the other side.
+//!
+//! **A record that is there and can't be read is an error, and never "no record"**: without a record the earlier total comes from the
+//! voucher itself.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::linux;
+use std::os::unix::fs::MetadataExt;
+use std::process;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::base::json::{self, Json, get};
+use crate::base::sha256::hex;
+use crate::base::store;
+use crate::offer::{add, number};
+use crate::payment::{self, Charge, Kind, Numbers, Payment, Refusal, Settled, Standing, Terms, Verdict, Verified, amount, brings, channel_id, charge, judge, parse_id, text, write_id};
+
+/// How long a call sleeps between two tries for a lock, which is what the library does.
+const PAUSE_MS: u64 = 10;
+
+/// The times of a lock, in milliseconds.
+#[derive(Clone, Copy)]
+pub struct Times {
+    /// How long a call waits for one.
+    pub wait: u64,
+    /// One that this program has held for longer is no good any more, as a sweep may take it for abandoned. So it is less than that.
+    pub held: u64,
+    /// One that is older was left by a program that died: nobody holds one for longer than some milliseconds.
+    pub abandoned: u64,
+}
+
+/// What `run` uses. No setting changes them: only `charter-host ask` and `--test-times`, which are for tests, take others.
+pub const TIMES: Times = Times { wait: 5000, held: 45000, abandoned: 60000 };
+
+/// Where the records are. Every call here takes it.
+#[derive(Drop)]
+pub struct Place {
+    folder: String,
+    times: Times,
+}
+
+impl Place {
+    /// The records in this data folder.
+    pub fn new(data_dir: &str) -> Place {
+        Place::with_times(data_dir, TIMES)
+    }
+
+    /// For tests: the same with other times.
+    pub fn with_times(data_dir: &str, times: Times) -> Place {
+        let mut folder = data_dir.trim_end_matches('/').to_string();
+        folder.push_str("/x402-channels/server");
+        Place { folder, times }
+    }
+
+    /// The same place, for another thread.
+    pub fn another(&self) -> Place {
+        Place { folder: self.folder.as_str().to_string(), times: self.times }
+    }
+}
+
+/// Why nothing was charged, reserved or cleared. After each of these the record is as it was.
+#[derive(Clone, Copy)]
+pub enum Trouble {
+    /// Another payment on the channel is reserved. The library answers 402 with `channel_busy`.
+    Busy,
+    /// The facilitator has to be asked first.
+    Ask,
+    Refused(Refusal),
+    /// There is a record where `judge` was told of none, or none where it was told of one. Load it and judge again.
+    Changed,
+    /// The payment is not the one that was reserved.
+    OtherPayment,
+    /// There is no such reservation: the record is gone, or has another one.
+    NotReserved,
+    /// The lock was not free within 5 seconds, or was not ours any more when the record was to be replaced.
+    Locked,
+    /// There is a record, and it is not one that this program can read.
+    Unreadable,
+    File(ErrorKind),
+}
+
+/// One payment's hold on its channel, from `reserve` to `commit` or `clear`.
+#[derive(Drop)]
+pub struct Reservation {
+    pub channel: [u8; 32],
+    pub pending_id: String,
+    /// In milliseconds. From then on another payment may take the channel.
+    pub expires_at: u64,
+}
+
+#[derive(Drop)]
+pub struct Record {
+    pub standing: Standing,
+    pub pending: Option<Pending>,
+    /// All of it, with the members that are not known here.
+    pub whole: Json,
+}
+
+#[derive(Drop)]
+pub struct Pending {
+    pub id: String,
+    /// In milliseconds. From then on it holds nobody back.
+    pub expires_at: u64,
+}
+
+/// What `commit` charged.
+#[derive(Clone, Copy)]
+pub struct Charged {
+    /// The channel's new total.
+    pub total: u64,
+    pub numbers: Numbers,
+}
+
+/// The record of a channel. None only when there is no file for it.
+#[unconfined]
+pub fn load(place: &Place, id: &[u8; 32]) -> Result<Option<Record>, Trouble> {
+    match store::load(path_of(place, id).as_str()) {
+        Ok(None) => Ok(None),
+        Ok(Some(whole)) => match read(whole, id) {
+            Some(record) => Ok(Some(record)),
+            None => Err(Trouble::Unreadable),
+        },
+        Err(error) => Err(failed(&error)),
+    }
+}
+
+/// Each channel that has a file, with its record, or None for one that can't be read. In no order. A file with a name that is no
+/// channel's is passed over.
+#[unconfined]
+pub fn list(place: &Place) -> Result<Vec<([u8; 32], Option<Record>)>, Trouble> {
+    let mut out: Vec<([u8; 32], Option<Record>)> = Vec::new();
+    for id in names(place, ".json")? {
+        match load(place, &id) {
+            Ok(Some(record)) => out.push((id, Some(record))),
+            // It went since the folder was read.
+            Ok(None) => {}
+            Err(Trouble::Unreadable) => out.push((id, None)),
+            Err(trouble) => return Err(trouble),
+        }
+    }
+    Ok(out)
+}
+
+/// Judges a payment by the record as it is now, and holds the channel for it, for as long as a payment may take. `seen` is what the
+/// facilitator said with its yes, or None if it was not asked. `now` is in milliseconds.
+///
+/// `had_record` is whether `load` gave a record to judge by. If that is not so any more the answer is `Changed`.
+///
+/// Nothing is charged yet. The record gets the voucher, as in the library, and the channel's numbers if they are new.
+#[unconfined]
+pub fn reserve(place: &Place, terms: &Terms, payment: &Payment, had_record: bool, seen: Option<Verified>, now: u64) -> Result<Reservation, Trouble> {
+    // The library makes the folder at this point too.
+    if let Err(error) = fs::create_dir_all(place.folder.as_str()) {
+        return Err(failed(&error));
+    }
+    let id = channel_id(&payment.channel);
+    let lock = take(place, &id)?;
+    let out = reserve_held(&lock, place, id, terms, payment, had_record, seen, now);
+    lock.release();
+    out
+}
+
+#[unconfined]
+fn reserve_held(lock: &Lock, place: &Place, id: [u8; 32], terms: &Terms, payment: &Payment, had_record: bool, seen: Option<Verified>, now: u64) -> Result<Reservation, Trouble> {
+    let record = load(place, &id)?;
+    if record.is_some() != had_record {
+        return Err(Trouble::Changed);
+    }
+    if let Some(Record { pending: Some(pending), .. }) = &record {
+        if pending.expires_at > now {
+            return Err(Trouble::Busy);
+        }
+    }
+    let standing = match &record {
+        Some(it) => Some(it.standing),
+        None => None,
+    };
+    let seen = match (seen, standing) {
+        (Some(it), Some(ours)) => Some(Verified { numbers: not_below(it.numbers, ours.numbers.claimed) }),
+        _ => seen,
+    };
+    let total = match judge(terms, payment, standing, seen, now) {
+        Ok(Verdict::Charge(total)) => total,
+        Ok(Verdict::Ask) => return Err(Trouble::Ask),
+        Err(refusal) => return Err(Trouble::Refused(refusal)),
+    };
+    let numbers = match (seen, standing) {
+        (Some(it), _) => it.numbers,
+        (None, Some(it)) => it.numbers,
+        (None, None) => return Err(Trouble::Ask),
+    };
+    let synced_at = match (seen, standing) {
+        (Some(_), _) => Some(now),
+        (None, Some(it)) => it.synced_at,
+        (None, None) => None,
+    };
+    let pending_id = random()?;
+    let mut pending: Vec<(String, Json)> = Vec::new();
+    add(&mut pending, "pendingId", Json::Str(pending_id.as_str().to_string()));
+    add(&mut pending, "signedMaxClaimable", Json::Str(payment.signed.to_string()));
+    let expires_at = now.saturating_add(payment::MAX_TIMEOUT * 1000);
+    add(&mut pending, "expiresAt", number(expires_at));
+
+    // In the order that the library writes them, for a record that is new.
+    let mut members = members_of(record);
+    members = with(members, "channelId", Json::Str(write_id(&id)));
+    members = with_voucher(members, payment)?;
+    members = with(members, "chargedCumulativeAmount", Json::Str(total.saturating_sub(terms.price).to_string()));
+    members = with(members, "signedMaxClaimable", Json::Str(payment.signed.to_string()));
+    members = with(members, "signature", Json::Str(payment.signature.as_str().to_string()));
+    members = with_numbers(members, numbers);
+    members = with_time(members, synced_at);
+    members = with(members, "lastRequestTimestamp", number(now));
+    members = with(members, "pendingRequest", Json::Obj(pending));
+    lock.put(place, &id, &Json::Obj(members), now)?;
+    Ok(Reservation { channel: id, pending_id, expires_at })
+}
+
+/// Charges the payment that was reserved, and ends its reservation. `settled` is for a deposit: what the facilitator said of the channel
+/// once it had settled it, or None if it did not say.
+///
+/// The record is judged by `charge` again as it is now, so nothing that happened since is charged over.
+#[unconfined]
+pub fn commit(place: &Place, reservation: &Reservation, terms: &Terms, payment: &Payment, settled: Option<Settled>, now: u64) -> Result<Charged, Trouble> {
+    let lock = take_if_there(place, &reservation.channel)?;
+    let out = commit_held(&lock, place, reservation, terms, payment, settled, now);
+    lock.release();
+    out
+}
+
+#[unconfined]
+fn commit_held(lock: &Lock, place: &Place, reservation: &Reservation, terms: &Terms, payment: &Payment, settled: Option<Settled>, now: u64) -> Result<Charged, Trouble> {
+    let id = reservation.channel;
+    if channel_id(&payment.channel) != id {
+        return Err(Trouble::NotReserved);
+    }
+    let record = reserved(place, reservation)?;
+    match text(&record.whole, "signature") {
+        Some(it) if it == payment.signature.as_str() => {}
+        _ => return Err(Trouble::OtherPayment),
+    }
+    // What `verify` saw, as `reserve` wrote it, but for what the collector has claimed since. No other program changes these while the channel
+    // is reserved. The chain can: a refund that was sent earlier is mined, or the door's withdrawal ends. Then this balance is too high,
+    // and counts as fresh until the facilitator is asked again, within 5 minutes.
+    let before = record.standing.numbers;
+    let Some(least) = before.balance.checked_add(brings(payment)) else { return Err(Trouble::Refused(Refusal::Balance)); };
+    let (numbers, synced_at) = match (settled, payment.kind) {
+        // The deposit is settled, so the channel holds that much, also when the facilitator still reads an older block.
+        (Some(Settled { numbers: it }), Kind::Deposit { .. }) => {
+            let balance = if it.balance > least { it.balance } else { least };
+            (Numbers { balance, ..not_below(it, before.claimed) }, Some(now))
+        }
+        // Nobody said how much there is now, so the numbers are stale.
+        (None, Kind::Deposit { .. }) => (Numbers { balance: least, ..before }, None),
+        // A voucher changes nothing on the chain.
+        (_, Kind::Voucher) => (before, record.standing.synced_at),
+    };
+    let total = match charge(record.standing.charged, terms.price, payment.signed, numbers.balance, numbers.claimed) {
+        Charge::To(total) => total,
+        refused => return Err(Trouble::Refused(payment::because(refused))),
+    };
+    let mut members = members_of(Some(record));
+    members = with(members, "chargedCumulativeAmount", Json::Str(total.to_string()));
+    members = with(members, "signedMaxClaimable", Json::Str(payment.signed.to_string()));
+    members = with(members, "signature", Json::Str(payment.signature.as_str().to_string()));
+    members = with_numbers(members, numbers);
+    members = with_time(members, synced_at);
+    members = with(members, "lastRequestTimestamp", number(now));
+    members = without(members, "pendingRequest");
+    lock.put(place, &id, &Json::Obj(members), now)?;
+    Ok(Charged { total, numbers })
+}
+
+/// The facilitator's numbers, with no less claimed than the record has. It answers before the lock is taken, so the collector may have
+/// claimed more since, and what is claimed never goes down.
+fn not_below(seen: Numbers, claimed: u64) -> Numbers {
+    if seen.claimed < claimed { Numbers { claimed, ..seen } } else { seen }
+}
+
+/// Ends a reservation and charges nothing. The channel's numbers are stale after it, so the facilitator is asked about the next
+/// payment. A reservation that is not there any more is `NotReserved`, and nothing needs to be done.
+/// Of a channel's first payment the library deletes the record then, and this keeps one with no reservation, which says nothing wrong.
+#[unconfined]
+pub fn clear(place: &Place, reservation: &Reservation, now: u64) -> Result<(), Trouble> {
+    let lock = take_if_there(place, &reservation.channel)?;
+    let out = clear_held(&lock, place, reservation, now);
+    lock.release();
+    out
+}
+
+#[unconfined]
+fn clear_held(lock: &Lock, place: &Place, reservation: &Reservation, now: u64) -> Result<(), Trouble> {
+    let record = reserved(place, reservation)?;
+    let members = without(without(members_of(Some(record)), "pendingRequest"), "onchainSyncedAt");
+    lock.put(place, &reservation.channel, &Json::Obj(members), now)
+}
+
+/// The record that this reservation is in.
+#[unconfined]
+fn reserved(place: &Place, reservation: &Reservation) -> Result<Record, Trouble> {
+    let Some(record) = load(place, &reservation.channel)? else { return Err(Trouble::NotReserved); };
+    let is_there = match &record.pending {
+        Some(it) => it.id.as_str() == reservation.pending_id.as_str(),
+        None => false,
+    };
+    if is_there { Ok(record) } else { Err(Trouble::NotReserved) }
+}
+
+/// What `clear_all_at_start` did.
+#[derive(Drop)]
+pub struct Cleared {
+    pub cleared: u64,
+    /// Channels whose record can't be read, and so was left alone. No payment on them is taken.
+    pub unreadable: Vec<[u8; 32]>,
+}
+
+/// Ends every reservation, whoever made it and also one that still holds, and marks the numbers of its channel as stale. **Only for the
+/// start of the host**, before it answers anybody and while no other host runs on these files.
+///
+/// A record is read first with no lock, and its lock is taken only where there is a reservation. No reservation can come in between:
+/// only a host makes them, this is the only one, and the collector never does. So a lock on any other channel does not hold the start back.
+#[unconfined]
+pub fn clear_all_at_start(place: &Place, now: u64) -> Result<Cleared, Trouble> {
+    let mut out = Cleared { cleared: 0, unreadable: Vec::new() };
+    for id in names(place, ".json")? {
+        match load(place, &id) {
+            Ok(Some(record)) if record.pending.is_some() => {}
+            Ok(_) => continue,
+            Err(Trouble::Unreadable) => {
+                out.unreadable.push(id);
+                continue;
+            }
+            Err(trouble) => return Err(trouble),
+        }
+        let lock = take(place, &id)?;
+        let did = clear_any_held(&lock, place, &id, now);
+        lock.release();
+        match did {
+            Ok(true) => out.cleared = out.cleared.saturating_add(1),
+            Ok(false) => {}
+            Err(Trouble::Unreadable) => out.unreadable.push(id),
+            Err(trouble) => return Err(trouble),
+        }
+    }
+    Ok(out)
+}
+
+#[unconfined]
+fn clear_any_held(lock: &Lock, place: &Place, id: &[u8; 32], now: u64) -> Result<bool, Trouble> {
+    let Some(record) = load(place, id)? else { return Ok(false); };
+    if record.pending.is_none() {
+        return Ok(false);
+    }
+    let members = without(without(members_of(Some(record)), "pendingRequest"), "onchainSyncedAt");
+    lock.put(place, id, &Json::Obj(members), now)?;
+    Ok(true)
+}
+
+/// What `sweep` did.
+#[derive(Drop)]
+pub struct Swept {
+    pub removed: Vec<[u8; 32]>,
+    /// Channels with a lock that could not be looked at, or is old and could not be removed.
+    pub failed: Vec<[u8; 32]>,
+}
+
+/// Removes each lock that is older than 60 seconds (`Times`), and gives their channels, for the log. To be called every 10 seconds.
+/// One that can't be removed does not end it. The error is that the folder can't be read.
+///
+/// A lock's age is what the clock says now less the file's time, so one from the future stays. A lock whose owner is only slow goes too.
+/// rattle/README.md says what becomes of that owner, and what two sweeps at once can do.
+#[unconfined]
+pub fn sweep(place: &Place, now: u64) -> Result<Swept, Trouble> {
+    let mut out = Swept { removed: Vec::new(), failed: Vec::new() };
+    for id in names(place, ".json.lock")? {
+        match remove_if_old(lock_of(place, &id).as_str(), place.times.abandoned, now) {
+            Ok(true) => out.removed.push(id),
+            Ok(false) => {}
+            // The others go all the same.
+            Err(_) => out.failed.push(id),
+        }
+    }
+    Ok(out)
+}
+
+/// Removes a lock that is older than `abandoned`. False if it is younger, or was gone already.
+#[unconfined]
+fn remove_if_old(path: &str, abandoned: u64, now: u64) -> io::Result<bool> {
+    let made = match fs::symlink_metadata(path) {
+        Ok(it) => it.modified()?,
+        Err(error) if is_absent(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let Ok(made) = made.duration_since(SystemTime::UNIX_EPOCH) else { return Ok(false); };
+    let Ok(made) = u64::try_from(made.as_millis()) else { return Ok(false); };
+    if now.saturating_sub(made) <= abandoned {
+        return Ok(false);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if is_absent(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+// ---- Names
+
+/// The only way that a channel becomes a path: its 32 bytes, in hex.
+fn path_of(place: &Place, id: &[u8; 32]) -> String {
+    let mut out = place.folder.as_str().to_string();
+    out.push('/');
+    out.push_str(write_id(id).as_str());
+    out.push_str(".json");
+    out
+}
+
+fn lock_of(place: &Place, id: &[u8; 32]) -> String {
+    let mut out = path_of(place, id);
+    out.push_str(".lock");
+    out
+}
+
+/// The channels that have a file whose name ends like this. None if there is no folder.
+#[unconfined]
+fn names(place: &Place, end: &str) -> Result<Vec<[u8; 32]>, Trouble> {
+    let mut out: Vec<[u8; 32]> = Vec::new();
+    let entries = match fs::read_dir(place.folder.as_str()) {
+        Ok(it) => it,
+        Err(error) if is_absent(&error) => return Ok(out),
+        Err(error) => return Err(failed(&error)),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(it) => it,
+            Err(error) => return Err(failed(&error)),
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.as_str().strip_suffix(end) else { continue; };
+        if let Some(id) = parse_id(id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+// ---- What is in a record
+
+/// None if it is not a record of this channel, or if a number in it is not in form or over 64 bits.
+pub fn read(whole: Json, id: &[u8; 32]) -> Option<Record> {
+    if text(&whole, "channelId")? != write_id(id).as_str() {
+        return None;
+    }
+    let numbers = numbers(&whole)?;
+    let charged = amount(text(&whole, "chargedCumulativeAmount")?)?;
+    let synced_at = match get(&whole, "onchainSyncedAt") {
+        Some(it) => Some(count(it)?),
+        None => None,
+    };
+    let pending = match get(&whole, "pendingRequest") {
+        Some(it) => Some(Pending { id: text(it, "pendingId")?.to_string(), expires_at: count(get(it, "expiresAt")?)? }),
+        None => None,
+    };
+    Some(Record { standing: Standing { charged, numbers, synced_at }, pending, whole })
+}
+
+/// A channel's numbers as a record has them.
+pub fn numbers(v: &Json) -> Option<Numbers> {
+    Some(Numbers {
+        balance: amount(text(v, "balance")?)?,
+        claimed: amount(text(v, "totalClaimed")?)?,
+        withdraw_requested_at: count(get(v, "withdrawRequestedAt")?)?,
+        refund_nonce: count(get(v, "refundNonce")?)?,
+    })
+}
+
+fn count(v: &Json) -> Option<u64> {
+    let Json::Int(n) = v else { return None; };
+    u64::try_from(*n).ok()
+}
+
+fn members_of(record: Option<Record>) -> Vec<(String, Json)> {
+    match record {
+        Some(Record { whole: Json::Obj(members), .. }) => members,
+        _ => Vec::new(),
+    }
+}
+
+/// The members with this one in the place of any of its name, or at the end.
+fn with(members: Vec<(String, Json)>, name: &str, value: Json) -> Vec<(String, Json)> {
+    let mut out: Vec<(String, Json)> = Vec::new();
+    let mut left = Some(value);
+    for (key, old) in members {
+        if key.as_str() != name {
+            out.push((key, old));
+        } else if let Some(value) = left.take() {
+            out.push((key, value));
+        }
+    }
+    if let Some(value) = left {
+        add(&mut out, name, value);
+    }
+    out
+}
+
+fn without(members: Vec<(String, Json)>, name: &str) -> Vec<(String, Json)> {
+    let mut out: Vec<(String, Json)> = Vec::new();
+    for (key, value) in members {
+        if key.as_str() != name {
+            out.push((key, value));
+        }
+    }
+    out
+}
+
+/// The channel's settings as the payment writes them, which is what the library keeps.
+fn with_voucher(members: Vec<(String, Json)>, payment: &Payment) -> Result<Vec<(String, Json)>, Trouble> {
+    let config = match get(&payment.whole, "payload") {
+        Some(payload) => get(payload, "channelConfig"),
+        None => None,
+    };
+    let Some(config) = config else { return Err(Trouble::Unreadable); };
+    let mut bytes: Vec<u8> = Vec::new();
+    json::write(config, &mut bytes);
+    let Ok(copy) = json::read(bytes.as_slice()) else { return Err(Trouble::Unreadable); };
+    Ok(with(members, "channelConfig", copy))
+}
+
+fn with_numbers(members: Vec<(String, Json)>, it: Numbers) -> Vec<(String, Json)> {
+    let members = with(members, "balance", Json::Str(it.balance.to_string()));
+    let members = with(members, "totalClaimed", Json::Str(it.claimed.to_string()));
+    let members = with(members, "withdrawRequestedAt", number(it.withdraw_requested_at));
+    with(members, "refundNonce", number(it.refund_nonce))
+}
+
+fn with_time(members: Vec<(String, Json)>, synced_at: Option<u64>) -> Vec<(String, Json)> {
+    match synced_at {
+        Some(at) => with(members, "onchainSyncedAt", number(at)),
+        None => without(members, "onchainSyncedAt"),
+    }
+}
+
+/// `JSON.stringify(v, null, 2)`, which is how the library writes a record.
+fn put_indented(v: &Json, depth: usize, out: &mut Vec<u8>) {
+    match v {
+        Json::Arr(items) if items.len() > 0 => {
+            out.push(b'[');
+            let mut is_first = true;
+            for item in items {
+                put_line(is_first, depth.saturating_add(1), out);
+                is_first = false;
+                put_indented(item, depth.saturating_add(1), out);
+            }
+            put_line(true, depth, out);
+            out.push(b']');
+        }
+        Json::Obj(members) if members.len() > 0 => {
+            out.push(b'{');
+            let mut is_first = true;
+            for (name, value) in members {
+                put_line(is_first, depth.saturating_add(1), out);
+                is_first = false;
+                json::write(&Json::Str(name.as_str().to_string()), out);
+                out.extend_from_slice(b": ");
+                put_indented(value, depth.saturating_add(1), out);
+            }
+            put_line(true, depth, out);
+            out.push(b'}');
+        }
+        _ => json::write(v, out),
+    }
+}
+
+/// The start of a line, after a comma for any item but the first.
+fn put_line(is_first: bool, depth: usize, out: &mut Vec<u8>) {
+    if !is_first {
+        out.push(b',');
+    }
+    out.push(b'\n');
+    let mut i = 0;
+    while i < depth {
+        out.extend_from_slice(b"  ");
+        i += 1;
+    }
+}
+
+// ---- The lock
+
+/// The lock file of a channel, which this program made.
+struct Lock {
+    path: String,
+    /// It stays open, so that Linux gives its inode to no other file.
+    file: File,
+    inode: u64,
+    since: Instant,
+    /// How long it is good for, in milliseconds.
+    held: u64,
+}
+
+/// Makes the lock file, as soon as there is none, or gives up after 5 seconds.
+#[unconfined]
+fn take(place: &Place, id: &[u8; 32]) -> Result<Lock, Trouble> {
+    let path = lock_of(place, id);
+    let start = clock()?;
+    loop {
+        // Before the file is made, so that the lock is never younger than this says.
+        let since = clock()?;
+        match OpenOptions::new().write(true).create_new(true).open(path.as_str()) {
+            Ok(file) => {
+                let inode = match file.metadata() {
+                    Ok(it) => it.ino(),
+                    Err(error) => {
+                        let _ = fs::remove_file(path.as_str());
+                        return Err(failed(&error));
+                    }
+                };
+                return Ok(Lock { path, file, inode, since, held: place.times.held });
+            }
+            Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) => {}
+            Err(error) => return Err(failed(&error)),
+        }
+        if since.duration_since(start) >= Duration::from_millis(place.times.wait) {
+            return Err(Trouble::Locked);
+        }
+        if let Err(error) = thread::try_sleep(Duration::from_millis(PAUSE_MS)) {
+            return Err(failed(&error));
+        }
+    }
+}
+
+/// The same for a channel that must have a record, so if the folder is gone there is no reservation.
+#[unconfined]
+fn take_if_there(place: &Place, id: &[u8; 32]) -> Result<Lock, Trouble> {
+    match take(place, id) {
+        Err(Trouble::File(ErrorKind::NotFound)) => Err(Trouble::NotReserved),
+        taken => taken,
+    }
+}
+
+impl Lock {
+    /// Whether it is still the one that this program made, and not so old that somebody may be about to remove it.
+    #[unconfined]
+    fn is_held(&self) -> bool {
+        let Ok(now) = clock() else { return false; };
+        now.duration_since(self.since) < Duration::from_millis(self.held) && self.is_there()
+    }
+
+    #[unconfined]
+    fn is_there(&self) -> bool {
+        match fs::symlink_metadata(self.path.as_str()) {
+            Ok(it) => it.ino() == self.inode,
+            Err(_) => false,
+        }
+    }
+
+    /// Puts a record in its file's place. Whoever reads the file finds the old one or the new one, whole.
+    ///
+    /// Unlike the library this syncs, since a power cut may otherwise leave an empty file, on which no payment would be taken. After the
+    /// rename the new record is the one that counts, so a folder that can't be synced is no error: a power cut may then bring back the
+    /// old one, and the host loses a price.
+    #[unconfined]
+    fn put(&self, place: &Place, id: &[u8; 32], record: &Json, now: u64) -> Result<(), Trouble> {
+        let mut bytes: Vec<u8> = Vec::new();
+        put_indented(record, 0, &mut bytes);
+        bytes.push(b'\n');
+        // As the library names it, so that nobody takes it for a record. No other call has the same.
+        let mut temporary = place.folder.as_str().to_string();
+        temporary.push_str("/.");
+        temporary.push_str(process::id().to_string().as_str());
+        temporary.push('.');
+        temporary.push_str(now.to_string().as_str());
+        temporary.push('.');
+        temporary.push_str(random()?.as_str());
+        temporary.push_str(".tmp");
+        let written = write_new(temporary.as_str(), bytes.as_slice());
+        let moved = match written {
+            Err(error) => Err(failed(&error)),
+            Ok(()) if !self.is_held() => Err(Trouble::Locked),
+            Ok(()) => match fs::rename(temporary.as_str(), path_of(place, id).as_str()) {
+                Ok(()) => Ok(()),
+                Err(error) => Err(failed(&error)),
+            },
+        };
+        if moved.is_err() {
+            let _ = fs::remove_file(temporary.as_str());
+            return moved;
+        }
+        if let Ok(folder) = File::open(place.folder.as_str()) {
+            let _ = folder.sync_all();
+        }
+        Ok(())
+    }
+
+    /// Removes the lock file, unless it is somebody else's by now.
+    #[unconfined]
+    fn release(self) {
+        if self.is_there() {
+            let _ = fs::remove_file(self.path.as_str());
+        }
+        drop(self.file);
+    }
+}
+
+#[unconfined]
+fn write_new(path: &str, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+#[unconfined]
+fn clock() -> Result<Instant, Trouble> {
+    match Instant::try_now() {
+        Ok(it) => Ok(it),
+        Err(error) => Err(failed(&error)),
+    }
+}
+
+/// 32 random bytes from Linux, as `0x` and 64 hex digits: `createNonce` of the library.
+#[unconfined]
+fn random() -> Result<String, Trouble> {
+    let mut bytes = [0; 32];
+    // Linux gives so few whole, once the machine has started.
+    if linux::getrandom(&mut bytes, 0) != 32 {
+        return Err(Trouble::File(ErrorKind::Other));
+    }
+    let mut out = "0x".to_string();
+    out.push_str(hex(&bytes).as_str());
+    Ok(out)
+}
+
+fn failed(error: &io::Error) -> Trouble {
+    match error.kind() {
+        // What `store::load` gives for a file that is not JSON.
+        ErrorKind::InvalidData => Trouble::Unreadable,
+        kind => Trouble::File(kind),
+    }
+}
+
+fn is_absent(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound)
+}

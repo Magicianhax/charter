@@ -25,6 +25,9 @@ export const newTimeline = (): Timeline => ({ events: [], seen: undefined });
 
 const RANK: Record<Lease['state'], number> = { booting: 0, awaiting_first_tick: 1, running: 2, done: 3, closed: 3 };
 
+/** A host-fed state that is not one of RANK's own keys (e.g. `constructor`) has no rank: it is behind every known state. */
+const rank = (state: Lease['state']): number => (Object.hasOwn(RANK, state) ? RANK[state] : -1);
+
 const CLOSED: Record<string, string> = {
   boot_failed: 'the machine did not start. Nothing is owed.',
   missed_tick: 'a payment was missed.',
@@ -44,7 +47,7 @@ function add(t: Timeline, at: number, text: string, href?: string): void {
 export function observe(t: Timeline, lease: Lease, now: number, tickPrice?: string): void {
   const prev = t.seen;
   // Behind what was seen: nothing new.
-  if (prev && (RANK[lease.state] < RANK[prev.state] || lease.paidIntervals < prev.paidIntervals)) return;
+  if (prev && (rank(lease.state) < rank(prev.state) || lease.paidIntervals < prev.paidIntervals)) return;
 
   if (!prev) {
     if (lease.paidIntervals > 0 || lease.state === 'done') {
@@ -62,13 +65,13 @@ export function observe(t: Timeline, lease: Lease, now: number, tickPrice?: stri
       const price = tickPrice !== undefined && /^\d+$/.test(tickPrice) ? `, ${formatUsdc(BigInt(tickPrice) * BigInt(to - from))}` : '';
       add(t, now, to - from === 1 ? `Interval ${to} paid${price}.` : `Intervals ${from + 1} to ${to} paid${price}.`);
     }
-    if (RANK[prev.state] < RANK.running && lease.state === 'running') add(t, now, 'Machine started. The job is running.');
+    if (rank(prev.state) < RANK.running && lease.state === 'running') add(t, now, 'Machine started. The job is running.');
   }
 
-  const wasFinal = prev !== undefined && RANK[prev.state] === 3;
+  const wasFinal = prev !== undefined && rank(prev.state) === 3;
   if (!wasFinal && lease.state === 'done') add(t, now, 'Job finished.');
   if (!wasFinal && lease.state === 'closed') {
-    const why = lease.closedReason ? CLOSED[lease.closedReason] : undefined;
+    const why = lease.closedReason && Object.hasOwn(CLOSED, lease.closedReason) ? CLOSED[lease.closedReason] : undefined;
     add(t, now, why ? `Lease closed: ${why}` : 'Lease closed.');
   }
   if (lease.landing && !prev?.landing) {

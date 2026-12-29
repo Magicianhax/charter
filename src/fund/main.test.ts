@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import type { Answer, DoorClient } from './door-client.js';
 import { usdcBalance } from './door-client.js';
 import { FAKE_CORE, nodeProgram } from '../door/test-core.js';
-import { addSecrets, grantCore, redact, grantsLeft, parseFundKey, parseArgs, readStops, runLoop, runOnce, statusReport, stopCommand, updateHealth } from './main.js';
+import { addSecrets, grantCore, redact, fundLeft, grantsLeft, parseFundKey, parseArgs, readOffers, readStops, runLoop, runOnce, statusReport, stopCommand, updateHealth } from './main.js';
 import { emptyState, loadState, saveState, type FundState } from './state.js';
 
 const hex = () => randomBytes(16).toString('hex');
@@ -107,7 +109,7 @@ test('health keeps a problem for an hour, then drops it, and a new one replaces 
   assert.deepEqual(h.problems, []);
 });
 
-function fakeDoor(puts: unknown[], offers: unknown = { offers: [{ offerId: 'o1', tickPrice: '7000', intervalSeconds: 3600, home: { slots: 2, free: 1 } }, { offerId: 'o2', tickPrice: '7000', intervalSeconds: 3600, home: { slots: 3, free: 0 } }] }): DoorClient {
+function fakeDoor(puts: unknown[], offers: unknown = { offers: [{ offerId: 'o1', tickPrice: '7000', intervalSeconds: 3600, home: { slots: 2, free: 1 } }, { offerId: 'o2', tickPrice: '7000', intervalSeconds: 3600, home: { slots: 3, free: 0 } }] }, waiting: string[] | number = []): DoorClient {
   const ok = (body: unknown): Answer => ({ status: 200, body });
   return {
     payTo: ADDRESS,
@@ -121,6 +123,9 @@ function fakeDoor(puts: unknown[], offers: unknown = { offers: [{ offerId: 'o1',
       if (method === 'PUT' && path === '/v1/fund/public') {
         puts.push(json);
         return ok(json);
+      }
+      if (path === '/v1/fund/grants?state=approved_waiting') {
+        return typeof waiting === 'number' ? { status: waiting, body: {} } : ok({ grants: waiting.map((grantId) => ({ grantId, state: 'approved_waiting' })) });
       }
       return ok({ grants: [] });
     },
@@ -167,6 +172,54 @@ test('one iteration reports the pot to the door and writes health', async () => 
   assert.equal(JSON.parse(readFileSync(join(d, 'public.json'), 'utf8')).grantsLeft, 1);
 });
 
+test('an approved grant still waiting for a home is not counted as left, and never twice', async () => {
+  const d = dir();
+  const puts: any[] = [];
+  const state = emptyState();
+  const [active, opening, ended, fresh] = [hex(), hex(), hex(), hex()];
+  state.grants[active] = { grantId: active, fundTicks: 3, reopened: false, leaseId: 'l1' };
+  // The door still lists these two as waiting: one the fund is opening, one it ended but has not told the door about.
+  state.grants[opening] = { grantId: opening, fundTicks: 0, reopened: false };
+  state.grants[ended] = { grantId: ended, fundTicks: 0, reopened: false, endedAt: 5 };
+  await runOnce({
+    dir: d, state, door: fakeDoor(puts, undefined, [opening, ended, fresh]), address: ADDRESS, balance: async () => 5_544_000n * 5n, now: () => T0,
+    judgeOne: async () => {}, runCycle: async () => {},
+  });
+  // 5 months of money, less active, opening and fresh.
+  assert.deepEqual(puts, [{ address: ADDRESS, balanceMicro: '27720000', grantsLeft: 2, open: true }]);
+});
+
+test('waiting grants alone close intake once the money is promised', async () => {
+  const puts: any[] = [];
+  await runOnce({
+    dir: dir(), state: emptyState(), door: fakeDoor(puts, undefined, [hex(), hex()]), address: ADDRESS, balance: async () => 11_088_000n, now: () => T0,
+    judgeOne: async () => {}, runCycle: async () => {},
+  });
+  assert.deepEqual(puts, [{ address: ADDRESS, balanceMicro: '11088000', grantsLeft: 0, open: false }]);
+});
+
+test('a waiting list that cannot be read closes intake and is a problem', async () => {
+  const d = dir();
+  const puts: any[] = [];
+  await runOnce({
+    dir: d, state: emptyState(), door: fakeDoor(puts, undefined, 500), address: ADDRESS, balance: async () => 11_088_000n, now: () => T0,
+    judgeOne: async () => {}, runCycle: async () => {},
+  });
+  assert.deepEqual(puts, [{ address: ADDRESS, balanceMicro: '11088000', grantsLeft: 0, open: false }]);
+  const h = JSON.parse(readFileSync(join(d, 'health.json'), 'utf8'));
+  assert.ok(h.problems.some((p: any) => p.key === 'public' && /approved_waiting/.test(p.msg)));
+});
+
+test('fundLeft, the judge\'s number, is the one reported, and unknown without a payable home offer', async () => {
+  const waiting = [hex()];
+  const puts: any[] = [];
+  const door = fakeDoor(puts, undefined, waiting);
+  await runOnce({ dir: dir(), state: emptyState(), door, address: ADDRESS, balance: async () => 27_720_000n, now: () => T0, judgeOne: async () => {}, runCycle: async () => {} });
+  assert.equal(await fundLeft(door, emptyState(), 27_720_000n), 4);
+  assert.equal(puts[0].grantsLeft, 4);
+  assert.equal(await fundLeft(fakeDoor([], { offers: [] }), emptyState(), 27_720_000n), undefined);
+});
+
 test('an unrelated non-home offer at a higher tick does not close grant intake', async () => {
   const d = dir();
   const puts: any[] = [];
@@ -180,6 +233,17 @@ test('an unrelated non-home offer at a higher tick does not close grant intake',
   });
   // 10 USDC covers one grant at tick 7000 (720 x 7000 x 1.1 = 5.544 USDC); at tick 20000 it would cover none.
   assert.deepEqual(puts, [{ address: ADDRESS, balanceMicro: '10000000', grantsLeft: 1, open: true }]);
+});
+
+test('readOffers counts slots only from home offers whose tick price the fund can pay', async () => {
+  const offers = { offers: [
+    { offerId: 'affordable', tickPrice: '7000', intervalSeconds: 3600, home: { slots: 2, free: 1 } },
+    { offerId: 'too-expensive', tickPrice: '50000', intervalSeconds: 3600, home: { slots: 20, free: 20 } },
+    { offerId: 'zero-price', tickPrice: '0', intervalSeconds: 3600, home: { slots: 5, free: 5 } },
+    { offerId: 'missing-price', intervalSeconds: 3600, home: { slots: 4, free: 4 } },
+    { offerId: 'job-only', tickPrice: '15000', intervalSeconds: 3600 },
+  ] };
+  assert.deepEqual(await readOffers(fakeDoor([], offers)), { slots: 2, tick: 7000n });
 });
 
 test('a stopAll fund reports closed, and one with no grant left too', async () => {
@@ -359,4 +423,58 @@ test('one iteration hands charter-core to the cycle', async () => {
   assert.equal(got, core);
   await runOnce({ dir: d, state: emptyState(), door: fakeDoor([]), address: ADDRESS, now: () => T0, judgeOne: async () => {}, balance: async () => 1n, runCycle: async (c) => { got = c.core; } });
   assert.equal(got, undefined);
+});
+
+/** Starts the fund as its container does, on a state file that stops it at boot, so it never calls anything. */
+function startFund(d: string, args: string[] = []) {
+  const secrets = dir();
+  const secret = (name: string, text: string) => (writeFileSync(join(secrets, name), text), join(secrets, name));
+  const r = spawnSync(process.execPath, ['--import', 'tsx', fileURLToPath(new URL('./main.ts', import.meta.url)), ...args], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: {
+      PATH: process.env.PATH,
+      CHARTER_FUND_DATA_DIR: d,
+      CHARTER_FUND_DOOR_URL: 'http://127.0.0.1:1',
+      CHARTER_FUND_KEY_FILE: secret('key', `0x${'1'.repeat(64)}`),
+      CHARTER_FUND_TOKEN_FILE: secret('token', 'token'),
+      CHARTER_JUDGE_KEY_FILE: secret('judge', 'judge'),
+      CHARTER_FUND_RPC_URL_FILE: secret('rpc', 'http://127.0.0.1:1'),
+    },
+  });
+  return { status: r.status, text: r.stdout + r.stderr };
+}
+
+test('a second fund loop on the same data dir does not run, and never reads the state', () => {
+  const d = dir();
+  writeFileSync(join(d, 'state.json'), '{nope');
+  // This test's own process stands for the loop that runs.
+  const held = JSON.stringify({ pid: process.pid, host: hostname(), nonce: 'other', at: Date.now() });
+  writeFileSync(join(d, 'loop.lock'), held);
+  const r = startFund(d);
+  assert.equal(r.status, 1, r.text);
+  assert.match(r.text, /another fund loop holds .*loop\.lock/);
+  assert.doesNotMatch(r.text, /state\.json/);
+  assert.equal(readFileSync(join(d, 'loop.lock'), 'utf8'), held);
+});
+
+test('a fund that ends at boot leaves no lock, and one left by a crash is taken over', () => {
+  const d = dir();
+  writeFileSync(join(d, 'state.json'), '{nope');
+  // No process has this pid: it is above what Linux and macOS give out.
+  writeFileSync(join(d, 'loop.lock'), JSON.stringify({ pid: 2 ** 30, host: hostname(), nonce: 'gone', at: Date.now() }));
+  const r = startFund(d);
+  assert.equal(r.status, 1, r.text);
+  assert.match(r.text, /taking over a stale loop lock/);
+  assert.match(r.text, /state\.json/);
+  assert.equal(existsSync(join(d, 'loop.lock')), false);
+});
+
+test('the commands work while a loop holds the lock', () => {
+  const d = dir();
+  saveState(join(d, 'state.json'), emptyState());
+  writeFileSync(join(d, 'loop.lock'), JSON.stringify({ pid: process.pid, host: hostname(), nonce: 'other', at: Date.now() }));
+  assert.equal(startFund(d, ['stop-all']).status, 0);
+  assert.equal(readStops(d).stopAll, true);
+  assert.equal(startFund(d, ['status']).status, 0);
 });

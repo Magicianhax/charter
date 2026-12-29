@@ -73,8 +73,14 @@ def _tool_text(result: Any) -> str:
 
 
 def _parse(result: Any) -> Any:
-    """A charter-mcp tool answers with one JSON document as text."""
+    """A charter-mcp tool answers with one JSON document as text. A refusal
+    comes back as plain text starting with "Error:" (charter-mcp's fail()
+    answer), which is not JSON: raise it, so a refused free read stops the
+    graph instead of being stored as the tool's answer and routing onward
+    to the paid call."""
     text = _tool_text(result)
+    if text.startswith("Error:"):
+        raise RuntimeError(text[len("Error:"):].strip() or "the tool refused")
     try:
         return json.loads(text)
     except (json.JSONDecodeError, TypeError):

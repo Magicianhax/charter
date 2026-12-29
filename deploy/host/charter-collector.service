@@ -1,0 +1,16 @@
+# systemd --user unit for the collector, beside charter-host-rattle: it alone has the claim key, and collects what the Rattle host
+# charged (src/host/collect.ts). The TypeScript host collects by itself, so the two never run at once.
+# It has no [Install] on purpose: charter-host-rattle.service wants it. Enabled by itself it could win from the TypeScript host after a reboot.
+# Do not start those of two servers within a minute of each other: the facilitator limits claims (docs/ops.md).
+[Unit]
+Description=Charter collector: claims the vouchers that the Rattle host charged
+Conflicts=charter-host.service
+After=network-online.target charter-host.service
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=%h/.config/charter/env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/charter-host collect
+Restart=always
+RestartSec=60

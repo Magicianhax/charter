@@ -1,0 +1,91 @@
+//! Who pays for an interval when the door sends the same tick more than once at a time.
+//!
+//! The interval is given before the payment is charged (`routes::paid`), and one tick may be tried again before its first try has
+//! ended: a try whose box took long to start can lose its hold on the channel, and then the next one is let through, finds the
+//! interval counted, and is charged for it. The rule:
+//!
+//! **An interval is taken back by the last try of its tick to end, if one of these tries gave it and none was charged.** So a try that fails
+//! leaves it alone while another is under way, and for good once one was charged.
+//!
+//! An interval that a host gave and that was still not charged when that host ended is no try's own. It stays, and the door's next try is
+//! charged for it.
+//!
+//! This is in memory alone: a try ends with the program. `Host` keeps it behind one lock, which it holds from before an
+//! interval is given or taken back until that is saved. No contract speaks of it.
+
+#[derive(Drop)]
+pub struct Tries {
+    /// The ticks that are being tried now.
+    ticks: Vec<Tick>,
+}
+
+#[derive(Drop)]
+struct Tick {
+    lease: String,
+    index: u64,
+    under_way: u64,
+    /// One of the tries added the interval, and did not find it there.
+    is_given: bool,
+    is_charged: bool,
+}
+
+/// What is left to do for a try that ended without a charge.
+#[derive(Clone, Copy)]
+pub enum After {
+    /// The interval is paid for, or another try may still be charged for it, or no try gave it.
+    Nothing,
+    TakeBack,
+}
+
+impl Tries {
+    pub fn new() -> Tries {
+        Tries { ticks: Vec::new() }
+    }
+
+    /// A try begins, and `gave` is whether it added the interval.
+    pub fn begin(&mut self, lease: &str, index: u64, gave: bool) {
+        if let Some(it) = self.of(lease, index) {
+            it.under_way = it.under_way.saturating_add(1);
+            it.is_given = it.is_given || gave;
+            return;
+        }
+        self.ticks.push(Tick { lease: lease.to_string(), index, under_way: 1, is_given: gave, is_charged: false });
+    }
+
+    /// A try ends, and was charged.
+    pub fn charged(&mut self, lease: &str, index: u64) {
+        if let Some(it) = self.of(lease, index) {
+            it.is_charged = true;
+            it.under_way = it.under_way.saturating_sub(1);
+        }
+        self.forget_ended();
+    }
+
+    /// A try ends, and was not charged.
+    pub fn failed(&mut self, lease: &str, index: u64) -> After {
+        let Some(it) = self.of(lease, index) else { return After::Nothing; };
+        it.under_way = it.under_way.saturating_sub(1);
+        let is_unpaid = it.under_way == 0 && it.is_given && !it.is_charged;
+        self.forget_ended();
+        if is_unpaid { After::TakeBack } else { After::Nothing }
+    }
+
+    fn of(&mut self, lease: &str, index: u64) -> Option<&mut Tick> {
+        for it in self.ticks.as_mut_slice() {
+            if it.index == index && it.lease.as_str() == lease {
+                return Some(it);
+            }
+        }
+        None
+    }
+
+    fn forget_ended(&mut self) {
+        let mut rest: Vec<Tick> = Vec::new();
+        for it in std::mem::replace(&mut self.ticks, Vec::new()) {
+            if it.under_way > 0 {
+                rest.push(it);
+            }
+        }
+        self.ticks = rest;
+    }
+}

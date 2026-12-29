@@ -207,8 +207,8 @@ test('resultOfReceipt: the same hash and success is sent, reverted is reverted, 
   const H = ('0x' + '34'.repeat(32)) as `0x${string}`;
   assert.deepEqual(resultOfReceipt(TX, { transactionHash: TX, status: 'success' }), { status: 'sent', tx: TX });
   assert.deepEqual(resultOfReceipt(TX, { transactionHash: TX, status: 'reverted' }), { status: 'reverted' });
-  assert.deepEqual(resultOfReceipt(TX, { transactionHash: H, status: 'success' }), { status: 'unknown', reason: `${TX} replaced by ${H}` });
-  assert.deepEqual(resultOfReceipt(TX, { transactionHash: H, status: 'reverted' }), { status: 'unknown', reason: `${TX} replaced by ${H}` });
+  assert.deepEqual(resultOfReceipt(TX, { transactionHash: H, status: 'success' }), { status: 'unknown', reason: `${TX} replaced by ${H} (replacement success)` });
+  assert.deepEqual(resultOfReceipt(TX, { transactionHash: H, status: 'reverted' }), { status: 'unknown', reason: `${TX} replaced by ${H} (replacement reverted)` });
 });
 
 test('a payout that would take the wallet below keep: no intent, alert, the next address still considered', async () => {

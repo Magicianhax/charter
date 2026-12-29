@@ -58,12 +58,18 @@ fn move_in(temporary: &str, path: &str, bytes: &[u8]) -> io::Result<()> {
 /// `InvalidData`, and so is an empty one.
 #[unconfined]
 pub fn load(path: &str) -> io::Result<Option<Json>> {
-    let Some(mut file) = open(path)? else { return Ok(None); };
-    let bytes = read(&mut file)?;
+    let Some(bytes) = load_bytes(path)? else { return Ok(None); };
     match json::read(bytes.as_slice()) {
         Ok(v) => Ok(Some(v)),
         Err(_) => Err(io::Error::from(ErrorKind::InvalidData)),
     }
+}
+
+/// The bytes of the file, whatever they are. None only when there is no file of that name.
+#[unconfined]
+pub fn load_bytes(path: &str) -> io::Result<Option<Vec<u8>>> {
+    let Some(mut file) = open(path)? else { return Ok(None); };
+    Ok(Some(read(&mut file)?))
 }
 
 /// Adds a record on a line of its own, in one write, and makes the file with mode 0600 if there is none. If the last line is

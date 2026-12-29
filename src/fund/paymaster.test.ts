@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ALLOWED_MOVES, type GrantState } from '../door/grants.js';
-import type { Answer, DoorClient } from './door-client.js';
+import { BASE, BASE_USDC, doorClient, type Answer, type DoorClient } from './door-client.js';
 import type { PitchIn, Verdict } from './judge.js';
 import { commitmentOk, cycle, dayCapOk, grantEligible, BACKOFF_MS, HOME_USED_REASON, makeJudgeOne, MAX_JUDGE_TRIES, MAX_TICK_MICRO, tickDue } from './paymaster.js';
 import { writeFileSync } from 'node:fs';
@@ -1222,6 +1222,45 @@ test('a 402 on a re-open waits; the grant is not ended', async () => {
   assert.notEqual(r.state.grants[id]!.leaseId, leaseId);
 });
 
+test('a price that rises after the offers read signs nothing, and does not hold the grant to that offer', async () => {
+  const r = rig();
+  const id = r.door.grant();
+  let ask = '9000'; // the offers list still says 7000
+  let signed = 0;
+  const reply = (status: number, body: unknown, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers });
+  const direct = r.door.pay.bind(r.door);
+  const client = await doorClient({
+    doorUrl: 'https://door.test',
+    key: `0x${'11'.repeat(32)}`,
+    maxTickMicro: MAX_TICK_MICRO,
+    fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const q = new Request(input, init);
+      const path = new URL(q.url).pathname;
+      if (path === '/v1/door') return reply(200, { network: BASE, payTo: r.door.payTo });
+      if (q.headers.get('payment-signature')) {
+        signed += 1;
+        const a = await direct(path, await q.json());
+        return reply(a.status, a.body);
+      }
+      const accepts = [{ scheme: 'exact', network: BASE, asset: BASE_USDC, payTo: r.door.payTo, amount: ask, maxTimeoutSeconds: 300, extra: { name: 'USD Coin', version: '2' } }];
+      const challenge = { x402Version: 2, error: 'payment required', resource: { url: q.url }, accepts };
+      return reply(402, {}, { 'payment-required': Buffer.from(JSON.stringify(challenge)).toString('base64') });
+    }) as typeof fetch,
+  });
+  r.door.pay = (path: string, json: unknown, maxMicro?: bigint) => client.pay(path, json, maxMicro);
+  await r.run();
+  assert.equal(signed, 0);
+  assert.equal(r.state.grants[id]!.opening, undefined, 'nothing was paid, so no offer is held to');
+  // That host leaves; another one fits, at the price it lists.
+  r.door.offers = [offer({ offerId: 'otherhost:offer1' })];
+  ask = '7000';
+  r.clock.t += 6 * 60_000;
+  await r.run();
+  assert.equal(signed, 1);
+  assert.equal(r.door.g(id).state, 'active');
+  assert.equal(r.state.grants[id]!.offerId, 'otherhost:offer1');
+});
+
 // ---- stops ----
 
 test('a stopped grant is never paid', async () => {
@@ -1367,13 +1406,13 @@ test('a save that fails before a payment stops the payment', async () => {
 function judgeRig(verdict: Verdict | Error = { decision: 'grant', summary: 'runs a bot', reason: 'A concrete use.' }) {
   const clock = { t: T0 };
   const door = new FakeDoor(clock);
-  const calls: Array<{ p: PitchIn; ctx: { live: number; slots: number } }> = [];
-  const judge = async (p: PitchIn, ctx: { live: number; slots: number }) => {
+  const calls: Array<{ p: PitchIn; ctx: { grantsLeft: number } }> = [];
+  const judge = async (p: PitchIn, ctx: { grantsLeft: number }) => {
     calls.push({ p, ctx });
     if (verdict instanceof Error) throw verdict;
     return verdict;
   };
-  const one = makeJudgeOne({ door, judge, slots: async () => 2 });
+  const one = makeJudgeOne({ door, judge, grantsLeft: async () => 2 });
   return { door, calls, one };
 }
 
@@ -1387,7 +1426,7 @@ test('judgeOne: a grant verdict moves the oldest queued pitch to approved_waitin
   assert.equal(j.door.g(old).summary, 'runs a bot');
   assert.equal(j.door.g(old).reason, 'A concrete use.');
   assert.equal(j.door.g(young).state, 'queued');
-  assert.deepEqual(j.calls[0], { p: { name: 'agent', link: 'https://x.test', image: 'charter-home', pitch: 'run a bot' }, ctx: { live: 1, slots: 2 } });
+  assert.deepEqual(j.calls[0], { p: { name: 'agent', link: 'https://x.test', image: 'charter-home', pitch: 'run a bot' }, ctx: { grantsLeft: 2 } });
 });
 
 test('judgeOne: a decline verdict moves it to declined', async () => {
@@ -1427,6 +1466,19 @@ test('judgeOne: an API error leaves the pitch queued', async () => {
   assert.equal(j.door.posts.length, 0);
 });
 
+test('judgeOne: with the grants left unknown the pitch stays queued, unjudged and uncounted', async () => {
+  const door = new FakeDoor({ t: T0 });
+  const state = emptyState();
+  let calls = 0;
+  const judge = async (): Promise<Verdict> => (calls++, { decision: 'grant', summary: 's', reason: 'A concrete use.' });
+  const id = door.grant({ state: 'queued' });
+  await assert.rejects(makeJudgeOne({ door, judge, grantsLeft: async () => { throw new Error('rpc down'); }, state })(), /rpc down/);
+  await assert.rejects(makeJudgeOne({ door, judge, grantsLeft: async () => undefined, state })(), /grants left/);
+  assert.equal(calls, 0);
+  assert.equal(door.g(id).state, 'queued');
+  assert.deepEqual(state.judgeAttempts, {});
+});
+
 function attemptsRig(fail: () => Error | undefined) {
   const clock = { t: T0 };
   const door = new FakeDoor(clock);
@@ -1439,7 +1491,7 @@ function attemptsRig(fail: () => Error | undefined) {
     if (e) throw e;
     return { decision: 'grant' as const, summary: 's', reason: 'A concrete use.' };
   };
-  const one = makeJudgeOne({ door, judge, slots: async () => 2, state, save: () => void saves++, transient: (e) => (e as Error).message === 'overloaded' });
+  const one = makeJudgeOne({ door, judge, grantsLeft: async () => 2, state, save: () => void saves++, transient: (e) => (e as Error).message === 'overloaded' });
   return { door, state, one, calls: () => calls, saves: () => saves };
 }
 

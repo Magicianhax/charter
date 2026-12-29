@@ -23,9 +23,11 @@ export function pricePerHour(tickPrice: string, intervalSeconds: number): bigint
   return (BigInt(tickPrice) * 3600n) / BigInt(intervalSeconds);
 }
 
-/** The offer card's "an hour" note, or nothing when the interval is an hour and the note would repeat the price. */
+/** The offer card's "an hour" note, or nothing when the interval is an hour and the note would repeat the price, or when the price is under one micro-USDC an hour and the note would read $0.00 (the card already shows the tick price and its interval). */
 export function perHourNote(tickPrice: string, intervalSeconds: number): string | undefined {
-  return intervalSeconds === 3600 ? undefined : `${formatUsdc(pricePerHour(tickPrice, intervalSeconds))} an hour`;
+  if (intervalSeconds === 3600) return undefined;
+  const perHour = pricePerHour(tickPrice, intervalSeconds);
+  return perHour === 0n ? undefined : `${formatUsdc(perHour)} an hour`;
 }
 
 export interface Landing {
@@ -100,7 +102,7 @@ export function tickOutcome(status: number, body: unknown): TickOutcome {
   if (status === 409 && code === 'out_of_order' && typeof b.expected === 'number' && Number.isSafeInteger(b.expected) && b.expected >= 0) {
     return { kind: 'resync', expected: b.expected };
   }
-  const known = HALTS[code];
+  const known = Object.hasOwn(HALTS, code) ? HALTS[code] : undefined;
   if (known) return { kind: 'halt', code, message: known.message, retry: known.retry, final: known.final ?? false };
   if (status === 429) return { kind: 'halt', code, ...HALTS.rate_limited!, final: false };
   if (status === 402) return { kind: 'halt', code, ...HALTS.settlement_failed!, final: false };

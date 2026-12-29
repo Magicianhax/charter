@@ -17,6 +17,8 @@ import { join } from 'node:path';
 import express, { type Response } from 'express';
 import { privateKeyToAccount } from 'viem/accounts';
 import { computeChannelId } from '@x402/evm/batch-settlement/client';
+import { ExactEvmScheme } from '@x402/evm/exact/client';
+import { wrapFetchWithPaymentFromConfig } from '@x402/fetch';
 import { BATCH_SETTLEMENT_ADDRESS, voucherTypes } from '@x402/evm';
 import { listedRegistry, OFFER } from '../tenant/test-host.js';
 import type { HostApi, OpenResult, OutputPart, TickResult } from '../tenant/host-api.js';
@@ -31,6 +33,7 @@ import {
   TICK_DESCRIPTION,
   realGate,
 } from './x402.js';
+import { BUILDER_CODE } from '../x402/builder-code.js';
 import {
   BASE_USDC,
   MAX_TIMEOUT_SECONDS,
@@ -244,8 +247,13 @@ test('paymentIdOf: a malformed header is bad, no header is none, a good exact he
   assert.equal(paymentIdOf(req({ 'payment-signature': ['a', 'b'] })), 'bad');
   const auth = { from: pad('0xAB', 40).toUpperCase().replace('0X', '0x'), to: PAY_TO, value: '5000', validAfter: '10', validBefore: '500', nonce: pad('0xCD', 64).toUpperCase().replace('0X', '0x') };
   assert.deepEqual(paymentIdOf(req({ 'x-payment': b64({ x402Version: 2, payload: { signature: '0x', authorization: auth } }) })), {
-    kind: 'exact', from: pad('0xab', 40), nonce: pad('0xcd', 64), validAfter: 10, validBefore: 500,
+    kind: 'exact', from: pad('0xab', 40), nonce: pad('0xcd', 64), validAfter: 10, validBefore: 500, value: 5000n,
   });
+  // The facilitator judges the value: one that is no amount is 0 here, and refused by nobody.
+  for (const value of [undefined, 'five', null, '-1', {}]) {
+    const id = paymentIdOf(req({ 'payment-signature': b64({ payload: { authorization: { ...auth, value } } }) }));
+    assert.equal(typeof id === 'object' && id.kind === 'exact' && id.value, 0n, String(value));
+  }
   // A window that is not a plain decimal is bad: a negative, a float, an exponent, a hex.
   for (const validBefore of ['-1', '1.5', '1e9', '0x10', '']) {
     assert.equal(paymentIdOf(req({ 'payment-signature': b64({ payload: { authorization: { ...auth, validBefore } } }) })), 'bad', validBefore);
@@ -736,5 +744,65 @@ test('the catalog text says hosts are independent and names no TOON', () => {
   for (const d of [TICK_DESCRIPTION, RENT_DESCRIPTION]) {
     assert.match(d, /independent operators/);
     assert.doesNotMatch(d, /\btoon\b|vetted|\u2014/i);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Charter's Base Builder Code on the renter's payment
+
+/** Common proxies and HTTP parsers refuse a header past this. */
+const HEADER_LIMIT = 8190;
+
+for (const [route, body] of [
+  ['rent', { offerId: OFFER_ID, urls: URLS }],
+  ['tick', { index: 0 }],
+] as const) {
+  test(`the ${route} challenge declares the builder code, an x402 client echoes it, and the facilitator is sent it to put on the settlement`, async () => {
+    const fac = await facilitator();
+    const d = await realDoor(fac);
+    try {
+      const path = route === 'rent' ? '/v1/rent' : `/v1/leases/${await d.open()}/ticks`;
+      const bare = await d.post(path, body);
+      assert.equal(bare.status, 402);
+      const header = bare.headers.get('payment-required')!;
+      const required = unb64<Required & { extensions: Record<string, { info: Record<string, unknown> }> }>(header);
+      assert.deepEqual(required.extensions['builder-code']!.info, { a: BUILDER_CODE });
+      assert.ok(required.extensions.bazaar, 'the Bazaar declaration is still there');
+      assert.ok(header.length < HEADER_LIMIT, `the challenge is ${header.length} characters`);
+
+      // The client library agents and charter-mcp pay with, unchanged.
+      const account = privateKeyToAccount(CLAIM_KEY);
+      let sent = 0;
+      const watched: typeof fetch = async (input, init) => {
+        const req = new Request(input, init);
+        sent = Math.max(sent, req.headers.get('payment-signature')?.length ?? 0);
+        return fetch(req);
+      };
+      const pay = wrapFetchWithPaymentFromConfig(watched, { schemes: [{ network: NETWORK, client: new ExactEvmScheme(account) }] });
+      const r = await pay(bare.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      assert.equal(r.status, 200);
+      assert.ok(sent > 0 && sent < HEADER_LIMIT, `the payment is ${sent} characters`);
+      const settle = fac.calls.find((c) => c.path === '/settle')!;
+      const ext = settle.body.paymentPayload.extensions as Record<string, { info: Record<string, unknown> }>;
+      assert.equal(ext['builder-code']!.info.a, BUILDER_CODE);
+    } finally {
+      d.close();
+      fac.close();
+    }
+  });
+}
+
+test('a client that echoes the Bazaar declaration and not the builder code still pays', async () => {
+  const fac = await facilitator();
+  const d = await realDoor(fac);
+  try {
+    const id = await d.open();
+    const required = (await d.challenge(id)) as Required & { extensions: Record<string, unknown> };
+    const payment = unb64<Record<string, unknown>>(exactPayment(required, '0xabc', '0x01'));
+    const r = await d.post(`/v1/leases/${id}/ticks`, { index: 0 }, { 'payment-signature': b64({ ...payment, extensions: { bazaar: required.extensions.bazaar } }) });
+    assert.equal(r.status, 200);
+  } finally {
+    d.close();
+    fac.close();
   }
 });

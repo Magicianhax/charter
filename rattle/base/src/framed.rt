@@ -1,0 +1,77 @@
+//! Questions on standard input and answers on standard output, one after another, for a program that a test compares with
+//! JavaScript on the same bytes (`askProgram` in src/rattle-base/check.ts).
+//!
+//! A question is one byte that names an operation, a length as 4 bytes, the lowest first, and that many bytes. An answer
+//! is one byte, 0 for ok and 1 for refused, a length the same way, and the bytes: of a refusal they are its name. No contract
+//! speaks of any of this.
+
+use std::io::{self, Errno};
+
+const INPUT: u32 = 0;
+pub const OUTPUT: u32 = 1;
+pub const ERRORS: u32 = 2;
+
+/// The most bytes that one question may bring: 4 MiB. A longer one is refused before memory is taken for it.
+const LONGEST: usize = 4194304;
+
+/// Why there is no next question: the input could not be read, ended inside one, or said a length over `LONGEST`.
+#[derive(Clone, Copy)]
+pub struct Broken;
+
+/// The operation and the bytes of the next question. None if the input ended before one.
+#[unconfined]
+pub fn question() -> Result<Option<(u8, Vec<u8>)>, Broken> {
+    let head = take(5)?;
+    if head.len() == 0 {
+        return Ok(None);
+    }
+    let &[operation, a, b, c, d] = head.as_slice() else { return Err(Broken); };
+    let length = u32::from_le_bytes([a, b, c, d]) as usize;
+    if length > LONGEST {
+        return Err(Broken);
+    }
+    let bytes = take(length)?;
+    if bytes.len() < length {
+        return Err(Broken);
+    }
+    Ok(Some((operation, bytes)))
+}
+
+/// Writes one answer, in one piece, and says whether that could be done.
+#[unconfined]
+pub fn reply(status: u8, bytes: &[u8]) -> bool {
+    let Ok(length) = u32::try_from(bytes.len()) else { return false; };
+    let mut out: Vec<u8> = Vec::new();
+    out.push(status);
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(bytes);
+    write_all(OUTPUT, out.as_slice()).is_ok()
+}
+
+/// Writes all the bytes. One call to Linux may take only some of them.
+#[unconfined]
+pub fn write_all(to: u32, mut bytes: &[u8]) -> Result<(), Errno> {
+    while bytes.len() > 0 {
+        let written = io::write(to, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+/// The next `count` bytes of input, or fewer when it ends first. Memory is taken as they come.
+#[unconfined]
+fn take(count: usize) -> Result<Vec<u8>, Broken> {
+    let mut buffer = [0; 4096];
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut left = count;
+    while left > 0 {
+        let most = if left < 4096 { left } else { 4096 };
+        let Ok(came) = io::read(INPUT, buffer.split_at_mut(most).0) else { return Err(Broken); };
+        if came == 0 {
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(buffer.split_at(came).0);
+        left -= came;
+    }
+    Ok(bytes)
+}

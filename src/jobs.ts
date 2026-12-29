@@ -21,13 +21,28 @@ const SSH_KEY = /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) ([A-Za-z
  * Whether `b64` is a real SSH public key blob of `type`: canonical base64 that decodes to
  * length-prefixed wire-format fields which exactly consume the blob, the first naming the
  * declared type, and the fields that key type requires: an ed25519 key is exactly one 32-byte
- * field, an RSA key is exactly the two mpints (e, n), and an ECDSA key is exactly its curve
- * name and one uncompressed point of that curve's length (65 bytes for nistp256, 97 for
- * nistp384, 133 for nistp521). Without this, `ssh-ed25519 AAAA` or a payload whose embedded
- * type differs from the declared one would pass, get hashed into a homeId, and provision a
- * paid home whose authorized_keys sshd rejects — the renter pays for a box they cannot log
- * into (#43).
+ * field, an RSA key is exactly the two positive mpints (e, n) with an odd exponent of at least 3
+ * and an odd modulus of at least 1024 bits (the floor sshd applies), and an ECDSA key is exactly
+ * its curve name and one uncompressed point of that curve's length (65 bytes for nistp256, 97 for
+ * nistp384, 133 for nistp521).
+ * Without this, `ssh-ed25519 AAAA` or a payload whose embedded type differs from the declared
+ * one would pass, get hashed into a homeId, and provision a paid home whose authorized_keys
+ * sshd rejects — the renter pays for a box they cannot log into (#43, #1601).
  */
+function sshMpintBits(mpint: Buffer): number {
+  if (mpint.length === 0 || (mpint[0]! & 0x80) !== 0) return 0; // empty or negative
+  let i = 0;
+  while (i < mpint.length && mpint[i] === 0) i++;
+  if (i === mpint.length) return 0;
+  let bits = (mpint.length - i - 1) * 8;
+  for (let v = mpint[i]!; v > 0; v >>= 1) bits++;
+  return bits;
+}
+
+function sshMpintOdd(mpint: Buffer): boolean {
+  return mpint.length > 0 && (mpint[mpint.length - 1]! & 1) === 1;
+}
+
 function isSshKeyBlob(type: string, b64: string): boolean {
   const raw = Buffer.from(b64, 'base64');
   if (raw.toString('base64') !== b64) return false; // non-canonical base64
@@ -43,7 +58,13 @@ function isSshKeyBlob(type: string, b64: string): boolean {
   }
   if (fields.length < 2 || fields[0].toString('utf8') !== type) return false;
   if (type === 'ssh-ed25519') return fields.length === 2 && fields[1].length === 32;
-  if (type === 'ssh-rsa') return fields.length === 3 && fields[1].length > 0 && fields[2].length > 0;
+  if (type === 'ssh-rsa') {
+    const exp = fields[1]!;
+    const mod = fields[2]!;
+    // e = 1 is the identity, an even e is not a usable RSA exponent, and an even modulus is not a product of two primes.
+    return fields.length === 3 && sshMpintBits(exp) >= 2 && sshMpintOdd(exp)
+      && sshMpintBits(mod) >= 1024 && sshMpintOdd(mod);
+  }
   // ecdsa-sha2-nistp{256,384,521}: the curve name, then one uncompressed point.
   const ECDSA: Record<string, { curve: string; point: number }> = {
     'ecdsa-sha2-nistp256': { curve: 'nistp256', point: 65 },

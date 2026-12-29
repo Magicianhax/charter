@@ -107,7 +107,7 @@
     "spec": "core/specs/Paid.antt",
     "source": "src/lease.ts",
     "says": "Rattle checked this rule: given the numbers it is sent (the paid time so far, the interval and the rate), it answers a new paid time only when the rate is more than 0, and then exactly the paid time so far plus the interval times the rate.",
-    "doesNotSay": "It does not say that the numbers it is sent are the lease's: which interval, rate and starting time are sent is decided by TypeScript from the host's own lease record (src/host/paid-rule.ts, tested and not proved), and the rate in force (awake or asleep) is the host's own record too. The door's handling of a held tick is not part of what Rattle checked: the host asks before it answers the door, so with no yes nothing settles and nothing is credited, and the door treats that host as any host that fails a tick. Nor does it say that the host obeys the answer, that the program is fast or answers at all, or that Rattle, a research preview, has no bugs. The rule decides only with CHARTER_CORE_PAID on; off or in shadow the host's own rule decides as before, and in shadow a difference is only recorded."
+    "doesNotSay": "It does not say that the numbers it is sent are the lease's: which interval, rate and starting time are sent is decided by TypeScript from the host's own lease record (src/host/paid-rule.ts, tested and not proved), and the rate in force (awake or asleep) is the host's own record too. The door's handling of a held tick is not part of what Rattle checked: the host asks before it answers the door, so with no yes nothing settles and nothing is credited, and the door treats that host as any host that fails a tick. Nor does it say that the host obeys the answer, that the program is fast or answers at all, or that Rattle, a research preview, has no bugs. The rule decides only with CHARTER_CORE_PAID on; off or in shadow the host's own rule decides as before, and in shadow a difference is only recorded. This row is about the TypeScript host; the host in Rattle counts paid time by its own rule, listed here too."
   },
   {
     "id": "tick-price-limits",
@@ -164,7 +164,7 @@
     "id": "signing",
     "rule": "The door signs a voucher with its own key.",
     "state": "typescript",
-    "source": "src/door/host-http.ts",
+    "source": "src/door/pay/payer.ts",
     "says": "The door's own code signs each voucher with its key.",
     "doesNotSay": "Rattle has not checked the signing, and a signed voucher is not a statement that the numbers behind it are true."
   },
@@ -207,12 +207,58 @@
     "doesNotSay": "It does not say that the numbers it is sent are true: the opening time, the count of ticks and the record of sleep come from the door's own ledger, tested and not proved. That a home really slept when the record says so rests on hosts waking no home early. Nor that every payer goes by the time shown: that is each payer's own code, in TypeScript and JavaScript. That a paid lease is shown as running, and as asleep only when it was put to sleep through the door, is TypeScript too. It does not limit a host that names a time too far ahead. In our simulations of homes that sleep, a lying host was paid at most one hour more than an honest one: that is a test, not a proof. A home that was asleep before the door kept this record is counted only from its first read after. Nor does it say that the door obeys the answer, that the program is fast or answers at all, or that Rattle, a research preview, has no bugs. The rule decides only with CHARTER_CORE_FLOOR on; off or in shadow the door's own rule decides, and in shadow a difference is only recorded."
   },
   {
+    "id": "host-charge",
+    "rule": "A host charges exactly one price more than before.",
+    "state": "proved",
+    "alwaysOn": true,
+    "spec": "rattle/host/specs/Charge.antt",
+    "source": "rattle/host/src/payment.rt",
+    "says": "Rattle checked this rule: given the numbers it is sent, a new total is the old total plus one price, is the number that was signed, is within the channel's balance, and is more than the host has collected.",
+    "doesNotSay": "It does not say that those numbers are true, or who signed. If the host has no record of the channel, the old total comes from the payment itself. Nor does it say that Rattle, a research preview, has no bugs."
+  },
+  {
+    "id": "host-count",
+    "rule": "A paid hour is counted once, and in order.",
+    "state": "proved",
+    "alwaysOn": true,
+    "spec": "rattle/host/specs/Lease.antt",
+    "source": "rattle/host/src/lease.rt",
+    "says": "Rattle checked this rule: given the numbers it is sent, a payment either counts as the next hour and adds exactly one interval at the lease's rate, or changes nothing on the lease.",
+    "doesNotSay": "It does not say that the payment was good, that the record reached the disk, or that the home was up. Nor does it say that Rattle, a research preview, has no bugs."
+  },
+  {
+    "id": "host-places",
+    "rule": "A host opens a lease only below its limits.",
+    "state": "proved",
+    "alwaysOn": true,
+    "spec": "rattle/host/src/slots.rt",
+    "source": "rattle/host/src/slots.rt",
+    "says": "Rattle checked this rule: given the counts, it allows a new lease only below the server's limit, and a new home only below its limit for homes.",
+    "doesNotSay": "It does not say that the counts are right. Nor does it say that Rattle, a research preview, has no bugs."
+  },
+  {
     "id": "host-tick-gate",
-    "rule": "A host accepts a paid tick only from the door and settles only an answer that succeeded.",
+    "rule": "Only the door can pay a host.",
+    "state": "rattle",
+    "source": "rattle/host/src/payment.rt",
+    "says": "The host refuses a payment from any payer but the door, and settles no answer that did not succeed.",
+    "doesNotSay": "Rattle has not checked this rule; the tests of the host are the only check."
+  },
+  {
+    "id": "website-files",
+    "rule": "The website's files are served by a Rattle program.",
+    "state": "rattle",
+    "source": "rattle/door/src/pages.rt",
+    "says": "A small Rattle program answers requests for the pages of this website. If it does not answer, the door's TypeScript serves the same files.",
+    "doesNotSay": "Rattle has not checked which answer a request gets; the tests of the program are the only check of that. It handles no payments and holds no keys."
+  },
+  {
+    "id": "host-collecting",
+    "rule": "Collecting a host's earnings.",
     "state": "typescript",
-    "source": "src/host/x402.ts",
-    "says": "The host answers 403 to a payment from any payer but the door, and settles no answer that is not 2xx.",
-    "doesNotSay": "Rattle has not checked this rule; the TypeScript beside it decides, and its tests are the only check."
+    "source": "src/x402/claims.ts",
+    "says": "A small program beside the host collects what the host has earned, and it alone holds the key for that.",
+    "doesNotSay": "Rattle has not checked this program; its tests are the only check."
   },
   {
     "id": "door-paid-routes",

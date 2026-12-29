@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { StateStore, type SocialState } from './state.js';
 import { XError, type Mention } from './x.js';
 import type { Telegram } from './telegram.js';
-import type { Model } from './model.js';
+import { GeminiCapError, type Model } from './model.js';
 import type { SocialConfig } from './config.js';
 import { DEFAULT_BANNED, type ConfigFiles, type Optins } from './files.js';
 import type { Sources } from './sources.js';
@@ -382,4 +382,54 @@ test('a renter whose wallet is a probe or first-party payer gets no receipt', as
   const { deps } = loop({ model, optins, sources: receiptSources });
   await handleMention({ ...deps, cfg: { ...deps.cfg, probes: new Set([WALLET]) } }, mention({ authorHandle: 'teeny' }));
   assert.ok(!writerPrompts(model)[0]?.includes('basescan.org'));
+});
+
+test('a Gemini cap during classify, write or check retries up to MAX_ATTEMPTS with no premature drop alert or skip log, then gives up', async () => {
+  const cap = () => {
+    throw new GeminiCapError();
+  };
+  const cases: Array<[string, Model]> = [
+    ['classify', fakeModel({ label: cap })],
+    ['write', fakeModel({ label: { label: 'question' }, write: cap })],
+    ['check', fakeModel({ label: { label: 'question' }, write: { candidates: [ANSWER] }, check: cap })],
+  ];
+  for (const [stage, model] of cases) {
+    const { deps, x, tg, state } = loop({ model });
+    assert.equal(await handleMention(deps, mention()), 'retry', `${stage} try 1`);
+    assert.equal(state.get().attempts['reply:m1'], 1, `${stage} attempt 1`);
+    assert.deepEqual(tg.sent, [], `${stage} try 1 no alert`);
+    assert.equal(state.get().log.filter((r) => r.kind === 'skip').length, 0, `${stage} try 1 no skip`);
+
+    assert.equal(await handleMention(deps, mention()), 'retry', `${stage} try 2`);
+    assert.equal(state.get().attempts['reply:m1'], 2, `${stage} attempt 2`);
+    assert.deepEqual(tg.sent, [], `${stage} try 2 no alert`);
+    assert.equal(state.get().log.filter((r) => r.kind === 'skip').length, 0, `${stage} try 2 no skip`);
+
+    assert.equal(await handleMention(deps, mention()), 'silent', `${stage} try 3 gives up`);
+    assert.equal(state.get().attempts['reply:m1'], 3, `${stage} attempt 3`);
+    assert.equal(tg.sent.filter((m) => m.startsWith('reply dropped: gave up after 3 attempts')).length, 1, `${stage} gave up alert`);
+    assert.equal(state.get().log.filter((r) => r.kind === 'skip').length, 1, `${stage} gave up skip`);
+    assert.equal(x.posts.length, 0, stage);
+  }
+});
+
+test('a Gemini cap after an earlier candidate failed transiently still counts against MAX_ATTEMPTS', async () => {
+  const model = fakeModel({
+    label: { label: 'question' },
+    write: { candidates: [ANSWER, 'A home costs 0.007 USDC an hour.'] },
+    check: (p) => {
+      if (p.includes(ANSWER)) throw new Error('gemini 503');
+      throw new GeminiCapError();
+    },
+  });
+  const { deps, x, tg, state } = loop({ model });
+  assert.equal(await handleMention(deps, mention()), 'retry');
+  assert.equal(state.get().attempts['reply:m1'], 1);
+  assert.deepEqual(tg.sent, []);
+  assert.equal(await handleMention(deps, mention()), 'retry');
+  assert.equal(state.get().attempts['reply:m1'], 2);
+  assert.equal(await handleMention(deps, mention()), 'silent');
+  assert.equal(state.get().attempts['reply:m1'], 3);
+  assert.equal(tg.sent.filter((m) => m.startsWith('reply dropped: gave up after 3 attempts')).length, 1);
+  assert.equal(x.posts.length, 0);
 });

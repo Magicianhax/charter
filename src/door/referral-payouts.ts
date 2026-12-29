@@ -6,7 +6,9 @@ import { randomBytes } from 'node:crypto';
 import { BaseError, ContractFunctionRevertedError, createPublicClient, createWalletClient, http, parseAbi } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { base } from 'viem/chains';
+import { BUILDER_CODE_SUFFIX } from '../x402/builder-code.js';
 import { BASE_USDC } from '../x402/seller.js';
+import { receiptSucceeded } from '../tx-receipt.js';
 import type { ReferralConfig } from './config.js';
 import type { PayoutCore } from './core-shadow.js';
 import { utcDay } from './ledger.js';
@@ -156,7 +158,7 @@ export type SendResult =
 export type ReferralSend = (to: `0x${string}`, amount: bigint) => Promise<SendResult>;
 
 export interface PayoutDeps {
-  store: ReferralStore;
+  store: Pick<ReferralStore, 'all' | 'get' | 'markPaid' | 'hold' | 'release' | 'setHome'>;
   log: PayoutLog;
   opsFile: string;
   cfg: Pick<ReferralConfig, 'minPayout' | 'dailyCap' | 'keep'>;
@@ -392,8 +394,11 @@ async function quietly(alert: (s: string) => Promise<void>, m: string): Promise<
  * the transaction was replaced at the same nonce: that is unknown, never a payout of this intent.
  */
 export function resultOfReceipt(hash: `0x${string}`, receipt: { transactionHash: `0x${string}`; status: 'success' | 'reverted' }): SendResult {
-  if (receipt.transactionHash !== hash) return { status: 'unknown', reason: `${hash} replaced by ${receipt.transactionHash}` };
-  return receipt.status === 'success' ? { status: 'sent', tx: hash } : { status: 'reverted' };
+  try {
+    return receiptSucceeded(hash, receipt) ? { status: 'sent', tx: hash } : { status: 'reverted' };
+  } catch (e) {
+    return { status: 'unknown', reason: e instanceof Error ? e.message : String(e) };
+  }
 }
 
 /** Waits, in `step` ms sleeps, while `busy()` is true, for at most `maxMs`. True when it cleared, false on timeout. */
@@ -412,7 +417,7 @@ export function baseReferralSend(rpcUrl: string, key: `0x${string}`): ReferralSe
   const transport = http(rpcUrl);
   const pub = createPublicClient({ chain: base, transport });
   const account = privateKeyToAccount(key);
-  const wallet = createWalletClient({ chain: base, transport, account });
+  const wallet = createWalletClient({ chain: base, transport, account, dataSuffix: BUILDER_CODE_SUFFIX });
   return async (to, amount) => {
     let request;
     try {

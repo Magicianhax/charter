@@ -1,0 +1,629 @@
+//! The settings, from the variables that the host in TypeScript reads too (`loadConfig` in src/host/config.ts), so that one env
+//! file serves both. docs/env.md says what each is for.
+//!
+//! What this host refuses and the other takes is in rattle/README.md, and `DIFFERENT` in src/rattle-host/config.test.ts has the
+//! same list. No contract speaks of any of this.
+
+use crate::base::signer::{Address, parse_address};
+use crate::boxes;
+
+/// Every setting of either host. Any other name that starts with `CHARTER_` is refused, since it may be one with a slip in it.
+/// A new setting goes here and in `read`.
+const KNOWN: [&str; 40] = [
+    "CHARTER_ALLOW_IMAGES", "CHARTER_ANON_HS_DIR", "CHARTER_ANON_PIDFILE", "CHARTER_CLAIM_ADDRESS", "CHARTER_CLAIM_KEY_FILE",
+    "CHARTER_CORE_PAID", "CHARTER_CPU", "CHARTER_DATA_DIR", "CHARTER_DOOR_URL", "CHARTER_EGRESS_DOOR_PORT",
+    "CHARTER_EGRESS_FACILITATOR_PORT", "CHARTER_HIDDEN_HOST", "CHARTER_HOME_DIR", "CHARTER_HOME_DISK_GIB", "CHARTER_HOME_GATEWAY",
+    "CHARTER_HOME_HTTP_PORT", "CHARTER_HOME_NETWORK", "CHARTER_HOME_ONION", "CHARTER_HOME_PUBLIC_HOST", "CHARTER_HOME_ROOT",
+    "CHARTER_HOME_SLEEP_MAX", "CHARTER_HOME_SOCKS_PORT", "CHARTER_HOME_WEB_DOMAIN", "CHARTER_HOME_WEB_LISTEN_PORT",
+    "CHARTER_HOST_PAY_TO", "CHARTER_HOST_PORT", "CHARTER_HOST_URL", "CHARTER_HOST_X_HANDLE", "CHARTER_INTERVAL_SECONDS",
+    "CHARTER_JOB_CPU", "CHARTER_JOB_DNS", "CHARTER_JOB_MEMORY_MIB", "CHARTER_MAX_HOMES", "CHARTER_MAX_LEASES", "CHARTER_MEMORY_MIB",
+    "CHARTER_OFFER_ID", "CHARTER_PROXY", "CHARTER_RATTLE", "CHARTER_RUNTIME", "CHARTER_TICK_PRICE",
+];
+
+/// Settings of the other host that are refused here unless they are empty: those of onion homes.
+const UNSUPPORTED: [&str; 2] = ["CHARTER_ANON_HS_DIR", "CHARTER_ANON_PIDFILE"];
+
+const FACILITATOR: &str = "X402_FACILITATOR_URL";
+const DEFAULT_FACILITATOR: &str = "https://facilitator.payai.network";
+
+/// The images that are homes: a disk that is kept, and a door for SSH. As in src/images.ts.
+pub const HOME_IMAGES: [&str; 3] = ["charter-home", "charter-hermes", "charter-rattle-home"];
+const RATTLE_IMAGE: &str = "charter-job-rattle";
+/// The least memory for a job that proves.
+const PROVE_MIB: u64 = 4096;
+
+/// The largest whole number that a setting may be, but for the price: 2^53 - 1, as in JavaScript.
+pub const LARGEST: u64 = 9007199254740991;
+
+#[derive(Drop)]
+pub struct Config {
+    /// The public address of this host, as `normalizeHostUrl` writes it: `https://`, a name in lower case, and maybe a port. It is
+    /// the origin that the door signs.
+    pub host_url: String,
+    /// As it was written: `0x` and 40 hex digits in either case.
+    pub pay_to: String,
+    /// On 127.0.0.1.
+    pub port: u16,
+    /// With no slash at its end. Each home is handed it.
+    pub door_url: String,
+    /// The address of the claim key, which this program never reads.
+    pub claim_address: Address,
+    /// The ports of 127.0.0.1 where deploy/egress/Caddyfile takes calls for the door and for the facilitator.
+    pub egress_door_port: u16,
+    pub egress_facilitator_port: u16,
+    pub data_dir: String,
+    pub allow_images: Vec<String>,
+    pub proxy: Option<String>,
+    pub job_dns: Option<String>,
+    pub runtime: Option<String>,
+    pub max_leases: u64,
+    pub offer_id: String,
+    /// What each home gets, and each job.
+    pub home_size: Size,
+    pub job_size: Size,
+    pub interval_seconds: u64,
+    /// In micro-USDC.
+    pub tick_price: u64,
+    pub is_hidden: bool,
+    /// None if this host takes no homes.
+    pub home: Option<Home>,
+    pub does_run: bool,
+    pub does_prove: bool,
+    pub x_handle: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Size {
+    pub cpu: u64,
+    pub memory_mib: u64,
+}
+
+#[derive(Drop)]
+pub struct Home {
+    /// Homes at once, at least 1.
+    pub places: u64,
+    /// Homes that may use sleep at once. 0: sleep is off.
+    pub sleepers: u64,
+    pub dir: String,
+    pub network: String,
+    pub gateway: String,
+    pub socks_port: u16,
+    pub http_port: u16,
+    /// Of each new home.
+    pub disk_gib: u64,
+    pub is_root: bool,
+    /// The IPv4 address that homes are reached on.
+    pub public_host: String,
+    /// None if homes have no web names. With them each home's port 8080 is published on 127.0.0.1.
+    pub web: Option<WebNames>,
+}
+
+#[derive(Drop)]
+pub struct WebNames {
+    /// A home's name is `h<its id>.` and this, in lower case.
+    pub domain: String,
+    /// On 127.0.0.1, where Caddy brings the requests.
+    pub port: u16,
+}
+
+/// The settings that these variables say, or why not: the name of a setting, a space, and what is wrong. Variables of other
+/// programs are passed over. A setting that is empty is as good as none.
+pub fn read(env: &[(String, String)]) -> Result<Config, String> {
+    look_over(env)?;
+
+    let Some(host_url) = normalized(needed(env, "CHARTER_HOST_URL")?) else {
+        return Err(bad("CHARTER_HOST_URL", "must be the public https:// address of this host: a name with a dot, or a public IPv4 address, and maybe a port, with no path or query"));
+    };
+    let pay_to = needed(env, "CHARTER_HOST_PAY_TO")?;
+    if !is_address(pay_to) {
+        return Err(bad("CHARTER_HOST_PAY_TO", "must be a 0x address (40 hex characters)"));
+    }
+    let Some(claim_address) = parse_address(needed(env, "CHARTER_CLAIM_ADDRESS")?) else {
+        return Err(bad("CHARTER_CLAIM_ADDRESS", "must be a 0x address, in lower case or with its checksum"));
+    };
+    // It is the collector's, and the TypeScript host's. Only that it is set is looked at.
+    let _ = needed(env, "CHARTER_CLAIM_KEY_FILE")?;
+    if let Some(mode) = value(env, "CHARTER_CORE_PAID") {
+        if mode != "on" {
+            return Err(bad("CHARTER_CORE_PAID", "must be on, or not set: this host always checks paid time"));
+        }
+    }
+    if let Some(url) = value(env, FACILITATOR) {
+        if url != DEFAULT_FACILITATOR {
+            return Err(bad(FACILITATOR, "is not read by this host: the way out says where the facilitator is"));
+        }
+    }
+    let door_url = value(env, "CHARTER_DOOR_URL").unwrap_or("https://charterhome.dev").trim_end_matches('/');
+    if !is_door(door_url) {
+        return Err(bad("CHARTER_DOOR_URL", "must be an https:// URL"));
+    }
+
+    let allow_images = words(needed(env, "CHARTER_ALLOW_IMAGES")?);
+    if allow_images.len() == 0 {
+        return Err(bad("CHARTER_ALLOW_IMAGES", "is required"));
+    }
+    let proxy = value(env, "CHARTER_PROXY");
+    if let Some(url) = proxy {
+        if boxes::proxy_in_box(url).is_none() {
+            return Err(bad("CHARTER_PROXY", "must be http, https, socks5 or socks5h, ://, a name in lower case or an IPv4 address, and maybe a port, such as socks5://172.17.0.1:9150"));
+        }
+    }
+    let job_dns = value(env, "CHARTER_JOB_DNS");
+    if let Some(address) = job_dns {
+        if octets(address).is_none() {
+            return Err(bad("CHARTER_JOB_DNS", "must be a dotted IPv4 address, such as 172.17.0.1"));
+        }
+        if proxy.is_none() {
+            return Err(bad("CHARTER_JOB_DNS", "is for proxied jobs: set CHARTER_PROXY too"));
+        }
+    }
+    let runtime = value(env, "CHARTER_RUNTIME");
+    if let Some(name) = runtime {
+        if !is_runtime(name) {
+            return Err(bad("CHARTER_RUNTIME", "must be a docker runtime name, such as runsc"));
+        }
+    }
+
+    let max_leases = whole(env, "CHARTER_MAX_LEASES", 1, 1, LARGEST)?;
+    let data_dir = folder("CHARTER_DATA_DIR", needed(env, "CHARTER_DATA_DIR")?)?;
+    let home = home(env, max_leases, data_dir, runtime)?;
+    if home.is_none() && has_any(allow_images.as_slice(), &HOME_IMAGES) {
+        return Err(bad("CHARTER_MAX_HOMES", "is 0 but a home image is allowed: set it to at least 1"));
+    }
+
+    let home_size = Size { cpu: whole(env, "CHARTER_CPU", 1, 1, LARGEST)?, memory_mib: whole(env, "CHARTER_MEMORY_MIB", 1024, 1, LARGEST)? };
+    let job_size = Size {
+        cpu: whole(env, "CHARTER_JOB_CPU", home_size.cpu, 1, LARGEST)?,
+        memory_mib: whole(env, "CHARTER_JOB_MEMORY_MIB", home_size.memory_mib, 1, LARGEST)?,
+    };
+
+    let (does_run, does_prove) = rattle(env)?;
+    if does_run && home.is_none() {
+        return Err(bad("CHARTER_RATTLE", "says run, which is about homes: set CHARTER_MAX_HOMES"));
+    }
+    if does_prove != has_any(allow_images.as_slice(), &[RATTLE_IMAGE]) {
+        return Err(bad("CHARTER_RATTLE", "says prove exactly when charter-job-rattle is in CHARTER_ALLOW_IMAGES: set both or neither"));
+    }
+    if does_prove && job_size.memory_mib < PROVE_MIB {
+        return Err(bad("CHARTER_RATTLE", "says prove, which needs CHARTER_JOB_MEMORY_MIB (or CHARTER_MEMORY_MIB, when that is unset) of at least 4096"));
+    }
+
+    Ok(Config {
+        host_url,
+        pay_to: pay_to.to_string(),
+        port: port(env, "CHARTER_HOST_PORT", 7401)?,
+        door_url: door_url.to_string(),
+        claim_address,
+        egress_door_port: port(env, "CHARTER_EGRESS_DOOR_PORT", 3781)?,
+        egress_facilitator_port: port(env, "CHARTER_EGRESS_FACILITATOR_PORT", 3782)?,
+        data_dir: data_dir.to_string(),
+        allow_images,
+        proxy: owned(proxy),
+        job_dns: owned(job_dns),
+        runtime: owned(runtime),
+        max_leases,
+        offer_id: needed(env, "CHARTER_OFFER_ID")?.to_string(),
+        home_size,
+        job_size,
+        interval_seconds: whole(env, "CHARTER_INTERVAL_SECONDS", 3600, 1, LARGEST)?,
+        tick_price: whole(env, "CHARTER_TICK_PRICE", 11000, 1, u64::MAX)?,
+        is_hidden: is_on(env, "CHARTER_HIDDEN_HOST"),
+        home,
+        does_run,
+        does_prove,
+        x_handle: x_handle(env)?,
+    })
+}
+
+/// Refuses what no setting may be: one that is not known, one that is not supported, and one with a character in it that is not
+/// printable ASCII. JavaScript trims, lowers and matches such characters in ways of its own.
+fn look_over(env: &[(String, String)]) -> Result<(), String> {
+    for (name, text) in env {
+        let name = name.as_str();
+        if !name.starts_with("CHARTER_") && name != FACILITATOR {
+            continue;
+        }
+        if name != FACILITATOR && !is_among(name, &KNOWN) {
+            return Err(bad(name, "is not a setting of charter-host"));
+        }
+        let text = text.as_str().trim_ascii();
+        for &byte in text.as_bytes() {
+            if byte < b' ' || byte > b'~' {
+                return Err(bad(name, "may have only printable ASCII in it"));
+            }
+        }
+        if text.len() > 0 && is_among(name, &UNSUPPORTED) {
+            return Err(bad(name, "is not supported by this host: it has no onion homes"));
+        }
+    }
+    if is_on(env, "CHARTER_HOME_ONION") {
+        return Err(bad("CHARTER_HOME_ONION", "is not supported by this host: it has no onion homes"));
+    }
+    Ok(())
+}
+
+/// What is set for homes. None if there are to be none, and then nothing else is looked at.
+fn home(env: &[(String, String)], max_leases: u64, data_dir: &str, runtime: Option<&str>) -> Result<Option<Home>, String> {
+    let places = whole(env, "CHARTER_MAX_HOMES", 0, 0, LARGEST)?;
+    if places == 0 {
+        return Ok(None);
+    }
+    if places > max_leases {
+        return Err(bad("CHARTER_MAX_HOMES", "cannot exceed CHARTER_MAX_LEASES"));
+    }
+    let gateway = value(env, "CHARTER_HOME_GATEWAY").unwrap_or("172.19.0.1");
+    if octets(gateway).is_none() {
+        return Err(bad("CHARTER_HOME_GATEWAY", "must be a dotted IPv4 address"));
+    }
+    let Some(public_host) = value(env, "CHARTER_HOME_PUBLIC_HOST") else {
+        return Err(bad("CHARTER_HOME_PUBLIC_HOST", "is required with homes: without it they are onion homes, which this host does not have"));
+    };
+    if !is_public(octets(public_host)) {
+        return Err(bad("CHARTER_HOME_PUBLIC_HOST", "must be a public dotted IPv4 address, without a scheme or port"));
+    }
+    let is_root = is_on(env, "CHARTER_HOME_ROOT");
+    if is_root && runtime != Some("runsc") {
+        return Err(bad("CHARTER_HOME_ROOT", "needs CHARTER_RUNTIME=runsc: a root home is only as contained as gVisor makes it"));
+    }
+    Ok(Some(Home {
+        places,
+        sleepers: whole(env, "CHARTER_HOME_SLEEP_MAX", 0, 0, LARGEST)?,
+        dir: match value(env, "CHARTER_HOME_DIR") {
+            Some(dir) => folder("CHARTER_HOME_DIR", dir)?.to_string(),
+            None => {
+                let mut dir = data_dir.trim_end_matches('/').to_string();
+                dir.push_str("/homes");
+                dir
+            }
+        },
+        network: value(env, "CHARTER_HOME_NETWORK").unwrap_or("charter-home").to_string(),
+        gateway: gateway.to_string(),
+        socks_port: port(env, "CHARTER_HOME_SOCKS_PORT", 9050)?,
+        http_port: port(env, "CHARTER_HOME_HTTP_PORT", 9080)?,
+        disk_gib: whole(env, "CHARTER_HOME_DISK_GIB", 2, 1, 64)?,
+        is_root,
+        public_host: public_host.to_string(),
+        web: web_names(env)?,
+    }))
+}
+
+fn web_names(env: &[(String, String)]) -> Result<Option<WebNames>, String> {
+    let port = port(env, "CHARTER_HOME_WEB_LISTEN_PORT", 7402)?;
+    let Some(domain) = value(env, "CHARTER_HOME_WEB_DOMAIN") else { return Ok(None); };
+    let domain = domain.to_ascii_lowercase();
+    if !is_domain(domain.as_str()) {
+        return Err(bad("CHARTER_HOME_WEB_DOMAIN", "must be a DNS name such as homes.example.net, without a scheme, path or wildcard"));
+    }
+    Ok(Some(WebNames { domain, port }))
+}
+
+/// At least two names with a dot between them, each of 1 to 63 letters, digits and inner hyphens.
+fn is_domain(text: &str) -> bool {
+    if text.len() > 200 || !text.contains('.') {
+        return false;
+    }
+    let mut rest = text;
+    loop {
+        let (one, after) = match rest.split_once('.') {
+            Some((one, after)) => (one, Some(after)),
+            None => (rest, None),
+        };
+        if one.len() == 0 || one.len() > 63 || one.starts_with("-") || one.ends_with("-") {
+            return false;
+        }
+        for &byte in one.as_bytes() {
+            if !byte.is_ascii_lowercase() && !byte.is_ascii_digit() && byte != b'-' {
+                return false;
+            }
+        }
+        let Some(after) = after else { return true; };
+        rest = after;
+    }
+}
+
+/// What the operator says of Rattle: that homes run it, and that jobs prove with it.
+fn rattle(env: &[(String, String)]) -> Result<(bool, bool), String> {
+    let (mut does_run, mut does_prove) = (false, false);
+    for word in words(value(env, "CHARTER_RATTLE").unwrap_or("")) {
+        if word.as_str().eq_ignore_ascii_case("run") {
+            does_run = true;
+        } else if word.as_str().eq_ignore_ascii_case("prove") {
+            does_prove = true;
+        } else {
+            return Err(bad("CHARTER_RATTLE", "takes run, prove or both, comma-separated"));
+        }
+    }
+    Ok((does_run, does_prove))
+}
+
+/// The operator's X handle, without the `@` that may stand before it.
+fn x_handle(env: &[(String, String)]) -> Result<Option<String>, String> {
+    let handle = value(env, "CHARTER_HOST_X_HANDLE").unwrap_or("").trim_start_matches('@');
+    if handle.len() == 0 {
+        return Ok(None);
+    }
+    for &byte in handle.as_bytes() {
+        if !byte.is_ascii_alphanumeric() && byte != b'_' {
+            return Err(bad("CHARTER_HOST_X_HANDLE", "must be an X handle: 1 to 15 letters, digits or underscores"));
+        }
+    }
+    if handle.len() > 15 {
+        return Err(bad("CHARTER_HOST_X_HANDLE", "must be an X handle: 1 to 15 letters, digits or underscores"));
+    }
+    Ok(Some(handle.to_string()))
+}
+
+// ---- One setting
+
+fn bad(name: &str, what: &str) -> String {
+    let mut out = name.to_string();
+    out.push(' ');
+    out.push_str(what);
+    out
+}
+
+/// The value without the space around it. None if it is empty or not set.
+fn value<'a>(env: &'a [(String, String)], wanted: &str) -> Option<&'a str> {
+    for (name, text) in env {
+        if name.as_str() == wanted {
+            let text = text.as_str().trim_ascii();
+            return if text.len() > 0 { Some(text) } else { None };
+        }
+    }
+    None
+}
+
+fn needed<'a>(env: &'a [(String, String)], name: &str) -> Result<&'a str, String> {
+    match value(env, name) {
+        Some(text) => Ok(text),
+        None => Err(bad(name, "is required")),
+    }
+}
+
+fn is_on(env: &[(String, String)], name: &str) -> bool {
+    let text = value(env, name).unwrap_or("");
+    text == "1" || text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("yes")
+}
+
+/// A whole number from `least` to `most`.
+fn whole(env: &[(String, String)], name: &str, default: u64, least: u64, most: u64) -> Result<u64, String> {
+    let Some(text) = value(env, name) else { return Ok(default); };
+    if let Some(n) = digits(text) {
+        if n >= least && n <= most {
+            return Ok(n);
+        }
+    }
+    let mut what = "must be a whole number from ".to_string();
+    what.push_str(least.to_string().as_str());
+    what.push_str(" to ");
+    what.push_str(most.to_string().as_str());
+    Err(bad(name, what.as_str()))
+}
+
+fn port(env: &[(String, String)], name: &str, default: u16) -> Result<u16, String> {
+    match u16::try_from(whole(env, name, default as u64, 1, 65535)?) {
+        Ok(n) => Ok(n),
+        Err(_) => Err(bad(name, "must be a port number")),
+    }
+}
+
+/// A folder, without slashes at its end, so that a name can be added after one. One with a part `.` or `..`, or an empty one, is refused: `path.join`, which makes every path of the
+/// TypeScript host, drops such parts, and after a link that can be another folder than Linux finds.
+fn folder<'a>(name: &str, path: &'a str) -> Result<&'a str, String> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.len() == 0 {
+        return Ok(if path.len() > 0 { "/" } else { path });
+    }
+    let mut rest = trimmed.strip_prefix("/").unwrap_or(trimmed);
+    loop {
+        let (part, after) = match rest.split_once('/') {
+            Some((part, after)) => (part, Some(after)),
+            None => (rest, None),
+        };
+        if part.len() == 0 || part == "." || part == ".." {
+            return Err(bad(name, "must be a folder with no part that is empty, . or .."));
+        }
+        let Some(after) = after else { return Ok(trimmed); };
+        rest = after;
+    }
+}
+
+// ---- What a value may be
+
+/// The number that digits alone write, with zeros before it or not.
+pub fn digits(text: &str) -> Option<u64> {
+    if !is_digits(text) {
+        return None;
+    }
+    text.parse::<u64>().ok()
+}
+
+/// The words that commas part, without the space around them, and without those that are empty.
+fn words(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = text;
+    loop {
+        let (word, after) = match rest.split_once(',') {
+            Some((word, after)) => (word, Some(after)),
+            None => (rest, None),
+        };
+        let word = word.trim_ascii();
+        if word.len() > 0 {
+            out.push(word.to_string());
+        }
+        let Some(after) = after else { return out; };
+        rest = after;
+    }
+}
+
+fn owned(text: Option<&str>) -> Option<String> {
+    Some(text?.to_string())
+}
+
+fn is_among(wanted: &str, names: &[&str]) -> bool {
+    for &name in names {
+        if name == wanted {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_any(images: &[String], wanted: &[&str]) -> bool {
+    for image in images {
+        if is_among(image.as_str(), wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `0x` and 40 hex digits, in either case. Unlike `parse_address` it asks for no checksum, as the TypeScript host does not.
+fn is_address(text: &str) -> bool {
+    let Some(hex) = text.strip_prefix("0x") else { return false; };
+    for &byte in hex.as_bytes() {
+        if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    hex.len() == 40
+}
+
+/// `https://` and something that is neither a slash nor a space.
+fn is_door(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("https://") else { return false; };
+    rest.len() > 0 && !rest.starts_with("/") && !rest.starts_with(" ")
+}
+
+fn is_runtime(name: &str) -> bool {
+    for &byte in name.as_bytes() {
+        if !byte.is_ascii_alphanumeric() && byte != b'_' && byte != b'.' && byte != b'-' {
+            return false;
+        }
+    }
+    let is_led = match name.as_bytes().first() {
+        Some(byte) => byte.is_ascii_alphanumeric(),
+        None => false,
+    };
+    is_led && name.len() <= 64
+}
+
+/// The four numbers of a dotted IPv4 address, each of one to three digits.
+pub fn octets(text: &str) -> Option<[u8; 4]> {
+    let (a, rest) = text.split_once('.')?;
+    let (b, rest) = rest.split_once('.')?;
+    let (c, d) = rest.split_once('.')?;
+    Some([octet(a)?, octet(b)?, octet(c)?, octet(d)?])
+}
+
+fn octet(text: &str) -> Option<u8> {
+    if text.len() > 3 {
+        return None;
+    }
+    u8::try_from(digits(text)?).ok()
+}
+
+/// Whether an address is one of the public internet: not of this network, private, shared, loopback, link-local, for documents or
+/// for benchmarks, multicast or reserved. The same ranges as `blockedAddress` in src/door/safe-fetch.ts.
+fn is_public(address: Option<[u8; 4]>) -> bool {
+    let Some([a, b, c, _]) = address else { return false; };
+    let is_inward = a == 0 || a == 10 || a == 127 || a >= 224
+        || (a == 100 && b >= 64 && b <= 127)
+        || (a == 169 && b == 254)
+        || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113);
+    !is_inward
+}
+
+/// The address of a host in the one form that `normalizeHostUrl` of src/door/hosts.ts gives it, which is this host's identity.
+/// None for one that this does not take, and for one that `URL` would write as another name: with an escape, a user, a letter past
+/// ASCII, `xn--`, an IPv6 address, or an IPv4 address in another form than four plain numbers.
+fn normalized(text: &str) -> Option<String> {
+    if text.len() > 2048 {
+        return None;
+    }
+    let rest = text.strip_prefix("https://")?.trim_end_matches('/');
+    let (name, port) = match rest.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (rest, None),
+    };
+    let name = name.strip_suffix(".").unwrap_or(name).to_ascii_lowercase();
+    if !is_host(name.as_str()) {
+        return None;
+    }
+    let mut out = "https://".to_string();
+    out.push_str(name.as_str());
+    if let Some(port) = port {
+        if port.len() > 5 {
+            return None;
+        }
+        let Ok(port) = u16::try_from(digits(port)?) else { return None; };
+        // `URL` leaves out the one that https has anyway.
+        if port != 443 {
+            out.push(':');
+            out.push_str(port.to_string().as_str());
+        }
+    }
+    Some(out)
+}
+
+/// Whether a name in lower case is one of the public internet: labels with a dot between each two, or an IPv4 address.
+fn is_host(name: &str) -> bool {
+    let mut rest = name;
+    let mut dots: u32 = 0;
+    loop {
+        let (label, after) = match rest.split_once('.') {
+            Some((label, after)) => (label, Some(after)),
+            None => (rest, None),
+        };
+        if !is_label(label) {
+            return false;
+        }
+        let Some(after) = after else { break; };
+        dots = dots.saturating_add(1);
+        rest = after;
+    }
+    // A name whose last label is a number is an address to `URL`, which reads `010` as 8 and `0x8` too.
+    if rest.starts_with("0x") || is_digits(rest) {
+        return is_plain(name) && is_public(octets(name));
+    }
+    dots > 0 && rest != "localhost"
+}
+
+pub fn is_label(label: &str) -> bool {
+    for &byte in label.as_bytes() {
+        if !byte.is_ascii_alphanumeric() && byte != b'-' && byte != b'_' {
+            return false;
+        }
+    }
+    label.len() > 0 && !label.starts_with("xn--")
+}
+
+pub fn is_digits(text: &str) -> bool {
+    for &byte in text.as_bytes() {
+        if !byte.is_ascii_digit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether no number of a dotted address has a zero before it.
+pub fn is_plain(name: &str) -> bool {
+    let mut rest = name;
+    loop {
+        let (number, after) = match rest.split_once('.') {
+            Some((number, after)) => (number, Some(after)),
+            None => (rest, None),
+        };
+        if number.len() > 1 && number.starts_with("0") {
+            return false;
+        }
+        let Some(after) = after else { return true; };
+        rest = after;
+    }
+}

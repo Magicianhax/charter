@@ -1,0 +1,133 @@
+//! `charter-host check`: whether this host can read what another host left, before it takes its place.
+//!
+//! Without a folder it reads the settings, and with one the records in it, by the same functions as `run`. It writes nothing, takes no lock, opens no
+//! socket and asks nobody, so it can be used on a copy of a data folder, and beside a host that runs. It says how many there are of what,
+//! and nothing of whose they are. If `run` would stop at start it says why as `run` does, but with no channel and no address, and exits with 1.
+
+use std::fs;
+
+use crate::base::framed::{ERRORS, OUTPUT, write_all};
+use crate::base::signer::parse_address;
+use crate::channels::{self, Place};
+use crate::config;
+use crate::lease::{State, is_live};
+use crate::records::{Contents, Records};
+use crate::sleep::asleep;
+
+#[unconfined]
+pub fn check(folder: Option<String>) -> u8 {
+    let said = match &folder {
+        None => config::read(crate::variables().as_slice()).map(|_| "charter-host check: the settings can be read\n".to_string()),
+        Some(folder) => read_folder(folder.as_str()),
+    };
+    let (to, line, status) = match said {
+        Ok(it) => (OUTPUT, it, 0),
+        Err(why) => {
+            let mut line = "charter-host: ".to_string();
+            line.push_str(crate::host::short(why.as_str()).as_str());
+            line.push('\n');
+            (ERRORS, line, 1)
+        }
+    };
+    // Whoever asked has to see it.
+    if write_all(to, line.as_bytes()).is_err() { 1 } else { status }
+}
+
+#[unconfined]
+fn read_folder(folder: &str) -> Result<String, String> {
+    // `Records::open` would make it.
+    match fs::metadata(folder) {
+        Ok(it) if it.is_dir() => {}
+        _ => return Err("there is no such folder".to_string()),
+    }
+    let mut out = "charter-host check: the records can be read\n".to_string();
+    Records::open(folder, true)?.with(|r| count(&mut out, r));
+
+    let Ok(all) = channels::list(&Place::new(folder)) else { return Err("can't read the channel records".to_string()); };
+    let Some(now) = crate::now() else { return Err("can't read the clock".to_string()); };
+    let mut claim = None;
+    for (name, value) in crate::variables() {
+        if name.as_str() == "CHARTER_CLAIM_ADDRESS" && !value.trim().is_empty() {
+            let Some(it) = parse_address(value.trim()) else { return Err("CHARTER_CLAIM_ADDRESS must be a 0x address, in lower case or with its checksum".to_string()); };
+            claim = Some(it);
+        }
+    }
+    let (mut unreadable, mut held, mut others): (usize, usize, usize) = (0, 0, 0);
+    let total = all.len();
+    for (_, record) in all {
+        let Some(record) = record else {
+            unreadable = unreadable.saturating_add(1);
+            continue;
+        };
+        if let Some(it) = &record.pending {
+            if it.expires_at > now {
+                held = held.saturating_add(1);
+            }
+        }
+        if claim.is_some() && parse_address(crate::claim_of(&record)) != claim {
+            others = others.saturating_add(1);
+        }
+    }
+    if others > 0 {
+        let mut why = others.to_string();
+        why.push_str(" of the channel records name another claim address than CHARTER_CLAIM_ADDRESS");
+        return Err(why);
+    }
+    say(&mut out, "channel records: ", total);
+    say(&mut out, ", of them ", unreadable);
+    say(&mut out, " that can't be read, ", held);
+    out.push_str(" with a reservation that holds now\n");
+    Ok(out)
+}
+
+fn count(out: &mut String, r: &Contents) {
+    let (mut booting, mut waiting, mut running, mut done, mut closed, mut asleep_now): (usize, usize, usize, usize, usize, usize) = (0, 0, 0, 0, 0, 0);
+    for l in r.leases() {
+        let one = match l.state {
+            State::Booting => &mut booting,
+            State::AwaitingFirstTick => &mut waiting,
+            State::Running => &mut running,
+            State::Done => &mut done,
+            State::Closed => &mut closed,
+        };
+        *one = one.saturating_add(1);
+        if is_live(l) && asleep(l) {
+            asleep_now = asleep_now.saturating_add(1);
+        }
+    }
+    let mut paid: usize = 0;
+    for home in r.homes() {
+        // The record of a home says so only once a lease that was paid has ended. Until then its lease does.
+        if home.paid_once || has_paid_lease(r, home.home_id.as_str()) {
+            paid = paid.saturating_add(1);
+        }
+    }
+    say(out, "leases: ", r.leases().len());
+    say(out, ", of them ", booting);
+    say(out, " booting, ", waiting);
+    say(out, " waiting for a first tick, ", running);
+    say(out, " running, ", done);
+    say(out, " done, ", closed);
+    say(out, " closed; ", asleep_now);
+    say(out, " asleep\nhomes: ", r.homes().len());
+    say(out, ", of them ", paid);
+    out.push_str(" paid\n");
+}
+
+fn has_paid_lease(r: &Contents, home_id: &str) -> bool {
+    for l in r.leases() {
+        if l.paid_intervals > 0 {
+            if let Some(id) = &l.home_id {
+                if id.as_str() == home_id {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn say(out: &mut String, before: &str, n: usize) {
+    out.push_str(before);
+    out.push_str(n.to_string().as_str());
+}

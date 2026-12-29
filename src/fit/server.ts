@@ -89,6 +89,13 @@ export function fitInfo(d: Pick<FitDeps, 'store' | 'priceMicro' | 'now'>): Recor
 
 const ID = /^\/v1\/fit\/([0-9a-f]{32})(\/retry)?$/;
 
+/** Seconds until the UTC day rolls over and the daily caps reset: the Retry-After of a daily_cap refusal. */
+export function secondsToUtcMidnight(now: number): number {
+  const d = new Date(now);
+  const midnight = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+  return Math.max(1, Math.ceil((midnight - now) / 1000));
+}
+
 export function fitHandler(d: FitDeps): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   const file = (res: ServerResponse, path: string, type: string): void => {
     try {
@@ -116,7 +123,7 @@ export function fitHandler(d: FitDeps): (req: IncomingMessage, res: ServerRespon
         const why = d.store.retryBlocked(m[1]!, now);
         if (why === 'not_found') return send(res, { status: 404, body: { error: why } });
         if (why === 'not_retryable') return send(res, { status: 409, body: { error: why } });
-        if (why) return send(res, { status: 503, headers: { 'retry-after': why === 'busy' ? '600' : '3600' }, body: { error: why } });
+        if (why) return send(res, { status: 503, headers: { 'retry-after': why === 'busy' ? '600' : String(secondsToUtcMidnight(now)) }, body: { error: why } });
         if (!(await d.homeFree())) return send(res, { status: 503, headers: { 'retry-after': '1800' }, body: { error: 'no_free_home' } });
         let job: FitJob;
         try {
@@ -140,7 +147,7 @@ export function fitHandler(d: FitDeps): (req: IncomingMessage, res: ServerRespon
         const r = parseRequest(parsed);
         if (!r.ok) return send(res, { status: 400, body: { error: 'bad_request', hint: r.error } });
         const blocked = d.store.blocked(now);
-        if (blocked) return send(res, { status: 503, headers: { 'retry-after': blocked === 'busy' ? '600' : '3600' }, body: { error: blocked, hint: blocked === 'busy' ? 'one run at a time: try again in ten minutes' : 'today\'s runs are used up: try again after 00:00 UTC' } });
+        if (blocked) return send(res, { status: 503, headers: { 'retry-after': blocked === 'busy' ? '600' : String(secondsToUtcMidnight(now)) }, body: { error: blocked, hint: blocked === 'busy' ? 'one run at a time: try again in ten minutes' : 'today\'s runs are used up: try again after 00:00 UTC' } });
         if (!(await d.homeFree())) return send(res, { status: 503, headers: { 'retry-after': '1800' }, body: { error: 'no_free_home', hint: 'the host has too few free homes right now' } });
 
         const pay = await d.payments.check(req);

@@ -1,0 +1,256 @@
+//! Sleep: src/sleep.ts, function for function, for those that the host uses. A sleeping home has no box, and its lease's paid time
+//! runs slower.
+//!
+//! There is one clock, `paid_through`: always when the lease runs out if nothing changes. To fall asleep and to wake scale what is
+//! left of it, and pay nothing.
+
+use crate::base::json::{Json, get};
+use crate::lease::{Lease, State};
+
+/// The hours asleep that use one paid hour. Each lease that sleeps keeps its own, so a change here reaches none that is asleep.
+pub const HOURS_PER_PAID_HOUR: u64 = 12;
+
+const MINUTE_MS: u64 = 60000;
+pub const MIN_EVERY_MINUTES: u64 = 60;
+/// 31 days.
+pub const MAX_EVERY_MINUTES: u64 = 44640;
+pub const MIN_AWAKE_MINUTES: u64 = 5;
+/// How long a home that wakes once has to be paid for after it.
+pub const WAKE_RESERVE_MINUTES: u64 = 10;
+
+#[derive(Clone, Copy)]
+pub enum Phase {
+    /// Its box is being removed.
+    Stopping,
+    Asleep,
+    /// Its box is being started.
+    Waking,
+    /// Up, between two sleeps of a schedule that repeats. The other three run at the slower rate.
+    Awake,
+}
+
+/// `SleepState` of src/types.ts.
+#[derive(Drop, Clone)]
+pub struct Sleep {
+    pub phase: Phase,
+    /// Of this home, from when it fell asleep.
+    pub hours_per_paid_hour: u64,
+    pub schedule: Schedule,
+    /// When one that is awake sleeps again.
+    pub sleep_at: Option<u64>,
+    /// Until then a stop or a wake that failed is not tried again.
+    pub retry_at: Option<u64>,
+    /// Wakes that failed, one after another, and the code of the last.
+    pub failures: Option<u64>,
+    pub wake_error: Option<String>,
+    pub other: Vec<(String, Json)>,
+}
+
+/// When a home wakes: by hand only, once, or again and again.
+#[derive(Clone, Copy)]
+pub struct Schedule {
+    pub wake_at: Option<u64>,
+    pub repeat: Option<Repeat>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Repeat {
+    pub every_minutes: u64,
+    pub awake_minutes: u64,
+}
+
+/// What the body of a request to sleep asks for: `{}`, `{wakeAt}`, or that with `everyMinutes` and `awakeMinutes`. None for anything
+/// else, also with a member too many: a name with a slip in it would put a home to sleep with nothing to wake it.
+///
+/// Whether the time is ahead is for the door to judge, whose clock may differ.
+pub fn parse_sleep(body: &Json) -> Option<Schedule> {
+    let Json::Obj(members) = body else { return None; };
+    for (name, _) in members.as_slice() {
+        let name = name.as_str();
+        if name != "wakeAt" && name != "everyMinutes" && name != "awakeMinutes" {
+            return None;
+        }
+    }
+    let Some(wake_at) = get(body, "wakeAt") else {
+        return if members.len() == 0 { Some(Schedule { wake_at: None, repeat: None }) } else { None };
+    };
+    let wake_at = Some(whole(wake_at, 1, crate::config::LARGEST)?);
+    let repeat = match (get(body, "everyMinutes"), get(body, "awakeMinutes")) {
+        (None, None) => None,
+        (Some(every), Some(awake)) => {
+            let every_minutes = whole(every, MIN_EVERY_MINUTES, MAX_EVERY_MINUTES)?;
+            let awake_minutes = whole(awake, MIN_AWAKE_MINUTES, every_minutes.saturating_sub(1))?;
+            Some(Repeat { every_minutes, awake_minutes })
+        }
+        // A repeat with no end to its window never sleeps again, and a window with no repeat never wakes again.
+        _ => return None,
+    };
+    Some(Schedule { wake_at, repeat })
+}
+
+fn whole(v: &Json, least: u64, most: u64) -> Option<u64> {
+    let Json::Int(n) = v else { return None; };
+    let n = u64::try_from(*n).ok()?;
+    if n < least || n > most { None } else { Some(n) }
+}
+
+/// Whether it runs at the slower rate: from when it is told to sleep until its box is up again.
+pub fn asleep(l: &Lease) -> bool {
+    match &l.sleep {
+        Some(it) => !matches!(it.phase, Phase::Awake),
+        None => false,
+    }
+}
+
+/// How many hours one paid hour lasts now.
+pub fn hours_per_paid_hour(l: &Lease) -> u64
+    ensures { result ≡ specs.rate l.now.sleep }
+{
+    match &l.sleep {
+        Some(it) => match it.phase {
+            Phase::Awake => 1,
+            _ => it.hours_per_paid_hour,
+        },
+        None => 1,
+    }
+}
+
+/// The next wake: the time that is said if it is still ahead, or else the first repeat of it that is.
+pub fn next_wake(s: Schedule, now: u64) -> Option<u64> {
+    let at = s.wake_at?;
+    if at > now {
+        return Some(at);
+    }
+    let every = s.repeat?.every_minutes.saturating_mul(MINUTE_MS);
+    let passed = now.saturating_sub(at).checked_div(every)?;
+    Some(at.saturating_add(passed.saturating_add(1).saturating_mul(every)))
+}
+
+/// Puts a home to sleep whose time awake has ended, from when it ended: a host that was down then bills no time awake past it. Says
+/// whether it did. Any other lease does not change.
+pub fn window_ended(l: &mut Lease, now: u64) -> bool {
+    let at = match &l.sleep {
+        Some(Sleep { phase: Phase::Awake, sleep_at: Some(at), .. }) => *at,
+        _ => return false,
+    };
+    if !matches!(l.state, State::Running) || now < at || l.paid_through.unwrap_or(0) <= at {
+        return false;
+    }
+    fall_asleep(l, at, None);
+    true
+}
+
+/// Puts an awake home to sleep, on this schedule, or on the one that it has. Its box is still there (`Stopping`).
+pub fn fall_asleep(l: &mut Lease, now: u64, schedule: Option<Schedule>) {
+    let schedule = match schedule {
+        Some(it) => it,
+        None => match &l.sleep {
+            Some(it) => it.schedule,
+            None => Schedule { wake_at: None, repeat: None },
+        },
+    };
+    let left = l.paid_through.unwrap_or(now).saturating_sub(now);
+    l.paid_through = Some(now.saturating_add(left.saturating_mul(HOURS_PER_PAID_HOUR)));
+    l.sleep = Some(Sleep {
+        phase: Phase::Stopping,
+        hours_per_paid_hour: HOURS_PER_PAID_HOUR,
+        schedule: Schedule { wake_at: next_wake(schedule, now), repeat: schedule.repeat },
+        sleep_at: None,
+        retry_at: None,
+        failures: None,
+        wake_error: None,
+        other: Vec::new(),
+    });
+}
+
+/// Gives a home that is asleep, or falling asleep, another schedule. Its paid time does not change.
+pub fn reschedule(l: &mut Lease, schedule: Schedule) {
+    if let Some(it) = &mut l.sleep {
+        it.schedule = schedule;
+        it.retry_at = None;
+    }
+}
+
+/// The time awake that is left of a lease.
+pub fn awake_ms_left(l: &Lease, now: u64) -> u64 {
+    l.paid_through.unwrap_or(now).saturating_sub(now).checked_div(hours_per_paid_hour(l)).unwrap_or(0)
+}
+
+/// The box of a sleeping home has started: it runs at the full rate again, and sleeps again if its schedule repeats.
+pub fn woke_up(l: &mut Lease, now: u64) {
+    l.paid_through = Some(now.saturating_add(awake_ms_left(l, now)));
+    let next = match &l.sleep {
+        Some(Sleep { hours_per_paid_hour, schedule: Schedule { wake_at, repeat: Some(repeat) }, .. }) => Some(Sleep {
+            phase: Phase::Awake,
+            hours_per_paid_hour: *hours_per_paid_hour,
+            schedule: Schedule { wake_at: *wake_at, repeat: Some(*repeat) },
+            sleep_at: Some(now.saturating_add(repeat.awake_minutes.saturating_mul(MINUTE_MS))),
+            retry_at: None,
+            failures: None,
+            wake_error: None,
+            other: Vec::new(),
+        }),
+        _ => None,
+    };
+    l.sleep = next;
+}
+
+/// Takes back an interval, at the rate in force now: one that was paid awake may have been stretched since. Says whether it did: with
+/// no interval to take back, or less paid time than one, nothing changes. After a tick that `on_tick` added there always is.
+///
+/// **A lease's first tick is not undone by this alone.** Its count is 0 again, but it stays `Running`, and `paid_through` stays at the
+/// time that the tick started from, where it was None before. So the caller has to close it, or to put both back, as `undoTick` in
+/// src/host/server.ts does.
+pub fn without_interval(l: &mut Lease, interval: u64) -> bool
+    ensures gives_back {
+        (before : types.lease-Lease) (index now : ℕ) → specs.Counted before l.old index now interval
+          → (result ≡ true) × (l.new.paid_intervals ≡ before.paid_intervals)
+            × (l.new.paid_through ≡ Some (specs.time_of now before.paid_through))
+    }
+{
+    let Some(time) = l.paid_through else { return false; };
+    let Some(length) = interval.checked_mul(hours_per_paid_hour(l)) else { return false; };
+    if l.paid_intervals == 0 || time < length {
+        return false;
+    }
+    l.paid_intervals -= 1;
+    l.paid_through = Some(time - length);
+    true
+}
+
+/// How many ticks more a lease needs, at the slower rate, to reach its first wake with the time after it paid.
+pub fn ticks_needed(l: &Lease, now: u64, interval: u64) -> u64 {
+    let Some(it) = &l.sleep else { return 0; };
+    let Some(wake_at) = it.schedule.wake_at else { return 0; };
+    let after = match it.schedule.repeat {
+        Some(repeat) => repeat.awake_minutes,
+        None => WAKE_RESERVE_MINUTES,
+    };
+    // In hours asleep, so that nothing is rounded before the end.
+    let rate = it.hours_per_paid_hour;
+    let need = wake_at.saturating_sub(now).saturating_add(after.saturating_mul(MINUTE_MS).saturating_mul(rate));
+    let missing = need.saturating_sub(awake_ms_left(l, now).saturating_mul(rate));
+    let tick = interval.saturating_mul(rate);
+    let (Some(whole), Some(rest)) = (missing.checked_div(tick), missing.checked_rem(tick)) else { return 0; };
+    if rest > 0 { whole.saturating_add(1) } else { whole }
+}
+
+/// A lease that closed while its box was being started: the box may still come up, so its home takes no other lease yet.
+pub fn box_left(l: &Lease) -> bool {
+    matches!(l.state, State::Closed) && matches!(&l.sleep, Some(Sleep { phase: Phase::Waking, .. }))
+}
+
+/// Whether it has a box, or one is being made or removed.
+pub fn holds_box(l: &Lease) -> bool {
+    !matches!(&l.sleep, Some(Sleep { phase: Phase::Asleep, .. }))
+}
+
+/// Whether it is asleep past its time to wake, and does not wait after a failure.
+pub fn wake_due(l: &Lease, now: u64) -> bool {
+    match &l.sleep {
+        Some(Sleep { phase: Phase::Asleep, schedule: Schedule { wake_at: Some(at), .. }, retry_at, .. }) => {
+            *at <= now && retry_at.unwrap_or(0) <= now
+        }
+        _ => false,
+    }
+}

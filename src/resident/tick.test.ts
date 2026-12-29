@@ -525,6 +525,24 @@ test('one post failing with any Moltbook error is skipped and the next post is r
   assert.equal(u.store.get().lastFullReadDay, '2026-12-12');
 });
 
+test('a 429 or 408 reading one post leaves the full read unfinished, so the next tick reads it again', async () => {
+  for (const status of [429, 408]) {
+    let fail = true;
+    const t = setup({
+      activity: ['p1'],
+      ownPosts: ['p1', 'p2'],
+      byPost: { p2: [comment({ id: 'c2', postId: 'p2' })] },
+      commentsFail: (postId) => (fail && postId === 'p2' ? new MoltbookError(status, `${status} try later`) : undefined),
+    });
+    await t.tick();
+    assert.equal(t.store.get().lastFullReadDay, undefined, `a ${status} is transient: the full read is not done`);
+    fail = false;
+    await t.next();
+    assert.deepEqual(parents(t.mb), ['c2'], `the post the ${status} hid is read on the next tick`);
+    assert.equal(t.store.get().lastFullReadDay, '2026-12-12');
+  }
+});
+
 test('a Moltbook error checking one sent row skips that row this tick; the others are checked', async () => {
   const t = setup({
     activity: [],

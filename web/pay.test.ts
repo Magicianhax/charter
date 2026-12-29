@@ -122,8 +122,9 @@ function memoryStore(): Storage {
 }
 
 /** A door offering both schemes that refuses batch payments with a 402 (the facilitator would not take the deposit). */
-function batchRefusingDoor() {
+function batchRefusingDoor(refuseExact = false) {
   const payloads: Array<Record<string, unknown>> = [];
+  let paidIntervals = 0;
   const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(input, init);
     const h = req.headers.get('payment-signature');
@@ -133,28 +134,124 @@ function batchRefusingDoor() {
     const p = JSON.parse(Buffer.from(h, 'base64').toString()) as { payload: Record<string, unknown> };
     payloads.push(p.payload);
     if (p.payload.type === 'deposit' || p.payload.type === 'voucher') return challenge();
-    return Response.json({ paidIntervals: 1, paidThrough: 130_000, duplicate: false });
+    if (refuseExact) return challenge();
+    paidIntervals++;
+    return Response.json({ paidIntervals, paidThrough: 100_000 + paidIntervals * 30_000, duplicate: false });
   }) as typeof fetch;
   return { f, payloads };
 }
 
-test('a 402 to a batch payment, twice (with the stored record, then from chain), turns batch off for this page: the next try pays exact', async () => {
+test('a 402 to a batch payment, twice (with the stored record, then from chain), turns batch off and falls back to exact in the same tick', async () => {
   batchState.disabled = false;
-  const door = batchRefusingDoor();
-  const signed: string[] = [];
-  const post = makePost({
-    leaseId: LEASE_ID, origin: 'http://door.test', dev: false, wallet: { address: account.address, eth: fakeWallet(signed) }, fetch: door.f,
-    door: async () => ({ payTo: PAY_TO, network: 'eip155:8453' }), offer: () => OFFER, store: memoryStore(),
-  });
-  const first = await post(0);
-  assert.equal(first.status, 402);
-  assert.deepEqual(door.payloads.map((p) => p.type), ['deposit', 'deposit'], 'batch was tried with the stored record, then rebuilt from chain');
-  assert.equal(batchState.disabled, true);
-  const second = await post(0);
-  assert.equal(second.status, 200);
-  assert.ok('authorization' in door.payloads[2]!, 'the next try is an exact authorization');
-  assert.deepEqual(signed.filter((m) => m !== 'eth_call'), ['eth_signTypedData_v4', 'eth_signTypedData_v4', 'eth_signTypedData_v4'], 'two deposit prompts, then the exact one');
+  try {
+    const door = batchRefusingDoor();
+    const signed: string[] = [];
+    const post = makePost({
+      leaseId: LEASE_ID, origin: 'http://door.test', dev: false, wallet: { address: account.address, eth: fakeWallet(signed) }, fetch: door.f,
+      door: async () => ({ payTo: PAY_TO, network: 'eip155:8453' }), offer: () => OFFER, store: memoryStore(),
+    });
+    const first = await post(0);
+    assert.equal(first.status, 200);
+    assert.deepEqual(door.payloads.slice(0, 2).map((p) => p.type), ['deposit', 'deposit'], 'batch was tried with the stored record, then rebuilt from chain');
+    assert.ok('authorization' in door.payloads[2]!, 'the same tick fell back to an exact authorization');
+    assert.equal(batchState.disabled, true);
+    assert.deepEqual(signed.filter((m) => m !== 'eth_call'), ['eth_signTypedData_v4', 'eth_signTypedData_v4', 'eth_signTypedData_v4'], 'two deposit prompts, then the exact fallback');
+
+    const second = await post(1);
+    assert.equal(second.status, 200);
+    assert.equal(door.payloads.length, 4, 'later ticks skip batch and go straight to exact');
+    assert.ok('authorization' in door.payloads[3]!);
+  } finally {
+    batchState.disabled = false;
+  }
+});
+
+test('runTick keeps the lease running when batch fails twice and exact succeeds, and later ticks pay exact directly', async () => {
   batchState.disabled = false;
+  try {
+    const door = batchRefusingDoor();
+    const signed: string[] = [];
+    const store = memoryStore();
+    const s = newTickState();
+    applyStatus(s, { id: LEASE_ID, offerId: 'o1', job: { image: 'charter-job-fetch', args: {} }, state: 'awaiting_first_tick', createdAt: 0, paidIntervals: 0 } as Lease);
+    let now = 100_000;
+    const deps: TickDeps = {
+      post: makePost({
+        leaseId: LEASE_ID, origin: 'http://door.test', dev: false, wallet: { address: account.address, eth: fakeWallet(signed) }, fetch: door.f,
+        door: async () => ({ payTo: PAY_TO, network: 'eip155:8453' }), offer: () => OFFER, store,
+      }),
+      refresh: async () => {},
+      requestPoll: () => {},
+      sleep: async () => {},
+      now: () => now,
+      alive: () => true,
+    };
+
+    await runTick(s, deps);
+    assert.equal(s.halt, undefined, 'falling back to exact does not halt the ticker');
+    assert.equal(s.lease?.state, 'running');
+    assert.equal(s.lease?.paidIntervals, 1);
+    assert.equal(s.nextIndex, 1);
+    assert.equal(batchState.disabled, true);
+
+    now = 125_000;
+    await runTick(s, deps);
+    assert.equal(s.halt, undefined);
+    assert.equal(s.lease?.paidIntervals, 2);
+    assert.equal(s.nextIndex, 2);
+    assert.equal(door.payloads.length, 4, 'tick 1 sent one exact payment with no batch retries');
+    assert.ok('authorization' in door.payloads[3]!);
+  } finally {
+    batchState.disabled = false;
+  }
+});
+
+test('runTick halts normally when batch fails twice and the exact fallback also returns 402', async () => {
+  batchState.disabled = false;
+  try {
+    const door = batchRefusingDoor(true);
+    const signed: string[] = [];
+    const t = setup({ fetch: door.f, wallet: { address: account.address, eth: fakeWallet(signed) }, store: memoryStore() }, { f: door.f, requests: [], paid: () => 0 });
+    await runTick(t.s, t.deps);
+    assert.equal(batchState.disabled, true);
+    assert.equal(door.payloads.length, 3);
+    assert.deepEqual(door.payloads.slice(0, 2).map((p) => p.type), ['deposit', 'deposit']);
+    assert.ok('authorization' in door.payloads[2]!);
+    assert.equal(t.s.halt?.retry, true);
+    assert.match(t.s.halt?.message ?? '', /payment did not go through/i);
+    assert.equal(t.s.lease?.paidIntervals, 0);
+    assert.equal(t.s.nextIndex, 0);
+  } finally {
+    batchState.disabled = false;
+  }
+});
+
+test('an exact-only door returning 402 does not retry or disable batch when no batch payment was sent', async () => {
+  batchState.disabled = false;
+  try {
+    const store = memoryStore();
+    const payloads: Array<Record<string, unknown>> = [];
+    const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = new Request(input, init);
+      const h = req.headers.get('payment-signature');
+      const required = { x402Version: 2, resource: { url: req.url }, accepts: [ACCEPT] };
+      if (h) payloads.push((JSON.parse(Buffer.from(h, 'base64').toString()) as { payload: Record<string, unknown> }).payload);
+      return new Response('{}', { status: 402, headers: { 'content-type': 'application/json', 'PAYMENT-REQUIRED': Buffer.from(JSON.stringify(required)).toString('base64') } });
+    }) as typeof fetch;
+    const signed: string[] = [];
+    const post = makePost({
+      leaseId: LEASE_ID, origin: 'http://door.test', dev: false, wallet: { address: account.address, eth: fakeWallet(signed) }, fetch: f,
+      door: async () => ({ payTo: PAY_TO, network: 'eip155:8453' }), offer: () => OFFER, store,
+    });
+    const ans = await post(0);
+    assert.equal(ans.status, 402);
+    assert.equal(payloads.length, 1, 'exact was attempted once, not retried as a batch failure');
+    assert.ok('authorization' in payloads[0]!);
+    assert.deepEqual(signed, ['eth_signTypedData_v4']);
+    assert.equal(batchState.disabled, false);
+  } finally {
+    batchState.disabled = false;
+  }
 });
 
 test('with a store, ticks go out as batch vouchers after one deposit; without one (storage denied), as exact', async () => {

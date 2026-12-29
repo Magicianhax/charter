@@ -27,3 +27,25 @@ export function stripContentHeaders(headers) {
   delete out['content-type'];
   return out;
 }
+
+/**
+ * Headers for a hop from `from` to `to`: a hop to another origin carries no
+ * Authorization (or Cookie) header, as fetch strips both there -- a page's
+ * token for one API must not ride its redirect to a different host (a signed
+ * download URL, say). Same-origin hops keep them.
+ */
+export function stripCrossOriginHeaders(headers, from, to) {
+  const out = { ...headers };
+  let cross = false;
+  try {
+    cross = new URL(from).origin !== new URL(to).origin;
+  } catch {
+    cross = true;
+  }
+  if (cross) {
+    for (const name of Object.keys(out)) {
+      if (['authorization', 'cookie', 'host'].includes(name.toLowerCase())) delete out[name];
+    }
+  }
+  return out;
+}

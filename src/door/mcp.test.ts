@@ -159,6 +159,52 @@ test('charter_lease reads a lease the door knows, with a finished job\'s output 
   }
 });
 
+test('charter_lease repeats only a home way in that checks out, never a host-sent one that does not', async () => {
+  const onion = `${'a'.repeat(56)}.anyone`;
+  const bad = {
+    leaseId: LEASE, state: 'running', createdAt: 1_000, paidIntervals: 1, paidThrough: 31_000,
+    access: {
+      ssh: { host: '127.0.0.1', port: 22, user: 'tenant' },
+      onion: { host: onion, port: 22, user: 'tenant' },
+      http: { url: 'https://169.254.169.254', port: 8080 },
+    },
+  } as unknown as Lease;
+  const d = await start({}, host({ status: async () => bad }));
+  try {
+    assert.equal((await d.post('/v1/leases', { offerId: OFFER_ID, urls: ['https://example.com'] })).status, 200);
+    const c = await d.client();
+    const r = await c.callTool({ name: 'charter_lease', arguments: { leaseId: LEASE } });
+    assert.equal(isError(r), false, textOf(r));
+    const body = JSON.parse(textOf(r));
+    assert.equal(body.lease.access.ssh, undefined);
+    assert.deepEqual(body.lease.access.onion, { host: onion, port: 22, user: 'tenant' });
+    assert.equal(body.lease.access.http, undefined);
+    assert.doesNotMatch(textOf(r), /127\.0\.0\.1|169\.254\.169\.254/);
+  } finally {
+    await d.close();
+  }
+
+  const good = {
+    leaseId: LEASE, state: 'running', createdAt: 1_000, paidIntervals: 1, paidThrough: 31_000,
+    access: {
+      ssh: { host: 'host.example.com', port: 2222, user: 'tenant' },
+      http: { url: 'https://home-1.example.com', port: 3000, static: true },
+    },
+  } as unknown as Lease;
+  const d2 = await start({}, host({ status: async () => good }));
+  try {
+    assert.equal((await d2.post('/v1/leases', { offerId: OFFER_ID, urls: ['https://example.com'] })).status, 200);
+    const c = await d2.client();
+    const r = await c.callTool({ name: 'charter_lease', arguments: { leaseId: LEASE } });
+    assert.equal(isError(r), false, textOf(r));
+    const body = JSON.parse(textOf(r));
+    assert.deepEqual(body.lease.access.ssh, { host: 'host.example.com', port: 2222, user: 'tenant' });
+    assert.deepEqual(body.lease.access.http, { url: 'https://home-1.example.com', port: 3000, static: true });
+  } finally {
+    await d2.close();
+  }
+});
+
 test('charter_grant_pitch and charter_grant_status go through the grant routes', async () => {
   const d = await start();
   try {

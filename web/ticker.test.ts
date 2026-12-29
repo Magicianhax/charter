@@ -71,6 +71,21 @@ test('a paid tick advances the index and the paid time; the next one waits for i
   assert.equal(shouldTick(s, 100_001), false);
 });
 
+test('a duplicate answer naming more paid intervals than this page sent advances the index past them', async () => {
+  // Another payer paid index 0 and two more since: the door answers this page's tick 0 as a
+  // duplicate with three intervals paid. The next tick this page sends is 3, not 1.
+  const s = started();
+  const dup = { status: 200, body: { paidIntervals: 3, paidThrough: 190_000, duplicate: true } };
+  const t = rig([dup, ok(4, 220_000)]);
+  await runTick(s, t.deps);
+  assert.equal(s.lease?.paidIntervals, 3);
+  assert.equal(s.nextIndex, 3);
+  t.clock.t = 200_000;
+  await runTick(s, t.deps);
+  assert.deepEqual(t.posts, [0, 3]);
+  assert.equal(s.nextIndex, 4);
+});
+
 test('the status is read before a tick is sent, and a lease that turned out done gets no tick', async () => {
   const s = started();
   const t = rig([ok(1, 130_000)], { refresh: async () => void applyStatus(s, lease({ state: 'done', paidIntervals: 3 })) });
@@ -241,4 +256,16 @@ test('a page that has left sends nothing and changes nothing after a wait', asyn
   await runTick(s, t.deps);
   assert.deepEqual(t.posts, [0]);
   assert.equal(s.nextIndex, 0);
+});
+
+test('a first state named like an Object.prototype member is overtaken by the first real status (#627)', () => {
+  const s = newTickState();
+  applyStatus(s, lease({ state: 'constructor' as Lease['state'], paidIntervals: 0 }));
+  applyStatus(s, lease({ state: 'running', paidIntervals: 1, paidThrough: 130_000 }));
+  assert.equal(s.lease?.state, 'running');
+  assert.equal(s.lease?.paidIntervals, 1);
+  // And an unknown state never takes back a known one.
+  applyStatus(s, lease({ state: 'toString' as Lease['state'], paidIntervals: 2, paidThrough: 160_000 }));
+  assert.equal(s.lease?.state, 'running');
+  assert.equal(s.lease?.paidIntervals, 2);
 });

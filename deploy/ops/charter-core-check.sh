@@ -53,7 +53,7 @@ case "$KEY" in
     DATA="${CHARTER_CORE_DATA:-${CHARTER_DATA_DIR:-$HOME/.local/share/charter}}"; who="the host"
     title="Charter core: this host's paid ticks"; shadowTitle="Charter core: host differences in shadow"
     setting=CHARTER_CORE_PAID
-    undo="Undo: remove CHARTER_CORE_PAID from ~/.config/charter/env, or set it to shadow, and restart charter-host" ;;
+    undo="Undo: remove CHARTER_CORE_PAID from ~/.config/charter/env, or set it to shadow, and restart charter-host. Not if charter-host-rattle runs here: docs/ops.md, On a switched server" ;;
   *) echo "charter-core-check: CHARTER_CORE_KEY must be core, fund-core, allow-core or host-core, not $KEY" >&2; exit 2 ;;
 esac
 heldTitle="$title held back"

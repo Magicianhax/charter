@@ -11,6 +11,7 @@ interface Check {
   state: 'proved' | 'rattle' | 'typescript' | 'by_hand';
   kind?: number;
   setting?: string;
+  alwaysOn?: boolean;
   spec?: string;
   source: string;
   says: string;
@@ -20,18 +21,31 @@ interface Check {
 const root = new URL('../../', import.meta.url);
 const checks: Check[] = JSON.parse(readFileSync(new URL('docs/rattle-checks.json', root), 'utf8'));
 const proved = checks.filter((c) => c.state === 'proved');
+// A rule of the host in Rattle is part of that program: it has no setting to switch it, and no kind of charter-core.
+const inCore = proved.filter((c) => !c.alwaysOn);
+const inHost = proved.filter((c) => c.alwaysOn);
 
 test('every row names a source file that exists', () => {
   assert.ok(checks.length > 0);
   for (const c of checks) assert.ok(existsSync(new URL(c.source, root)), `${c.id}: ${c.source}`);
 });
 
-test('a proved row names a kind, a setting and a spec file under core/specs that exists', () => {
-  assert.ok(proved.length > 0);
-  for (const c of proved) {
+test('a proved row of charter-core names a kind, a setting and a spec file under core/specs that exists', () => {
+  assert.ok(inCore.length > 0);
+  for (const c of inCore) {
     assert.equal(typeof c.kind, 'number', `${c.id} kind`);
     assert.ok(c.setting, `${c.id} setting`);
     assert.ok(c.spec?.startsWith('core/specs/'), `${c.id} spec`);
+    assert.ok(existsSync(new URL(c.spec!, root)), `${c.id}: ${c.spec}`);
+  }
+});
+
+test('a proved row of the host names a file of the host with its contract, and no kind or setting', () => {
+  assert.deepEqual(inHost.map((c) => c.id), ['host-charge', 'host-count', 'host-places']);
+  for (const c of inHost) {
+    assert.equal(c.kind, undefined, `${c.id} kind`);
+    assert.equal(c.setting, undefined, `${c.id} setting`);
+    assert.ok(c.spec?.startsWith('rattle/host/'), `${c.id} spec`);
     assert.ok(existsSync(new URL(c.spec!, root)), `${c.id}: ${c.spec}`);
   }
 });
@@ -70,7 +84,7 @@ test('kinds 1 to 13 each appear exactly once', () => {
 });
 
 test('the proved kinds are exactly PROVED_KINDS', () => {
-  assert.deepEqual(proved.map((c) => c.kind).sort(), [...PROVED_KINDS].sort());
+  assert.deepEqual(inCore.map((c) => c.kind).sort(), [...PROVED_KINDS].sort());
 });
 
 test('a row that is not proved has no spec', () => {

@@ -27,7 +27,7 @@ export const LEASE_ID = /^[0-9a-f]{32}$/;
 export const MAX_TEXT = 20_000;
 /**
  * The most output parts and bytes read for one lease, whatever the door says there are: the host's own output
- * bound, 8 MiB in parts of 48 KiB, so 171 parts (the door's MAX_OUTPUT_PARTS in src/door/host-http.ts).
+ * bound, 8 MiB in parts of 48 KiB, so 171 parts (the door's MAX_OUTPUT_PARTS in src/door/pay/tick.ts).
  */
 export const MAX_PARTS = 171;
 export const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
@@ -514,10 +514,10 @@ export async function output(d: Pick<Deps, 'get'>, leaseId: string, parts: numbe
   if (Array.isArray(out?.pages)) {
     return {
       pages: out.pages.map((p: any) => ({
-        url: p.url,
-        ...(p.error ? { error: p.error } : {}),
-        text: cut(p.text),
-        screenshot: p.jpegBase64 ? 'taken (not returned here; it is in the raw output part)' : 'none',
+        url: p?.url,
+        ...(p?.error ? { error: p.error } : {}),
+        text: cut(p?.text),
+        screenshot: p?.jpegBase64 ? 'taken (not returned here; it is in the raw output part)' : 'none',
       })),
     };
   }
@@ -649,8 +649,24 @@ const SSH_KEY = /^(ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa) ([A-Za-z
 /**
  * Whether `b64` is a real SSH public key blob of `type` — the same rules as the door's src/jobs.ts
  * isSshKeyBlob: canonical base64 that decodes to length-prefixed wire-format fields which exactly
- * consume the blob, the first naming the declared type, and the fields that key type requires.
+ * consume the blob, the first naming the declared type, and the fields that key type requires:
+ * an RSA key is the two positive mpints (e, n) with an odd exponent of at least 3 and an odd
+ * modulus of at least 1024 bits.
  */
+function sshMpintBits(mpint: Buffer): number {
+  if (mpint.length === 0 || (mpint[0]! & 0x80) !== 0) return 0; // empty or negative
+  let i = 0;
+  while (i < mpint.length && mpint[i] === 0) i++;
+  if (i === mpint.length) return 0;
+  let bits = (mpint.length - i - 1) * 8;
+  for (let v = mpint[i]!; v > 0; v >>= 1) bits++;
+  return bits;
+}
+
+function sshMpintOdd(mpint: Buffer): boolean {
+  return mpint.length > 0 && (mpint[mpint.length - 1]! & 1) === 1;
+}
+
 function isSshKeyBlob(type: string, b64: string): boolean {
   const raw = Buffer.from(b64, 'base64');
   if (raw.toString('base64') !== b64) return false; // non-canonical base64
@@ -666,7 +682,13 @@ function isSshKeyBlob(type: string, b64: string): boolean {
   }
   if (fields.length < 2 || fields[0]?.toString('utf8') !== type) return false;
   if (type === 'ssh-ed25519') return fields.length === 2 && fields[1]?.length === 32;
-  if (type === 'ssh-rsa') return fields.length === 3 && (fields[1]?.length ?? 0) > 0 && (fields[2]?.length ?? 0) > 0;
+  if (type === 'ssh-rsa') {
+    const exp = fields[1];
+    const mod = fields[2];
+    // e = 1 is the identity, an even e is not a usable RSA exponent, and an even modulus is not a product of two primes.
+    return fields.length === 3 && exp !== undefined && mod !== undefined
+      && sshMpintBits(exp) >= 2 && sshMpintOdd(exp) && sshMpintBits(mod) >= 1024 && sshMpintOdd(mod);
+  }
   const ECDSA: Record<string, { curve: string; point: number }> = {
     'ecdsa-sha2-nistp256': { curve: 'nistp256', point: 65 },
     'ecdsa-sha2-nistp384': { curve: 'nistp384', point: 97 },

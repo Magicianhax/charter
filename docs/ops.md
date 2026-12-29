@@ -19,7 +19,38 @@ change (the toon2 host, the door's Solana channel, the payer service) and stay a
 | the grant fund (`charter-fund`, container) | the Hetzner box, beside `charter-door` | loop, one cycle every 60 s | `charter-fund-check.sh`, in the 5 minute check |
 | outside usage (`charter-usage-check.sh`) | the Hetzner box, in `charter-ops.timer` | every 5 min | Telegram DM to Drew, one per event |
 | Charter's X account (`charter-social`, container) | the Hetzner box, beside `charter-door` | loops every 5 and 10 min, Telegram bot always on | its own Telegram bot to Drew: every post, reply, drop and loop error |
+| the Rattle host and its collector (`charter-host-watch.sh`, "The watch on the Rattle host") | each server that was switched to it, `charter-host-watch.service` of the user `charter` | every 15 s | Telegram DM to Drew, once down, once back, for each key on its own |
+| the website in Rattle (`charter-pages`, container), and `charter-pages-check.sh` ("The pages in Rattle") | the Hetzner box, beside `charter-door` | always on; the check every 5 min, in `charter-ops.timer` | Telegram DM to Drew, once down, once back, for the keys `pages`, `pages-restart` and `pages-differs` each on its own |
 | home watch (`charter-home-watch.sh`) | the `toon2` VM, user timer `charter-home-watch.timer` | every 5 min | Telegram DM to Drew: a late tick, a lapse, a recovery |
+
+**One door for one data folder.** The image starts the door under `flock` on `/data/door.lock` and then on
+`/data/keys.lock`, both held for as long as the door runs. A second door started the same way on the same data
+folder ends at once with 75, and so does a door beside a key program ("The key program"). Only a door
+started by the image's own command takes the lock: a run that names `node dist/door/main.js` itself (as the
+`docker compose run` commands below do) takes none, and with a missing or unknown subcommand it starts a door.
+
+**Deploys, and going back.** A deploy is best done when no tick is under way. Going back to an image from before
+`keys.lock` is safe for the files: it ignores the new ones and takes `door.lock` only. For the same reason, never start
+such an image beside a key program. After going forward again `booked.json` may be behind. That touches the books only,
+not what is signed.
+
+**The key program.** `charter-door keys` holds the door's keys and the books that limit them, for a door that holds
+no key. It is not in use yet: the running door has its keys itself. It starts as
+
+`flock --verbose --no-fork --nonblock --conflict-exit-code 75 /data/keys.lock node dist/door/main.js keys`
+
+so a second one, or one beside the door of today, ends with 75. It answers on a Unix socket (`CHARTER_KEYS_SOCKET`),
+calls no host and has no port. It reads the door's `hosts.json`, `door-ledger.json` and `referrals.json` and never writes
+them. It writes `host-channels/`, `capital.json`, `referral-payouts.jsonl`, the records of its own charter-core, and
+`key-events.jsonl`: one numbered line for each thing that the door has to book. The number of the last one that was
+booked is in `key-events.at`. `key-answers.json` has how each tick ended that had a cost or a result: asked again, it
+says the same. An answer goes when the ledger shows a later tick of its lease, or after 7 days when the lease no longer
+waits for that tick. Asked to stop, it takes nothing new and lets what it took end: the ticks under way, up to 75 s, then
+payout runs and a sweep, each as long as its receipt takes. Give the container a stop timeout to match.
+
+Going back to the door of today: stop the key program, then start the door. It books what is left over in
+`key-events.jsonl` before anything else, each line once, and logs how many there were. A log with a gap or a line that
+does not read stops either program at its start: look at the file before anything is moved away.
 
 Box side: `/usr/local/bin/charter-*.sh`, config `/etc/charter-ops/env` (template `deploy/ops/env.example`),
 bot token `/etc/charter-ops/telegram.token` (root, 600, a copy of the Air's Hermes bot token), state and logs
@@ -67,17 +98,260 @@ When "Charter door down" arrives:
 ## Who reaches the door
 
 The door appends one JSON line per request to `/root/charter-door/data/requests.jsonl`: time, method, path, status,
-milliseconds, user agent, the referrer's host, and whether a payment header came with it. It never records the client
+milliseconds, user agent, the referrer's host, a code for the visitor, and whether a payment header came with it. It never records the client
 IP, the query string or the body. Past 5 MiB the file rolls to `requests.jsonl.1`, one old file kept.
-`CHARTER_REQUEST_LOG=off` in door.env turns it off. The canary's own requests are in there too. On the box:
+`CHARTER_REQUEST_LOG=off` in door.env turns it off, for the door only. Page views are written by `charter-pages`, where that runs: it knows the same setting, so put `CHARTER_REQUEST_LOG: 'off'`
+under `environment:` in `deploy/pages/docker-compose.yml` too, there and in the repo, and `up -d`. The canary's own requests are in there too.
+
+`charter-door pages`, the website in Rattle, keeps the same lines in a file of its own, `requests-pages.jsonl`, and `requests-pages.jsonl.1`, in
+`/root/charter-pages/log`. Whoever answered a request has its line, so read both. Its container's own health check adds a `/robots.txt` with no user agent every 30 seconds, and
+`charter-pages-check.sh` a `/rattle` to both logs every 5 minutes.
+
+- **Lines of `requests-pages.jsonl` can be missing.** Under more load than the disk takes, or on a full disk, it drops lines rather than wait. It says how many in its own output:
+  `charter-door pages: 12 lines of the request log were dropped`. If the folder can't be written, it drops every line, and says so in the same way. The lines that wait when the program is stopped, at most 500 and as
+  many on their way to the disk, are lost without a word, so each deploy may lose some.
+- **A visitor's code, `v`, can't be matched between the two logs.** Each program makes it with a secret of its own, which is another each day and after each start. So one visitor has one code in each, and to count
+  the visitors of both together counts most of them twice.
+
+On the box:
 
 ```bash
-jq -r '.ua // "(none)"' /root/charter-door/data/requests.jsonl | sort | uniq -c | sort -rn | head -20
+PAGES=/root/charter-pages/log
+jq -r '.ua // "(none)"' /root/charter-door/data/requests.jsonl "$PAGES"/requests-pages.jsonl | sort | uniq -c | sort -rn | head -20
 ```
 
 ```bash
-jq -r 'select(.paid or .p == "/v1/rent" or .p == "/openapi.json" or .p == "/llms.txt") | [.t,.m,.p,.s,.paid,.ua] | @tsv' /root/charter-door/data/requests.jsonl | tail -40
+jq -r 'select(.paid or .p == "/v1/rent" or .p == "/openapi.json" or .p == "/llms.txt") | [.t,.m,.p,.s,.paid,.ua] | @tsv' /root/charter-door/data/requests.jsonl "$PAGES"/requests-pages.jsonl | sort | tail -40
 ```
+
+## The pages in Rattle
+
+The container `charter-pages` (compose `deploy/pages/docker-compose.yml`, image built from the repo root) serves the website with `charter-door pages` (`rattle/README.md`, "charter-door"). It is on
+`relay_deploy_net` beside `charter-door` and publishes no port. It has 64 MiB, half a CPU, a read-only file system, and no key, no secret and none of the door's data. Its one folder is
+`/root/charter-pages/log`. It needs an x86-64 machine with AVX2: `grep -c avx2 /proc/cpuinfo` is not 0.
+
+**Who answers what** (`deploy/door/Caddy.snippet`). Caddy sends `GET` and `HEAD` of a page, and `GET`, `HEAD` and `OPTIONS` of `/v1/rattle-checks`, to `charter-pages`. The rest of `/v1`, `/mcp`,
+`/openapi.json`, `/moltbook`, every other method, and a request with a body go to `charter-door` as before. **If `charter-pages` does not answer, Caddy asks `charter-door` for the page.** For 10 seconds
+after that it asks `charter-door` at once. So what a visitor waits:
+
+| `charter-pages` is | The visitor who finds out | The others, for 10 s |
+|---|---|---|
+| stopped, not there, or full (128 connections) | some milliseconds | nothing |
+| frozen: takes the connection and says nothing | 2 seconds | nothing |
+| not reachable: the connection is not taken | 1 second | nothing |
+| killed in the middle of an answer | that answer is cut off; a reload gets the page | nothing |
+| frozen in the middle of an answer | the rest does not come. Caddy has no limit for that, as before with the door; a reload gets the page | 2 seconds for the first who asks, then nothing |
+
+While it stays frozen or not reachable, whoever comes first after each 10 seconds waits again. `src/rattle-door/caddy.test.ts` has these cases, but for the third and the last, with this snippet as it is.
+
+**To install** (each step with the owner's yes). As root on the box. First the tree, with a copy of the old one made before: `cp -a /opt/charter /opt/charter.bak-<time>`, then the merged tree into `/opt/charter`, as in "Changing a price", step 3. Nothing that runs changes by that. The order matters: the door from this tree, `charter-pages` from the same tree, the comparison, and only then Caddy.
+
+*1. Is the live door built from this tree?* If not, `charter-pages` would bring browser code that nobody has deployed yet, also the code that pays, and the comparison below can't say that nothing differs. No image says its commit, and `/opt/charter` has no
+`.git`, so the commit of each deploy has to be written down. Whether it is this tree can be seen from the files, with an image that nothing runs from:
+
+```sh
+cd /opt/charter
+docker build -q -f deploy/door/Dockerfile -t charter-door:this-tree .
+SUMS='cd /app && find dist web/dist core/bin package.json node_modules/.package-lock.json -type f -exec sha256sum {} + | LC_ALL=C sort -k 2'
+docker exec charter-door sh -c "$SUMS" > /root/door-live.sums
+docker run --rm --network none charter-door:this-tree sh -c "$SUMS" | diff /root/door-live.sums - && echo 'the same tree'
+docker rmi charter-door:this-tree
+```
+
+Without `the same tree`, deploy the door from this tree first: "The door alone", below, which keeps the image that runs now under a name. That is a step of its own: it needs its own yes, and a watch on the next payments before anything else is done. Then look again.
+
+*2. The container:*
+
+```sh
+install -d -o 1000 -g 1000 -m 700 /root/charter-pages /root/charter-pages/log
+cd /opt/charter
+docker compose -f deploy/pages/docker-compose.yml build
+docker compose -f deploy/pages/docker-compose.yml up -d
+docker inspect -f '{{.State.Health.Status}}' charter-pages      # "healthy" within about 35 seconds
+```
+
+*3. Compare it with the door that is live.* The script is made on the Mac, and runs in the door's image, which has the website's files:
+
+```sh
+# On the Mac, in the repo. Then copy it to /root/compare-pages.mjs on the box.
+npx esbuild scripts/compare-pages.ts --bundle --platform=node --format=esm --outfile=compare-pages.mjs
+# On the box.
+docker run --rm -i --network relay_deploy_net charter-door:local node --input-type=module - --other-file-times charter-pages:3702 charter-door:3701 < /root/compare-pages.mjs
+```
+
+It has to end with `0 answers differ`. **A difference is a stop**, not something to go past: find out why, and do not touch Caddy before. It writes about 1,500 lines to the door's request log. Then the check, which has to say `ok` three times:
+
+```sh
+bash /opt/charter/deploy/ops/install-box.sh && charter-pages-check.sh
+```
+
+To see the alert, which comes on the second look in a row:
+
+```sh
+docker stop charter-pages; charter-pages-check.sh --alert; charter-pages-check.sh --alert      # one message: down
+docker start charter-pages; sleep 35; charter-pages-check.sh --alert                           # two: back, and started again
+charter-pages-check.sh --alert                                                                 # one: that is over
+```
+
+*4. Caddy,* as below, with the looks after it.
+
+**The door alone,** only while `charter-pages` is not installed. The tag goes on the image that runs, before the build takes `charter-door:local` for the new one. If a step fails, the ones after it are not done, and only `deployed` at the end is good:
+
+```sh
+cd /opt/charter
+WAS=pre-$(date -u +%Y%m%d-%H%M%S); echo "$WAS"      # write it down, with the commit of the new tree
+docker tag "$(docker inspect -f '{{.Image}}' charter-door)" "charter-door:$WAS" &&
+  docker compose -f deploy/door/docker-compose.yml build charter-door &&
+  docker compose -f deploy/door/docker-compose.yml up -d --wait charter-door && echo deployed
+```
+
+`No such image` at the tag, and nothing was built: somebody built `charter-door:local` before without starting it, and Docker on the box keeps no image without a name, also not one that runs. There is no image to go back to then. Build one from the tree of the last deploy (its `/opt/charter.bak-<time>`)
+under a name of its own, `docker build -f deploy/door/Dockerfile -t "charter-door:$WAS" .` in that folder, and go on with the `build`. So who only builds gives the image that runs a name first.
+
+**To update the website, and at each deploy of the door,** once `charter-pages` is installed. This is in place of the block above, not after it: both images are built from the same tree before either is started again:
+
+```sh
+cd /opt/charter
+WAS=pre-$(date -u +%Y%m%d-%H%M%S); echo "$WAS"      # write it down, with the commit of the new tree
+docker tag "$(docker inspect -f '{{.Image}}' charter-door)" "charter-door:$WAS" &&
+  docker tag "$(docker inspect -f '{{.Image}}' charter-pages)" "charter-pages:$WAS" &&
+  docker compose -f deploy/door/docker-compose.yml build charter-door &&
+  docker compose -f deploy/pages/docker-compose.yml build &&
+  docker compose -f deploy/door/docker-compose.yml up -d --wait charter-door &&
+  docker compose -f deploy/pages/docker-compose.yml up -d && echo deployed
+```
+
+`--wait` is needed: while `charter-pages` is replaced, and for up to 10 seconds after, Caddy asks the door for the pages. A door that is still starting can't give them, and they would be 502.
+
+**To go back to the images before,** the website alone, if the API did not change:
+
+```sh
+WAS=pre-...
+docker tag "charter-pages:$WAS" charter-pages:local && docker compose -f /opt/charter/deploy/pages/docker-compose.yml up -d --no-build
+```
+
+`pages-differs` then alerts if a file of the two is not the same, and it is right: the website is older than the door until both are built again.
+
+**When the door goes back to an older image, `docker stop charter-pages` first,** if it is installed, or new browser code asks an older API:
+
+```sh
+WAS=pre-...
+docker stop charter-pages      # "No such container" is fine where it is not installed
+docker tag "charter-door:$WAS" charter-door:local && docker compose -f /opt/charter/deploy/door/docker-compose.yml up -d --no-build --wait charter-door && echo back
+```
+
+The door then gives its own pages, and `pages` alerts. Start `charter-pages` again only from the image of the same deploy: tag it as above.
+
+A door deployed alone leaves the old website in charge, and `pages-differs` says so within 10 minutes if a file of it changed. A door that is only started again, as for a setting, needs nothing here. Built one after the other, both have the files with the same times, so an ETag is the same from both.
+
+**One program for one log folder.** At its start the program cuts off a last line that is not whole, which could be one that another is writing. `up` stops the old container before it starts the new one. Do not use `docker compose run` with this service.
+
+**When an alert comes.** The message says whether the door answered just then. If it did, visitors get their pages from it, and nothing is urgent. `pages` and `pages-differs` come on the second look in a row, so after 5 to 10 minutes, and `pages-restart` at the first.
+
+- `pages`: `docker ps -a --filter name=charter-pages`, `docker logs --tail 20 charter-pages`. It says why it does not start: a setting, a file, its folder. `Docker does not answer`: a call took over 10 seconds or failed; `docker ps` by hand, and `systemctl status docker`. `unhealthy` and running: its places were taken for over 90 seconds (many slow visitors), or it hangs.
+  `docker restart charter-pages` ends both, and sends `pages-restart` once.
+- `pages-restart`: it ended and Docker started it again. `dmesg | grep -i oom` says whether for its memory. It is over at the next look, 5 minutes later. If it comes again and again, take it out as below.
+- `pages-differs`: it names up to three files. The two were not built from the same tree, or one of them was not started again: build and start both, as above. With `another answer to /rattle`, `CHARTER_RATTLE_PAGE` is not the same in `door.env` and in `deploy/pages/docker-compose.yml`.
+
+**To go back.** The backup of the Caddyfile, with the commands below: the door answers everything, as before. Or, with no change to Caddy, `docker stop charter-pages`: the door answers for it, and `pages` alerts. To take it out for good, go back in Caddy first, with the backup from the first install of `charter-pages`: a later one still has it (`grep -c charter-pages:3702 <backup>` must say 0),
+then `docker compose -f /opt/charter/deploy/pages/docker-compose.yml down` and `mv /root/charter-pages /root/charter-pages.old`. Without that folder the check says that it is not installed.
+
+### Caddy on the box
+
+Charter's part of `/opt/toon-relay/deploy/Caddyfile` is `deploy/door/Caddy.snippet`. Other sites are in the same file, and `deploy-caddy-1` has it as a read-only mount of that one file. So an invalid one takes every site down when Caddy is started again, and a new file in its
+place (`mv`, `sed -i`) is not seen in the container. Make the change in a copy, and write it into the file only once Caddy has taken the copy for valid:
+
+```sh
+cd /opt/toon-relay/deploy
+docker exec deploy-caddy-1 caddy version      # 2.8 or later, for `handle_errors` with codes
+BEFORE=Caddyfile.bak-$(date -u +%Y%m%d-%H%M%S)-pages; echo "$BEFORE"      # write the name down
+cp -p Caddyfile "$BEFORE" && cp -p Caddyfile Caddyfile.new
+```
+
+Now edit `Caddyfile.new`: the whole of `Caddy.snippet` goes in the place of Charter's old part, which ends with the `}` of the site `rent.charterhome.dev, ...` and starts
+
+- at the first install of `charter-pages`: at the line `(charter_door) {`, with the comment above it;
+- at an update after that: at the line `(charter_answers) {`, with the comments above it. `(charter_pages)` and `(charter_door)` come after it and go too. If one of them stays, it is there twice, and `validate` refuses the file.
+
+Look at it. The first command shows `charter_answers`, `charter_pages`, `charter_door` and the two sites, each once; the second shows nothing outside Charter's part. The snippet defines nothing else that another site could see.
+
+```sh
+grep -nE '^\((charter_|charter\))|^(rent\.)?charterhome' Caddyfile.new
+diff Caddyfile Caddyfile.new
+```
+
+Then load it.
+
+**Load `Caddyfile.new`.** The same for a change and for going back. If a step fails, the ones after it are not done, and only `reloaded` at the end is good:
+
+```sh
+docker cp Caddyfile.new deploy-caddy-1:/tmp/Caddyfile &&
+  docker exec deploy-caddy-1 caddy validate --config /tmp/Caddyfile &&
+  cat Caddyfile.new > Caddyfile &&
+  docker exec deploy-caddy-1 caddy reload --config /tmp/Caddyfile && echo reloaded
+```
+
+If `validate` says no, nothing has changed: correct `Caddyfile.new`. If it says `Valid configuration` and there is no `reloaded` at the end, the live file is the new one and Caddy still runs the old configuration, so its next start would take the new one: go back, as below.
+
+Then see that the file, the one in the mount and the one that was loaded are the same. No output is good:
+
+```sh
+MOUNTED=$(docker inspect -f '{{range .Mounts}}{{if eq .Source "/opt/toon-relay/deploy/Caddyfile"}}{{.Destination}}{{end}}{{end}}' deploy-caddy-1); echo "$MOUNTED"
+docker exec deploy-caddy-1 cat "$MOUNTED" | cmp - Caddyfile
+docker exec deploy-caddy-1 cat /tmp/Caddyfile | cmp - Caddyfile
+```
+
+If only the mount differs, the file was once replaced and not written into. What runs is right all the same, as the reload took the copy in `/tmp`, and the next start of the container mounts the file that is there now.
+
+**After the reload, see that Caddy uses `charter-pages`.** `charter-pages-check.sh` asks the container by its address, so it can't tell. A page asked for with a user agent of your own has its line in the log of the one that answered:
+
+```sh
+UA=after-reload-$(date +%s); curl -s -o /dev/null -w '%{http_code}\n' -A "$UA" https://charterhome.dev/agents; sleep 2
+grep -c "$UA" /root/charter-pages/log/requests-pages.jsonl      # 1
+grep -c "$UA" /root/charter-door/data/requests.jsonl            # 0
+```
+
+Then each of the four names, over each version of HTTP. Each line has to begin with 200. Run it in the repo, on another machine that reaches the box over UDP. HTTP/3 needs a `curl` that has it (`curl --version` says `HTTP3`; the one of macOS does not). There have to be 36 lines:
+
+```sh
+for name in $(grep -E '^[a-z0-9].*\{$' deploy/door/Caddy.snippet | tr -d ',{'); do for path in / /agents /allow; do for v in --http1.1 --http2 --http3-only; do
+  curl -s -o /dev/null -m 20 -w "%{http_code} HTTP/%{http_version} %{size_download} $name$path\n" $v "https://$name$path"
+done; done; done
+```
+
+Then the fallback, once. Both times 200, and the log grows again:
+
+```sh
+docker stop charter-pages; curl -s -o /dev/null -w '%{http_code}\n' https://charterhome.dev/; docker start charter-pages; sleep 12
+wc -l < /root/charter-pages/log/requests-pages.jsonl; curl -s -o /dev/null -w '%{http_code}\n' https://charterhome.dev/; sleep 2; wc -l < /root/charter-pages/log/requests-pages.jsonl
+```
+
+After 10 minutes, and after an hour (`MINUTES=60`):
+
+```sh
+MINUTES=10
+docker stats --no-stream charter-pages charter-door
+jq -r --arg since "$(date -u -d "$MINUTES minutes ago" +%FT%TZ)" 'select(.t > $since and (.m == "GET" or .m == "HEAD") and (.p | test("^/(v1|mcp|openapi\\.json|moltbook)(/|$)") | not)) | .p' \
+  /root/charter-door/data/requests.jsonl | sort | uniq -c | sort -rn | head
+docker logs --since "${MINUTES}m" deploy-caddy-1 2>&1 | grep -c 'error handling handler error'
+```
+
+The middle one lists the pages that the door gave. `/rattle` once every 5 minutes is `charter-pages-check.sh`, and a few after the stop above are right. **Many are a silent fallback, and this is the only place that shows it:** when the door steps in, Caddy writes nothing to its log.
+The last number is of visitors who got a page from neither, and has to be 0.
+
+A reload can cut long connections of the other sites in the file, such as WebSockets. Their clients have to connect again, so choose the moment.
+
+**Back**, with the name from above. A backup is a copy to load like any other, not one to write over the live file:
+
+```sh
+cd /opt/toon-relay/deploy
+BEFORE=Caddyfile.bak-...-pages
+rm -f Caddyfile.new
+[ -s "$BEFORE" ] && cp -p "$BEFORE" Caddyfile.new && diff Caddyfile Caddyfile.new
+```
+
+With no output at all, the name is wrong or the two are the same. Only Charter's part may differ. If anything else does, another site was changed since, and the whole backup would undo that: `cp -p Caddyfile Caddyfile.new` instead, and put only Charter's part of `$BEFORE` in the place of the one in it.
+Then "Load `Caddyfile.new`" and the three commands that compare, as above. A reload without the `docker cp` of that block loads the file that is still in `/tmp`, and says that it went well.
 
 ## Daily spend (headroom retired)
 
@@ -144,7 +418,8 @@ The door starts at most `CHARTER_PROBES_PER_DAY` (10) first probes a UTC day, an
 `CHARTER_PROBE_MAX_TICK` (20000) for its tick. It withdraws a channel idle 7 days, and at once for a dropped
 host (after its live leases end). Each host's channel config is pinned at its first deposit; a host whose 402
 names another config is refused while the door has capital at risk with it, and the door withdraws its old
-config's channels. No host holds more than about one deposit at risk. To drop a host by hand:
+config's channels. What a host gives back from its channel itself is no longer counted from the next hourly round on,
+once no deposit to it can still land. No host holds more than about one deposit at risk. To drop a host by hand:
 `docker compose -f deploy/door/docker-compose.yml run --rm charter-door node dist/door/main.js hosts drop <hostId>`. `CHARTER_DOOR_SELF_ADDRS` lists the box's own IPs so a registered URL
 cannot point the door at itself; loopback and private addresses are refused anyway. `BASE_RPC_URL` is
 where it reads channels and sends withdrawals. Capital in use: `capital.json` in the data dir; hosts and
@@ -166,11 +441,49 @@ answers for it.
 One case it does not cover. A host that takes the voucher and answers a plain 500, or a 402 that is not a mismatch,
 triggers no second payment: it counts a failure, with no loss booked.
 
+The door's books follow the chain. `booked.json` in a host's folder under `host-channels` holds the booked total of each
+channel, and what is booked for the last tick of each lease. It also has the payment of a tick that is under way; what a
+start still finds there counts as booked.
+
 The trade-off: an honest host that reports a genuine mismatch on a tick that carried the door's deposit is
 blamed the same way, and the door books one tick price it may never lose. The same goes for an honest host
 whose earlier answer was lost, when the corrected voucher needs a top-up and the door has no capital for it.
 The door cannot tell those hosts from one keeping the voucher. A refusal before any voucher has left in the call is unchanged: 503 `capacity`,
 nothing booked, no blame.
+
+### A payment whose answer was lost
+
+The door pays the host, then the facilitator settles the renter's payment. When an `exact` payment fails to settle for a
+reason that is not the payer's, it may have gone through all the same, so the door looks before it books anything
+(`src/door/late-settle.ts`). The renter's answer does not wait for it. A channel's voucher or deposit is not looked for: it
+is booked at once as a `settle_failed_transient` loss and the lease stops, as before.
+
+- The door asks Base (`BASE_RPC_URL`) at once and then every 5 seconds. The payment is paid when the USDC has reached the
+  door's address: the authorization was used, and the transfer made with it is from the payer to that address for the
+  amount signed. The hour is then booked as any other, with its transaction in `tick-txs.jsonl`, and the lease goes on.
+- It is not paid when the authorization was spent any other way, or is not there 30 seconds after its `validBefore`. The
+  hour is then a `settle_failed_transient` loss and the lease stops.
+- Every question ends after 10 minutes. One that is still open then is booked as a loss, with the error line
+  `charter-door payment undecided`, which ends with the last read of Base that failed, if one did.
+
+The endpoint has to answer `eth_call` at a block up to 600 back, and `eth_getBlockReceipts`. The public
+`https://mainnet.base.org` does. `eth_getLogs` is not used: that endpoint refuses it.
+
+Until the door knows, the next tick of that lease is answered 503 `retry_later`, before it is asked to pay; other leases
+are not affected. What the host was paid counts toward the day's 500000 cap meanwhile, though the ledger's `unpaid` has it
+only once it is a loss. The log has one line for each question, `looking for a payment whose settlement failed`, with the amount and a
+lease reference: the SHA-256 of `charter-lease:<leaseId>`, never the id. A door that stops with a question open books
+neither the hour nor a loss: in the ledger that lease has one more `ticksPaidToHost` than `ticksPaidByRenter`, and no
+`losses`. Nothing asks again after a restart.
+
+## Base Builder Code
+
+Charter's code is `bc_v9i1kzti` (the "Charter" project on https://dashboard.base.org; public, not a secret), in
+`src/x402/builder-code.ts`. It is on the transactions the door and the biller sign (the sweep, referral payouts, channel
+withdrawals, allowance pulls and refunds), and on a renter's payment when its x402 client echoes the 402's extensions:
+the facilitator then writes it on the settlement. It is not on the claims and refunds of a renter's channel, which
+`@x402/evm` builds without extensions, and not on what a host is paid. To check a transaction, its input data on
+Basescan holds `bc_v9i1kzti` near the end and ends in `80218021802180218021802180218021`.
 
 ## Daily sweep
 
@@ -373,11 +686,11 @@ host"; every variable is in `docs/env.md`. In short:
    (`node deploy/door/new-claim-key.mjs ~/.config/charter/claim-key`, which needs the build's dependencies),
    the env (`CHARTER_HOST_URL`, `CHARTER_HOST_PAY_TO`, `CHARTER_CLAIM_KEY_FILE`, `CHARTER_DOOR_URL`,
    `CHARTER_HOST_PORT`, and `charter-job-python` in `CHARTER_ALLOW_IMAGES`), then
-   `systemctl --user enable --now charter-host`.
+   `systemctl --user enable --now charter-host`. (Never on a server where the Rattle host runs: "On a switched server".)
 
 What happens next, and where to look:
 
-- **Register.** The host posts its URL to the door (`POST /v1/hosts`) at boot, every minute until accepted,
+- **Register.** The host posts its URL to the door (`POST /v1/hosts`) at boot, every minute until accepted (10 minutes after a 429),
   and when its free home slots change. The door fetches `GET <url>/v1/offer` (refusing a URL that resolves
   to a loopback, private or the door's own address) and answers `202 { "state": "probing" }`. The host logs only
   a refusal (`register with <door> answered <status>`, then a retry; `400 bad_url` or `bad_offer` names the
@@ -454,7 +767,8 @@ his `max_packet_amount` raised past one tick. Neither is started; Drew picks.
 ## Changing a price
 
 A host's price is its own env: set `CHARTER_TICK_PRICE` (and `CHARTER_INTERVAL_SECONDS` beside it) and
-restart `charter-host`, after checking no lease is only created, not started ("Lease limit"). The door reads
+restart `charter-host`, after checking no lease is only created, not started ("Lease limit"). If the Rattle host runs on this server, see
+"On a switched server" for how. The door reads
 the new offer within a minute or two; leases already open keep the price they opened with for both renter and
 host, and new leases take the new one. On the host that is the lease's `tickPrice` in `leases.json`, fixed at
 open; a cut reaches open leases, a rise never does (`leaseTickPrice`). The door pays an open lease no more
@@ -491,8 +805,9 @@ Done 2026-11-04 (TOON era), 30 s at 5000 to one hour at 7000, no live lease, in 
    `/opt/refuel/deploy/sign-write.sh -k /root/keys-refuel/operator-write.key -X POST -p /routes/peers -b '{"prefix":"g.toon.69b2a212547e7a9c.charter-tick","peer_id":"toon2","price":7000}' -u http://172.18.0.2:4000`
    (172.18.0.2 is `deploy-connector-rust-1`; the answer echoes the route with `"source":"runtime"`). Read back
    at `https://connector.mainnet.toonprotocol.dev/ilp` under `routes`.
-3. Door: `cp -a /opt/charter /opt/charter.bak-<date>`, rsync the tree from the Mac (no `node_modules`, `dist`,
-   `web/dist`, `.git`, `.superpowers`), `docker compose -f /opt/charter/deploy/door/docker-compose.yml up -d --build charter-door`
+3. Door: `cp -a /opt/charter /opt/charter.bak-<date>` before anything is copied over it, rsync the tree from the Mac (no `node_modules`, `dist`,
+   `web/dist`, `.git`, `.superpowers`), then build and start it as in "The pages in Rattle": "The door alone", or "To update the website" if `charter-pages` is installed.
+   Both first keep the image that runs under a name, to go back to
    (always name the service: the compose file also holds `charter-social`).
    `GET /v1/offers` shows the new offer once the host has published it; a bare `POST /v1/leases/<id>/ticks`
    answers 402 with the new amount on both schemes.
@@ -765,7 +1080,7 @@ and its own paid hours, and the takers and the cap bound what that can cost. Bot
 To turn one on:
 
 1. Set its pay, takers, periods and cap in `RECURRING_BOUNTIES`, update the table above and the total in
-   `recurring.test.ts`, and deploy the door.
+   `recurring.test.ts`, and deploy the door (with `charter-pages`, if it runs: "The pages in Rattle").
 2. Check that the grant fund wallet holds the most it can cost, beside the open one-off bounties and grants.
 3. In `door.env`, set `CHARTER_RECURRING_BOUNTIES=weekly-fault@<date>T00:00:00Z` (comma separated for more than one;
    each start is a UTC midnight, a Monday by preference, and a few days ahead so a home can be open when it
@@ -809,13 +1124,18 @@ stop lets a paid call of up to 60 s finish). Files under `/root/charter-fund` (u
 - `data/health.json`: `{ at, problems: [{ key, msg, at }] }`, written every cycle. A problem is dropped an
   hour after it was last reported.
 - `data/public.json`: the last pot report sent to the door (address, balance, grants left, open).
+- `data/loop.lock`: the running loop's lock, as the allowance service has one. A second loop on the same data
+  dir (a `docker compose run`, a stray `node dist/fund/main.js` with no arguments) refuses to run and exits.
+  The commands below never take it. A lock left by a crash is taken over by the next start: at once in the
+  same container, after 5 minutes from another one. Remove it by hand only when no loop runs anywhere.
 
 **The loop.** Every 60 seconds: judge one queued pitch, open the oldest approved grant when a home is free and
 the balance covers it, pay each live home its next hour (never further ahead than half an interval), then
 report the pot to the door (`PUT /v1/fund/public`). The fund is `open` while it is not stopped and
-`floor(balance / (720 x tick x 1.1))` minus the live grants is above zero; while it is not open it reports 0
-grants left. With no report, or a last report more than 10 minutes old (the door stamps each one with its own
-clock as `reportedAt`), the door shows the fund closed and answers `503 fund_closed` to new pitches, so a dead
+`floor(balance / (720 x tick x 1.1))` minus the live grants and the approved ones still waiting for a home is
+above zero; while it is not open it reports 0 grants left. The judge is told the same number, and that full
+homes are no reason to decline; when the number cannot be read, the pitch stays queued. With no report, or a
+last report more than 10 minutes old (the door stamps each one with its own clock as `reportedAt`), the door shows the fund closed and answers `503 fund_closed` to new pitches, so a dead
 fund never leaves intake open. Each grant has its own day cap of 24 x tick x 1.5 per UTC day. A pitch the
 judge fails on 3 times (an unreachable API is not counted) is declined with `The judge could not read this
 pitch.` A cycle that fails is a problem in `health.json`; the process keeps going.
@@ -947,7 +1267,7 @@ address: send ETH on Base to that address. About 0.0005 ETH lasts on the order o
 1. Docker was not run on the Mac: build the image on the box (`docker compose -f deploy/allow/docker-compose.yml
    build`) and check it starts.
 2. `door.env` backup first (`.bak-<date>-preallow`), then set `CHARTER_ALLOW_TOKEN_FILE` and
-   `CHARTER_ALLOW_ADDRESS`; deploy the door, then `charter-allow`.
+   `CHARTER_ALLOW_ADDRESS`; deploy the door (with `charter-pages`, if it runs: "The pages in Rattle"), then `charter-allow`.
 3. `curl -sI https://charterhome.dev/allow | grep -ic content-security-policy` prints 1, and a real browser
    run shows the Coinbase dialog not blocked by `style-src` or `font-src` (widen for `/allow` only if so).
 4. `charter-allow status` is clean and `charter-allow-check.sh` prints ok, with no `spender_mismatch`.
@@ -963,7 +1283,7 @@ human approval. Design: `docs/superpowers/specs/2026-11-24-charter-x-account-des
 **What runs where.** The container `charter-social` on the Hetzner box, beside `charter-door`, from the same
 image (`charter-door:local`, entry `dist/social/main.js`; compose `deploy/door/docker-compose.yml`). No ports,
 no healthcheck. It reads the door's `data/` read-only, never sees the door's `secrets/`, and calls only the
-door's free `GET /v1/offers`. One process: the Telegram bot (always polling, the kill switch), the event loop
+door's free `GET /v1/offers` and `GET /v1/bounties`. One process: the Telegram bot (always polling, the kill switch), the event loop
 (every 5 minutes), the mention loop (every 10 minutes) and the weekly loop (every 5 minutes, acts on
 Mondays: a report to Drew at 13:00 UTC, the summary post at 15:00 UTC; a week with no outside hours paid gets
 the report but no public summary), and the daily loop (every 5 minutes, posts once a UTC day from 16:00 UTC).
@@ -993,7 +1313,9 @@ friendly one (praise, thanks, a greeting, asking for nothing) gets one line of a
   process also polls breaks both.
 - `config/` (read-only in the container, re-read every tick, so an edit applies within 5 minutes):
   `facts.md` (one fact per non-empty line, no comments: every line can be published; never a price, those
-  come from `/v1/offers`), `rules.json` (extra banned words; the defaults always stay), `optins.json` (who may be
+  come from `/v1/offers`; which bounties are open is never written here either: a line that is only `{{bounties}}`
+  stands for the ones open now, read from `/v1/bounties`, and the daily post passes over it when there are none),
+  `rules.json` (extra banned words; the defaults always stay), `optins.json` (who may be
   named), `blocklist.json` (handles never replied to). Start from `deploy/social/*.example`. A file that does
   not parse stops all posting, with one Telegram alert an hour, until it is fixed; an absent file takes its
   default.
@@ -1015,10 +1337,11 @@ chmod 600 /root/charter-social/social.env && chmod 400 /root/charter-social/secr
 
 **Build the image first.** `charter-social` has no `build:` of its own: it runs the door's image
 `charter-door:local`, and an image built before this service existed has no `dist/social/main.js`, so the
-container would crash-loop. With Drew's go, after the tree in `/opt/charter` is updated:
+container would crash-loop. With Drew's go, after the tree in `/opt/charter` is updated, first a name for the image that runs, or
+Docker deletes it with the build and the door has nothing to go back to: `docker tag charter-door:local charter-door:pre-$(date -u +%Y%m%d-%H%M%S)`. Then
 `docker compose -f /opt/charter/deploy/door/docker-compose.yml build charter-door`. That rebuilds the image
 the door runs too, so the door picks up whatever code is in the tree the next time its container is
-re-created. Only build; do not run a bare `up -d` or `up -d --build` here, which would re-create the door now.
+re-created. If `charter-pages` runs, build its image now too, and start it again with the door ("The pages in Rattle"). Only build; do not run a bare `up -d` or `up -d --build` here, which would re-create the door now.
 `charter-social` is in the compose profile `social`, so a command without `--profile social` never sees it
 and never needs `social.env`; door commands still name `charter-door`.
 
@@ -1160,7 +1483,7 @@ yes only for a home this host holds and whose address is not off. A home still c
    Caddyfile with both sites. On a host whose Caddy was set up by hand, add the global `on_demand_tls`
    block and the `*.<name>` site from that script to its Caddyfile and reload.
 3. Firewall: `sudo bash deploy/host/charter-home-net.sh` once, for the answer rule.
-4. Env: `CHARTER_HOME_WEB_DOMAIN=<name>`, then restart `charter-host`.
+4. Env: `CHARTER_HOME_WEB_DOMAIN=<name>`, then restart `charter-host`. If the Rattle host runs on this server, see "On a switched server".
 
 A home that was already running keeps its container, which has no web port: it gets one the next time
 its container is made (a new lease, or a restart of the home by the host).
@@ -1175,7 +1498,7 @@ A sleeping home has no container. Its disk and port stay, it holds no home slot,
 Design, prices and failure handling: `docs/superpowers/specs/2026-12-18-sleeping-homes-design.md`.
 
 **Two switches, both off by default.** `CHARTER_HOME_SLEEP_MAX=<n>` in the host's env is how many homes may use sleep
-at once (restart `charter-host`). `CHARTER_DOOR_SLEEP=1` in `door.env` adds the `/sleep` and `/wake` routes and shows
+at once (restart `charter-host`; if the Rattle host runs on this server, see "On a switched server"). `CHARTER_DOOR_SLEEP=1` in `door.env` adds the `/sleep` and `/wake` routes and shows
 `home.sleep` in offers (recreate `charter-door`). Turn the host on first and off last.
 
 **Before raising the number,** count disks. Free space must hold a full disk for every slot and every sleep place,
@@ -1207,7 +1530,7 @@ every voucher, does not wait, and uses its own answer. No setting is in shadow t
 Shadow is there to step back to when a rule in charge misbehaves, and to compare a new rule with live traffic if that is wanted. It
 is not a step a rule must take: the owner's choice (2026-12-21) is to test offline and then turn it on.
 
-**Turning it on.** Deploy a door image that has `/app/core/bin/charter-core`, add `CHARTER_CORE=shadow` to `door.env`, recreate `charter-door`. The
+**Turning it on.** Deploy a door image that has `/app/core/bin/charter-core` (with `charter-pages`, if it runs: "The pages in Rattle"), add `CHARTER_CORE=shadow` to `door.env`, recreate `charter-door`. The
 first line of `data/core-shadow.jsonl` says `"kind":"start"` with the program's sha256: compare it with `core/bin/built.json`.
 
 **Reading it.** One JSON line for each question, and hourly totals here and in the door's log. Good is only `start`s,
@@ -1680,6 +2003,8 @@ program well. This is the one setting ahead of the program that does not stop it
 as every service does. Any value but `off`, `shadow` or `on` stops the host.
 
 The undo is the setting: remove it from `~/.config/charter/env`, or set `shadow`, then `systemctl --user restart charter-host`.
+**If the Rattle host runs on this server there is no such undo**, and don't do this: its rule is always on, it refuses to start with `off` or `shadow`, and a restart of `charter-host` changes
+hosts. If its rule is in doubt, the undo is `switch-host.sh ts` ("Switching a server to the Rattle host"). See also "On a switched server".
 
 **The watch (`charter-host-core-watch`, a unit of the host user, installed on both of Charter's hosts).** `CHARTER_CORE_KEY=host-core charter-core-check.sh` reads `$CHARTER_DATA_DIR` (or
 `~/.local/share/charter`) and alerts under `host-core`, `host-core-held` and `host-core-shadow`. Before `CHARTER_CORE_PAID` is set to `shadow` or `on`
@@ -1716,15 +2041,16 @@ Publish only with the owner's yes, and only after the spec links resolve on GitH
 3. Add the link to the nav of `web/index.html`, after Residents: `<a href="/rattle">What Rattle checks</a>`.
 4. Add the line to `web/llms.txt`, first in the list under "## Rattle": `- Charter's own rules: https://charterhome.dev/rattle lists which
    a Rattle program has checked and which are still TypeScript; the rows are at https://charterhome.dev/v1/rattle-checks.`
-5. Build and deploy the door again for steps 3 and 4.
+5. Build and deploy the door again for steps 3 and 4, and `charter-pages`, if it runs ("The pages in Rattle").
 
-**Taking it down.** Remove the setting and recreate the door (404 at once), then take the link and the line out again.
+**Taking it down.** Remove the setting from `door.env` and recreate the door (`up -d --wait charter-door`). If `charter-pages` runs, it is the one that answers: also set `CHARTER_RATTLE_PAGE` to `'off'` in `deploy/pages/docker-compose.yml`, there and in the repo, and
+`docker compose -f /opt/charter/deploy/pages/docker-compose.yml up -d`. Then `/rattle` is 404: look at it on the live site. Then take the link and the line out again, and deploy both.
 
 ## The shared Rattle base (`rattle/`)
 
-**Nothing runs it yet.** `rattle/` is what Charter's services will need once they are written in Rattle: JSON, SHA-256, an HTTP/1.1
-server and client, and files (`rattle/base/`). `base-check` and `base-serve`, built from it, exist for its tests only. No image and
-no unit has them. `deploy/egress/Caddyfile`, the way out over HTTPS, is not installed anywhere either. `core/` (`charter-core`, above) is
+`rattle/base/` is what a service of Charter needs that is written in Rattle: JSON, SHA-256, an HTTP/1.1 server and client, and files.
+The host in Rattle is built with it ("Switching a server to the Rattle host", below), and `deploy/egress/Caddyfile` is its way out over HTTPS. `base-check` and `base-serve`, built
+from it too, exist for its tests only. No image and no unit has them. `core/` (`charter-core`, above) is
 another program and is in charge. `rattle/README.md` says what Rattle checked, what is only tested, and what a caller has to see to.
 
 **To build**, on the Rattle host only, in 2 minutes to 2 minutes and 20 seconds and at most 9 CPUs: the two commands under "Changing it" in
@@ -1753,9 +2079,325 @@ docker logs -f soak     # a line a minute, then one with "passed"
 docker rm -f soak-serve soak
 ```
 
+### Home disks of the host in Rattle
+
+This is about a server where the Rattle host runs ("Switching a server to the Rattle host", below). It does not use `sudo losetup` or the machine's `mkfs.ext4`. It runs both in containers of the image
+`charter-disk`. The name is fixed and is no setting. `install-host.sh images` builds it if it is missing, or from the repo root:
+
+```sh
+docker build --network host -t charter-disk jobs/disk
+```
+
+Without the image the host starts, writes `there is no image charter-disk` to its log, and can make, open and remove no home. It never pulls it. **`docker image prune -a`
+removes it**, since no container uses it for longer than a moment. Build it again after that.
+
+**These containers give the host's user no new power.** The ones that list, attach and detach run privileged, with the machine's `/dev`. That user can already use Docker,
+and using Docker is as good as root on the machine. So keep that account as you would keep root. The line in `/etc/sudoers.d/charter-home`
+stays while the TypeScript host may run there.
+
+`losetup -a` shows `/disk.img` for the disks that this host attached, whichever home they are of: that is the path in the tool's container. To see which device a home has:
+
+```sh
+losetup -j <homes folder>/<home id>/disk.img            # goes by the inode, so it finds either host's
+docker volume inspect -f '{{index .Options "device"}}' charter-home-<home id>   # has to say the same device
+```
+
+**The log names a home, a lease or a channel by its first 8 characters**, since the whole id of a lease is the only key to it. Where a whole id is needed here, look it up, as the host's user in its data folder:
+
+```sh
+jq -r --arg it <8 characters> '.[] | select(.homeId | startswith($it)) | .homeId' homes.json        # a home, by its own
+jq -r --arg it <8 characters> '.[] | select(.id | startswith($it)) | .homeId, .state' leases.json    # a home, by its lease
+ls x402-channels/server/ | grep '^0x<8 characters>'                                                # a channel: its record is the file
+```
+
+There should be one line of each. If there are two, look at both before you change anything. The whole id of a lease (`.id`) is not for a message or a ticket.
+
+**An open that fails with `the disk is attached 2 times`** needs a person, since two file systems on one disk damage it. Close the box that has the volume first, then detach every device
+that the first line above names with `sudo losetup -d <device>`, and check that the line then prints nothing. The next open attaches the disk once. Never use `losetup -D`,
+which lets go of every home's disk.
+
+**`disk_missing` in the log** names a home, by 8 characters, and the folder where its disk should be. Its whole id is found as above. The home was paid for, and its disk is not there. The host makes no new disk and keeps the record. In this order:
+
+1. Is the folder the right one, and mounted? `findmnt -T <homes folder>`, `ls <homes folder>`, and `CHARTER_HOME_DIR` in the host's env file. After a mount or a change of the setting, restart the host.
+   If all homes are missing at once, it is this. A file system that was mounted late may also **hide** the disks: what was written before the mount is below the mount point. Look there, with
+   `mount --bind <parent of the mount point> /mnt` and `ls /mnt/<the rest of the path>`, then `umount /mnt`.
+   A lease that was open when the host started stays open meanwhile and is tried again each minute, so nothing more is needed once the disk is back. **Its paid time runs on**, so tell the renter.
+2. Is the disk somewhere else? Look for `<homes folder>/<home id>/new-*/disk.img`, which the log says (`There is one at`) if it is there, with 8 characters of each part, and on other file systems for a file of the same size. With the host stopped, move
+   it to `<homes folder>/<home id>/disk.img`. If a loop device still has a deleted `disk.img` (`losetup -a` shows `(deleted)`), do not detach it: it is the last copy. Copy it with `dd` to a new file first.
+3. **Only if the disk is really gone, and you have looked below the mount point and for a deleted file that a loop device still has**, the renter's files are lost. Tell the renter. No live lease may be on the home.
+   Stop the host, take the record out of `homes.json` **as the user that the host runs as, and not as root** (a file of root's stops the host at its next start), and start the host. The next open with the same keys
+   makes a new, empty home:
+
+```sh
+cp homes.json homes.json.before
+jq 'map(select(.homeId != "<home id>"))' homes.json.before > homes.json.new && chmod 600 homes.json.new && mv homes.json.new homes.json
+stat -c '%U %a' homes.json      # has to say the host's user, and 600
+docker volume rm charter-home-<home id>
+```
+
+The hourly removal says `disk_missing` too, for a home past its hold. Do the same.
+
+**To make `leases.json` smaller**, take out only leases that are closed and were never paid. A paid one stays: the time that a home has paid is summed from its leases, and it says how long the disk is
+kept. With the host stopped, in the data folder, as the user that the host runs as:
+
+```sh
+cp leases.json leases.json.before
+jq -c 'map(select((.state == "closed" and .paidIntervals == 0) | not))' leases.json.before > leases.json.new && chmod 600 leases.json.new && mv leases.json.new leases.json
+stat -c '%U %a %s' leases.json      # has to say the host's user, 600, and fewer bytes than before
+```
+
+Then start the host, and remove `leases.json.before` once it is well: it has renters' keys and scripts in it.
+
+## Switching a server to the Rattle host
+
+Two programs can be a server's host: `src/host/main.ts` (`charter-host.service`, the TypeScript host) and `rattle/host` (`charter-host-rattle.service`). They use the
+same env file and the same data folder, so a switch is a change of service, and so is the way back. **Only one may run on a data folder.** Both units run under
+`flock` on `<data folder>/host.lock`, before the program does anything, and they have `Conflicts=` with each other. So never run either program with `run` by hand: that has no lock. And never enable both
+units: under a real systemd, with both enabled, a boot started neither of them 2 times in 6. `switch-host.sh` keeps exactly one enabled.
+
+| unit, of the user `charter` | what it is |
+|---|---|
+| `charter-host-rattle.service` | the host. It wants the next three, so starting it starts them |
+| `charter-collector.service` | `charter-host collect`: it alone has the claim key. Never beside the TypeScript host, which collects by itself. It has no `[Install]`, so it can't be enabled |
+| `charter-egress.service` | Caddy on 127.0.0.1, ports 3781 (the door) and 3782 (the facilitator), since the host speaks plain HTTP only |
+| `charter-host-watch.service` | the alerts, below. It takes the place of `charter-host-core-watch`, which the switch turns off and the way back turns on again |
+
+**Once per server, with nothing stopped.** The release's `charter-host` is installed as at any release. Then, as `charter`, from the checkout:
+
+```sh
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+diff ~/.config/systemd/user/charter-host.service deploy/host/charter-host.service     # what this server has of its own goes into the new one first
+install -m 755 rattle/bin/charter-host ~/.local/bin/charter-host-rattle
+install -m 755 deploy/host/switch-host.sh deploy/host/charter-host-watch.sh deploy/ops/charter-alert.sh ~/.local/bin/
+install -m 644 deploy/egress/Caddyfile ~/.config/charter/egress.Caddyfile
+install -m 644 deploy/host/charter-{host,host-rattle,collector,egress,host-watch}.service ~/.config/systemd/user/
+systemctl --user daemon-reload          # the host that runs goes on as it is
+bash deploy/host/install-host.sh images # builds charter-disk, and whatever image of CHARTER_ALLOW_IMAGES is missing
+(set -a; . ~/.config/charter/env; charter-host claim-address)     # goes into ~/.config/charter/env as CHARTER_CLAIM_ADDRESS
+switch-host.sh check
+```
+
+`~/.config/charter/ops.env` has to be there too (deploy/host/ops.env.example): without it the watch calls nobody, so `check` refuses.
+
+`check` copies the records, reads the copy with the new host, and says what stands in the way. It stops nothing and leaves no copy. The Rattle host refuses a setting that it does not know, by
+its name. So the settings of the way out go in `~/.config/charter/egress.env` (mode 600) and not in the host's env, and it needs none for the usual door and facilitator.
+The settings of web names are the same for both hosts. Onion homes (`CHARTER_HOME_ONION`) the Rattle host does not have, so a server with those can't switch.
+
+To read a copy of another server's records, or an old one, by hand. It writes nothing, and asks neither Docker nor the network:
+
+```sh
+charter-host-rattle check <folder with leases.json, homes.json and x402-channels>
+```
+
+It prints how many there are of what, and nothing of whose they are. If `run` would stop at start it says why and exits with 1. With `CHARTER_CLAIM_ADDRESS` set it also compares that with the channel records.
+`charter-host-rattle check` alone reads the settings of its environment.
+
+### Before a switch: Caddy
+
+**Do this first, on each server.** All callers come to the host through Caddy, from one address. The Rattle host takes 128 connections at once, and one is held while a body is still coming. So if Caddy passes
+a request on before it has all of it, a stranger with some 130 slow requests keeps the door out, and no tick can be paid. The TypeScript host has no such number of connections, so this makes nothing worse
+while it runs. No request that works today is refused: both hosts read at most 160 KiB of a body, and the largest that the door sends has about 128 KiB.
+
+As root. In the site of the host's name in `/etc/charter-caddy/Caddyfile`, in place of the line `reverse_proxy 127.0.0.1:7401`:
+
+```
+	request_body {
+		max_size 160KiB
+		read_timeout 30s
+	}
+	reverse_proxy 127.0.0.1:7401 {
+		request_buffers 164KiB
+	}
+```
+
+Write `KiB` and not `KB`, which is less, and keep the buffer larger than the limit. Change nothing in the site of the web names. Make the change in a copy, check that, and write it **into** the file. A new
+file in its place (`mv`, `sed -i`) is not seen in the container, which has the old one mounted:
+
+```sh
+cd /etc/charter-caddy && cp -p Caddyfile Caddyfile.before && cp -p Caddyfile Caddyfile.new
+nano Caddyfile.new; diff Caddyfile Caddyfile.new
+# The file is written only if the copy is valid: "Valid configuration".
+docker run --rm --network none -v "$PWD/Caddyfile.new:/etc/caddy/Caddyfile:ro" caddy:2.10.2 caddy validate --config /etc/caddy/Caddyfile &&
+  cat Caddyfile.new > Caddyfile && docker exec charter-caddy caddy reload --config /etc/caddy/Caddyfile
+```
+
+A reload drops no request and asks for no new certificate. Then look, as `charter`:
+
+```sh
+curl -s http://127.0.0.1:2019/config/ | jq -c '[.. | objects | {max_size, request_buffers} | select(.max_size or .request_buffers)]'     # 163840 and 167936 are in it
+curl -sS https://<host name>/v1/health     # {"ok":true}
+```
+
+And look at the door after some minutes: `GET /v1/hosts` still says `listed`. To undo it: `cat Caddyfile.before > Caddyfile`, and the same reload. `sudo HOST_NAME=.. HOME_WEB_DOMAIN=.. bash deploy/host/install-host.sh`
+writes these lines too, but it writes the whole file anew and restarts Caddy, so take it only where the file has nothing of its own.
+
+`switch-host.sh check`, and `rattle` before it stops anything, ask Caddy's admin port on 127.0.0.1 for the settings that it runs with, and refuse if these lines are surely missing. If something else is in front
+of the host they say `not checked`, and go on: then see to it yourself. Neither `ts` nor a repair looks at this.
+
+**The switch, and the way back:**
+
+```sh
+switch-host.sh rattle
+switch-host.sh ts          # at any time. --now: do not wait for a quiet moment, and stay there if that host answers, whatever else is wrong
+```
+
+It refuses while a lease waits for its first tick, a tick is due within 5 minutes, or a payment is under way, and says so: try again in some minutes. Then it starts the other unit, and systemd stops the one that ran
+first. It waits up to 3 minutes for an answer, or until the host ended 3 times (a lock of a payment that the last minute left behind is waited for), and compares the offer (without `expiresAt` and the free homes), that each running home is still in the same box, and that each sleeping one is still there. After 20 seconds it compares
+all of that again, since the rounds of a host start after its first answer. It looks at the collector and the way out, and at the last line `state:` in the Rattle host's log: `the door is known, leases not up: 0`. The
+host writes one each time that this changes and each hour, and says it nowhere else. While it knows no door it lets nobody in, and it has 3 minutes to learn it.
+On a server with web names it last asks the new host, as Caddy does (`/ask`), about each home whose web name the old one answered for. A clear no, five times, is wrong. No answer in time, or 503, is not, as visitors can cause those, and the script says how many web names gave no clear answer. If anything is wrong **the script goes back by itself**, and says what it compared.
+A home that was closed meanwhile is not opened again by that: then it exits with 4.
+
+**A host that answers is never given up for one that has just failed to**, whichever way it goes. If the way back leads to a host that does not come up, the one that answered is started again and stays, also with a home down, and
+the script ends with 4 and says why. **There is one exception.** A Rattle host that runs may have been given settings since that it refuses, or records that it can't read, and then it can't be started again. So `ts` looks at that first, and refuses with the reason.
+If it is a setting, take it out of the env file, run `ts`, and put it back. The running host does not read the file, and the TypeScript host takes what is put back at its next start.
+`ts --now` goes on all the same, with a warning, which also says if a tick is due: if the TypeScript host does not come up then, no host answers. As always, `--now` waits for no quiet moment, compares nothing, and stays if that host answers badly.
+
+**If no host answers**, run either command, at any time: `switch-host.sh ts` or `switch-host.sh rattle`. Neither refuses then, waits for a quiet moment or compares anything, and `--now` changes nothing. `check` only says it.
+
+1. It looks whether a host answers after all: for 20 seconds, which is longer than the pause after which systemd starts one again. The host that you ask for gets up to 3 minutes from its start, if it was started less than that ago. A host that ends 3 times meanwhile is given up at once.
+2. It starts the host that you ask for, again if it hangs, and if that does not answer, the other one. **The other one is first** if yours has just ended 3 times or had its 3 minutes, and for `rattle` if the Rattle host
+   can't take the settings or lacks something, such as an image, unless the TypeScript host is on and gives no answer. That is looked at before the Rattle host is started, with `ts` too, and is named. The Rattle host is not started if its own program would end on what was found: a setting or a record that it refuses, or no program or unit. If something else is
+   wrong it is the last resort, and then the script ends with 4: an image that is missing, a unit of another release, or `charter-host claim-address` that gives no address, which breaks the TypeScript host and the collector and not this one.
+3. If neither answers it leaves the one that you asked for, or the TypeScript host if the Rattle host can't run, and says `NO HOST ANSWERS` with the reasons, and whether systemd goes on starting that host.
+
+It exits with 0 if the host that you asked for runs, and with 4 if it is the other one, or none, or if something is wrong with it.
+
+How long no host answers from the start of the command, at worst, if one can:
+
+| | seconds |
+|---|---|
+| None is on, or one ends again and again, and the first that is tried is fine | 30 |
+| The first that is tried ends again and again too | 40 |
+| A host was started by hand a moment ago, and answers in the end, or the other one does | 60 |
+| A host needs a minute for its start, as with a lock that was left behind | a minute more |
+| A host is on and hangs, and the first that is tried is fine. systemd waits 90 seconds for one that hangs to stop | 130 |
+| The same, and the first that is tried ends again and again | 150 |
+| The first that is tried hangs, whether a host answered before or not: its 3 minutes, and 90 seconds to stop it | 300 |
+| The host that you ask for is on, hangs, and hangs again once it is started again: it gets half the time then | 320 |
+| The other one is on and hangs, and the one that you ask for hangs too | 400 |
+
+If neither can answer, it takes up to 10 minutes until it says so. A switch between two hosts that are well takes about 10 seconds without an answer. These are from the table in `switch-host.test.sh`, which has stand-ins for the hosts and the time.
+Each start of a real host may take some seconds more.
+
+**The host that runs is the one that a boot starts, and it alone**, however `rattle` or `ts` ends, a refusal too. If a host was started or enabled by hand, either command puts that right, and `check` only says it. With both enabled, a boot was seen to start neither.
+
+On a server where the switch to the Rattle host was finished, `rattle` only looks, and touches no host: it exits with 0, or with 4 and what is wrong. If the switch was cut off, the next run finishes it, and goes back only at a quiet moment.
+If a check fails on a Rattle host that answers and could not be started again with its settings, it does not go back either, and exits with 4.
+If the Rattle host is well and only its watch does not run, it stays, and the script ends with 4: nobody would be told of the next fault, so start `charter-host-watch` at once.
+It exits with 0 when it is done, 1 when it refused and stopped nothing, 3 when it went back, and 4 when a person has to look now. If it was killed or the connection dropped, run it again, to either side.
+What it said is in `~/.local/state/charter-switch/log`.
+
+**The copies of the records** are in `~/.local/state/charter-switch/backup-*`, mode 700. They are of renters' leases: remove them once the server is well. Nothing puts them back, and going back does not need them.
+The live files are newer, and both hosts read them. An old `x402-channels` in the place of the live one would lose vouchers.
+
+**The collectors of two servers must not start within a minute of each other.** The facilitator limits how often claims come, and each collector has its rounds counted from its own start. So
+switch, or restart, one server, and wait a minute or more before the next. After a reboot of both, start the collector of one of them again, **but look first which host runs there. On a server that has gone
+back, a start of the collector stops the TypeScript host**, which collects by itself:
+
+```sh
+systemctl --user is-active charter-host-rattle && systemctl --user restart charter-collector
+```
+
+The same goes for `start` and `restart` of `charter-host-rattle` and of `charter-host` by hand: each stops the other host, with no look at what is due. `switch-host.sh` is for that. To stop both, stop them one after the other: in one command systemd refuses the second (`Transaction order is cyclic`), since each is ordered after the other. `charter-egress` and `charter-host-watch` stop nothing.
+
+**After a switch on a server with web names, look by hand**, since the script asks only whether the names are known and opens no page of a renter's. Take one home with a server on 8080 and one with published files, note
+what they answer before the switch, and compare after it: `curl -sS -o /dev/null -w '%{http_code} %{size_download}\n' https://h<home id>.<name>/`. A home that answers 502 now and did not before sends something that the Rattle host refuses:
+the list is in `rattle/README.md`, "Web names". And `ls /proc/$(systemctl --user show -p MainPID --value charter-host-rattle)/fd | wc -l` is far under 4096, its limit.
+
+**What is different while the Rattle host runs:**
+
+- **Web names are stricter**, and have limits that the TypeScript host has not: 256 connections, 64 requests for one home, and 8 KiB a second at least for a published file. `rattle/README.md`, "Web names", has all of them.
+  The log says `web names on 127.0.0.1:7402` at a start, and `the published files can't be read` of a lease once until they can be again.
+- **It pulls no images.** An image that is missing is a home or a job that can't be opened. **`docker image prune -a` deletes `charter-disk`**, since no container uses it for longer than a moment, and then no home can be opened, moved to another box
+  or removed. Never use it on a host. If it happened: `bash deploy/host/install-host.sh images`. The watch alerts on it.
+- **A home that was paid for and whose disk is missing is refused.** The TypeScript host made a new, empty disk there, so its renter lost the files for good, even if the disk was only out of sight. Now the log says `disk_missing`
+  and somebody has to look: "Home disks of the host in Rattle", above, has the steps in their order. The renter's paid time runs on meanwhile, so do it at once, and tell the renter.
+- `charter-host x402 claim` still collects by hand, and `systemctl --user stop charter-host-rattle` stops the host and its watch: the collector goes on. `systemctl --user start charter-host-rattle` starts all of them again.
+- A lock on a channel record that a killed program left holds a start up for about a minute. systemd tries again every 5 seconds and does not give up.
+
+### On a switched server
+
+`systemctl --user is-active charter-host-rattle` says `active` there. **Never `restart`, `start` or `enable` `charter-host` on it**, whatever an older part of this page or of another one says: that stops the Rattle host
+and its collector with no look at what is due, and leaves a server without its watch. `npm install -g` alone replaces the program of the collector and of `charter-host x402`, not that of the host.
+
+**A quiet moment** is one with no first tick waited for and no tick due within 5 minutes. A restart takes some seconds without an answer. This has to print 0 (with `CHARTER_DATA_DIR` in the place of the folder, if it is set):
+
+```sh
+jq '(now * 1000 + 300000) as $soon | [.[] | select(.state == "booting" or .state == "awaiting_first_tick" or (.state == "running" and (.paidThrough // 0) < $soon))] | length' ~/.local/share/charter/leases.json
+```
+
+**A setting.** Change `~/.config/charter/env`, look with the program first, and only then restart, as `charter`:
+
+```sh
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+cp -p ~/.config/charter/env ~/.config/charter/env.before
+nano ~/.config/charter/env
+(set -a; . ~/.config/charter/env; set +a; charter-host-rattle check)     # it names a setting that it does not take, and then it would not start
+systemctl --user restart charter-host-rattle                             # at a quiet moment
+switch-host.sh rattle                                                    # only looks. 0: all is well
+```
+
+The collector reads the same file, so after a change of `CHARTER_CLAIM_KEY_FILE`, `CHARTER_CLAIM_ADDRESS` or the data folder also `systemctl --user restart charter-collector`. A setting that only the TypeScript host knows can't stay in the file.
+
+**A new release**, from its checkout, as `charter`. First see what this server has of its own in the files that step 3 writes over. What is to stay goes into the file of the checkout before you go on, or it is lost:
+
+```sh
+diff ~/.config/charter/egress.Caddyfile deploy/egress/Caddyfile
+for it in host host-rattle collector egress host-watch; do diff ~/.config/systemd/user/charter-$it.service deploy/host/charter-$it.service; done
+```
+
+Then:
+
+```sh
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+# 1. Look with the new program at the settings, and at a copy of the records. Nothing is changed. Go on only if both are fine.
+(set -a; . ~/.config/charter/env; set +a
+ it=$(mktemp -d) && cp -a "$CHARTER_DATA_DIR"/{leases.json,homes.json,x402-channels} "$it"/
+ rattle/bin/charter-host check && rattle/bin/charter-host check "$it"; rm -rf "${it:?}")
+# 2. The program of the collector, and of the TypeScript host for a way back.
+npm ci && npm run build && npm install -g --prefix ~/.local .
+# 3. The host, the scripts, the way out and the units. Both programs that run go on as they are.
+cp -p ~/.local/bin/charter-host-rattle ~/.local/bin/charter-host-rattle.before
+install -m 755 rattle/bin/charter-host ~/.local/bin/charter-host-rattle
+install -m 755 deploy/host/switch-host.sh deploy/host/charter-host-watch.sh deploy/ops/charter-alert.sh ~/.local/bin/
+install -m 644 deploy/egress/Caddyfile ~/.config/charter/egress.Caddyfile
+install -m 644 deploy/host/charter-{host,host-rattle,collector,egress,host-watch}.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+bash deploy/host/install-host.sh images
+# 4. At a quiet moment. The watch is started again with the host.
+systemctl --user restart charter-host-rattle
+systemctl --user restart charter-collector        # not within a minute of the one on another server
+switch-host.sh rattle                             # only looks. 0: all is well
+```
+
+If the unit or the Caddyfile of the way out changed, `systemctl --user restart charter-egress` just before the host. If the new host is not well: `install -m 755 ~/.local/bin/charter-host-rattle.before ~/.local/bin/charter-host-rattle` and
+restart it again, or `switch-host.sh ts`.
+
+**To bring homes back from a new image** (docs/deploy-home-supervision.md), restart `charter-host-rattle` where it says `charter-host`.
+
+### The watch on the Rattle host
+
+`charter-host-watch.sh` looks every 15 seconds and alerts through `charter-alert.sh`, as `~/.config/charter/ops.env` says. Each line has its own key, so each is said once and recovers on its own.
+It names leases, homes and channels by 8 characters, since the whole id is the only key to a lease. So does the host's log: `journalctl --user -u charter-host-rattle | grep <the 8 characters>`. "Home disks of the host in Rattle", above, says how to find the whole id.
+
+| key | what it means | what to do |
+|---|---|---|
+| `host-rattle-up` | The host does not run, or does not answer | `journalctl --user -u charter-host-rattle -n 50`. If it is not understood in some minutes: `switch-host.sh ts --now` |
+| `host-rattle-restarts` | The host ended and systemd started it again, 3 times in 30 minutes. Between two crashes it may answer each time | As above. The log has the last words of each: `journalctl --user -u charter-host-rattle --since -1h` |
+| `host-rattle-collector` | The collector does not run. Ticks go on, and nothing is collected | `journalctl --user -u charter-collector -n 50`. Start it only where `charter-host-rattle` runs. There is a week before the door may take its deposit back |
+| `host-rattle-egress` | The way out does not run, so no tick with a deposit is taken | `journalctl --user -u charter-egress -n 50` |
+| `host-rattle-ticks` | A tick was refused for a reason of our own, in the last 10 minutes. The message has the line of the log | A home that is not up: the lines about its lease. Records that can't be written: is the disk full, and are the files `charter`'s? |
+| `host-rattle-homes` | A paid home is down and could not be brought back. It is tried again each minute, and its paid time runs on | The line says why. `disk_missing`: "Home disks of the host in Rattle", above, at once |
+| `host-rattle-locks` | A lock of a channel record was removed, so a program died while it had it | Nothing, if it comes once after a crash or a kill. Otherwise the log of both |
+| `host-rattle-log` | The log can't be read, so the last three are not known | `journalctl --user -u charter-host-rattle` as `charter` |
+| `host-rattle-vouchers` | A voucher was not collected for 26 hours, where the collector takes one after a day; or a channel record can't be read | `charter-host x402 status` with the env, then `charter-host x402 claim` |
+| `host-rattle-records` | `leases.json` or `homes.json` is over 2 MiB. While `leases.json` is over 8 MiB each open gets 503 `records_full`, and what is open goes on. The door's probe is an open too, so it fails and the door stops offering this host. Over 64 MiB nothing can be paid either. If a stranger fills it with opens, as many as the door lets through (30 an hour), 8 MiB are about 40 days, and 30 of them come after this alert | With the host stopped, take out the closed leases that were never paid, and only those: "To make `leases.json` smaller" in "Home disks of the host in Rattle", above |
+| `host-rattle-images` | `charter-disk` or an allowed image is gone, or Docker does not answer | `bash deploy/host/install-host.sh images` |
+
 ## The Rattle host
 
-`charter-rattle-hel1`, 2.30.148.119: 12 shared CPUs, 24 GB of memory, 40 GB of swap, 451 GB of disk, Ubuntu 24.04. Log in
+(The server with Rattle's compiler, which is another matter than the host program above.) `charter-rattle-hel1`, 2.30.148.119: 12 shared CPUs, 24 GB of memory, 40 GB of swap, 451 GB of disk, Ubuntu 24.04. Log in
 as root with `~/.ssh/charter_host`. **Listed since 2026-12-20 18:37Z at 0.30 USDC an hour** (0.301 to the renter with the door's fee). Host id
 `fe0ace0d617c679f204fe40292b385112f55deb12fc8cd48966ef3be8c3ea03a`, URL `https://2-30-148-119.sslip.io`, offer
 `rattle-1`, claim authorizer `0xDAB4C6302940FCfe31b0c6F0Ee19179a4c41B1F9`, paid to the same address as hel1. Its unit
@@ -1827,14 +2469,14 @@ know its images.
 1. Drew sets the price and says go. The Rattle branches are merged.
 2. The door, on the box. In `door.env`:
    `CHARTER_LARGE_HOSTS=fe0ace0d617c679f204fe40292b385112f55deb12fc8cd48966ef3be8c3ea03a`. Leave `CHARTER_HOST_DEPOSIT` unset
-   or at least 400000; `CHARTER_PROBE_CAPITAL_CAP` needs 500000 free, and the door's wallet that much USDC. Deploy with
-   `docker compose -f /opt/charter/deploy/door/docker-compose.yml up -d --build charter-door`, then check that hel1 is still
+   or at least 400000; `CHARTER_PROBE_CAPITAL_CAP` needs 500000 free, and the door's wallet that much USDC. Deploy it
+   as in "The pages in Rattle" ("The door alone", or "To update the website" if `charter-pages` is installed), then check that hel1 is still
    in `GET /v1/offers`.
 3. The server: put the merged commit in `/home/charter/src/charter`. As `charter`: `npm ci && npm run build && npm install -g
    --prefix ~/.local .`. As root: the image commands above, both checks included.
 4. In `/home/charter/.config/charter/env`: set `CHARTER_TICK_PRICE`, and `CHARTER_DOOR_URL=https://charterhome.dev`. Read it back
    with `set -a; . ~/.config/charter/env; set +a; charter-host offer --print`.
-5. As `charter`, with `XDG_RUNTIME_DIR=/run/user/$(id -u)`: `systemctl --user enable --now charter-host`. **This registers it.** The
+5. As `charter`, with `XDG_RUNTIME_DIR=/run/user/$(id -u)`: `systemctl --user enable --now charter-host`. **This registers it.** (Not once the Rattle host runs there: "On a switched server".) The
    door probes within 10 minutes and pays one hour at the price. `GET https://charterhome.dev/v1/hosts` must say `listed`. If
    it says `probing`, read the door's log for the reason.
 6. First paid check, from Drew's own test wallet: a Rattle job with a true claim (`proved`), the same crate with a false one
@@ -1849,7 +2491,7 @@ back when its next probe passes. Raising that limit raises it for every host, so
 
 1. Out of the offers at once: remove `CHARTER_LARGE_HOSTS` from `door.env` and recreate `charter-door`. Its price is then
    over the ordinary maximum, so nobody can open on it, while a lease that is running keeps its price and is still paid.
-2. When `leases.json` on the server has nothing running, as `charter`: `systemctl --user disable --now charter-host`, and set
+2. When `leases.json` on the server has nothing running, as `charter`: `systemctl --user disable --now charter-host` (if the Rattle host runs there, `charter-host-rattle`, and `systemctl --user stop charter-collector` once all is collected), and set
    `CHARTER_DOOR_URL` back to `https://door-not-set.invalid`.
 3. Stopping the host first is worse: the door shows its last offer for up to 10 minutes, and a renter's home cannot be paid for.
 4. Do not use `charter-door hosts drop` unless it is for good: a dropped host cannot register again under that URL.

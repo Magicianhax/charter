@@ -1,7 +1,9 @@
 import type { Response } from 'express';
 import { declareDiscoveryExtension } from '@x402/extensions/bazaar';
+import { declareBuilderCodeExtension } from '@x402/extensions/builder-code';
 import { paymentMiddleware } from '@x402/express';
 import type { Micro } from '../types.js';
+import { BUILDER_CODE } from '../x402/builder-code.js';
 import { MAX_TIMEOUT_SECONDS, buildSchemes, microToUsdc, type Gate, type Schemes, type TestHooks, type X402Config } from '../x402/seller.js';
 
 /** The tick's catalog tags, most important first: PayAI's catalog keeps only the first five (seen 2026-11-06). */
@@ -93,6 +95,8 @@ export function realGate(
   // Rent: exact first. A rent is one call, so a batch deposit (ten ticks at least) overpays a client that
   // only wanted the first hour, and CDP's Bazaar refuses a resource whose first option is not exact or upto.
   const rentAccepts = (p: Price) => (offerBatch ? [option('exact', p), option('batch-settlement', p)] : [option('exact', p)]);
+  // An x402 client echoes this with its payment and the facilitator writes it on the settlement. The renter signs nothing for it.
+  const attribution = { 'builder-code': declareBuilderCodeExtension(BUILDER_CODE) };
   const routes: Parameters<typeof paymentMiddleware>[0] = {
     'POST /v1/leases/:id/ticks': {
       accepts: accepts(),
@@ -102,14 +106,14 @@ export function realGate(
       tags: [...BAZAAR_TAGS],
       // The Bazaar declaration. A facilitator that keeps a catalog (PayAI does) lists the tick from a
       // payment whose client echoes this; the storefront's own payer does not, an @x402/fetch client does.
-      extensions: declareDiscoveryExtension({
+      extensions: { ...attribution, ...declareDiscoveryExtension({
         bodyType: 'json',
         input: { index: 0 },
         inputSchema: { properties: { index: { type: 'number', description: 'The tick index, from 0, in order.' } }, required: ['index'] },
         pathParams: { id: 'a'.repeat(32) },
         pathParamsSchema: { properties: { id: { type: 'string', description: 'The leaseId from POST /v1/leases.' } }, required: ['id'] },
         output: { example: { paidIntervals: 1, paidThrough: 1760000000000, duplicate: false } },
-      }),
+      }) },
     },
   };
   if (rentPriceOf) {
@@ -119,12 +123,12 @@ export function realGate(
       mimeType: 'application/json',
       serviceName: 'charter',
       tags: [...BAZAAR_TAGS],
-      extensions: declareDiscoveryExtension({
+      extensions: { ...attribution, ...declareDiscoveryExtension({
         bodyType: 'json',
         input: { python: { script: 'print(2 + 2)' } },
         inputSchema: RENT_INPUT_SCHEMA,
         output: { example: RENT_OUTPUT_EXAMPLE },
-      }),
+      }) },
     };
   }
   const mw = paymentMiddleware(routes, schemes.server);

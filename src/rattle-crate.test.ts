@@ -150,3 +150,32 @@ test('rattleView leaves the program out, leads with the verdict, and keeps both 
   assert.equal((v.run as { stdout: string }).stdout, 'hi\n');
   assert.equal(rattleView({ kind: 'python' }, 100), undefined);
 });
+
+test('rattleView caps host-sent axioms at maxText without cutting mid-axiom', () => {
+  const axioms = ['axiom one', 'axiom two', 'axiom three', 'axiom four'];
+  const v = rattleView({ ...RESULT, axioms }, 20)!;
+  assert.deepEqual(v.axioms, ['axiom one', 'axiom two', '[cut: 2 more axioms; 21 characters]']);
+  const huge = 'a'.repeat(500);
+  assert.deepEqual(rattleView({ ...RESULT, axioms: [huge] }, 100)!.axioms, ['[cut: 1 more axiom; 500 characters]']);
+  const blanks = Array.from({ length: 50 }, () => '');
+  const shown = rattleView({ ...RESULT, axioms: blanks }, 10)!.axioms as string[];
+  assert.equal(shown.length, 11);
+  assert.equal(shown[10], '[cut: 40 more axioms; 0 characters]');
+  assert.deepEqual(rattleView({ ...RESULT, axioms: ['a', 'b'] }, 10)!.axioms, ['a', 'b']);
+  assert.equal(rattleView({ ...RESULT, axioms: null }, 10)!.axioms, null);
+});
+
+test('rattleView caps host-sent run.signal and run.error in both run and ended', () => {
+  const longSignal = `SIG_${'X'.repeat(500)}_END`;
+  const vSig = rattleView({ ...RESULT, run: { ...RESULT.run, exitCode: null, signal: longSignal } }, 100)!;
+  const cutSignal = (vSig.run as { signal: string }).signal;
+  assert.match(cutSignal, /^SIG_/);
+  assert.match(cutSignal, /_END$/);
+  assert.match(cutSignal, /\[cut: \d+ characters\]/);
+  assert.equal(vSig.ended, `the program was stopped by ${cutSignal}`);
+  const longErr = `exec_${'E'.repeat(500)}_fail`;
+  const vErr = rattleView({ ...RESULT, run: { error: longErr } }, 100)!;
+  const cutErr = (vErr.run as { error: string }).error;
+  assert.match(cutErr, /\[cut: \d+ characters\]/);
+  assert.equal(vErr.ended, `the program could not be started: ${cutErr}`);
+});

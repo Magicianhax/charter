@@ -30,13 +30,15 @@ export interface AllowEntry {
   nextTryAt?: number;
   /**
    * A tick sent whose answer has not come: counted once the host's paidIntervals passes `index`. `at` is when
-   * it was sent: a record the lease cannot be read for, older than an hour or with an end pending, is
-   * dropped and booked as spent (the person bears at most that one tick, never the pool).
+   * it was sent. While the lease reads as not counted and the tick may still land (IN_FLIGHT_LAND_MS) the record is
+   * kept and nothing more is sent; after that it is dropped with nothing booked. A record the lease cannot be read
+   * for, older than an hour or with an end pending, is dropped and booked as spent (the person bears at most that
+   * one tick, never the pool). A missing or implausible `at` is stamped with the time it is first seen.
    */
   tickInFlight?: { leaseId: string; index: number; micro: string; at?: number };
   /**
    * A re-open sent whose answer has not come: counted when the door's newest lease for the home is no longer
-   * `prevLeaseId` and that lease has a paid interval.
+   * `prevLeaseId` and that lease has a paid interval. Kept, dropped and stamped as a tick's is.
    */
   openInFlight?: { offerId: string; prevLeaseId: string; micro: string; at: number };
   /**

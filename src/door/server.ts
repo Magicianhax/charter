@@ -11,12 +11,14 @@ import { ALLOWED_MOVES as ALLOWANCE_MOVES, KEEP_HOME_FROM_HOURS, BadMove as Allo
 import { mountMcp } from './mcp.js';
 import { claimPeriod, isRecurring, nextPeriodOpensAt, proofReused, publicRecurring, RECURRING_BOUNTIES, recurringChecks, recurringRefusal, type RecurringId } from './recurring.js';
 import { BOUNTY_DAYS, bountyById, doorChecks, ownerClaim, PENDING_CAP, publicBounty, validateClaim, BOUNTIES, type BountyClaim, type BountyStore } from './bounties.js';
+import { cleanAccess } from '../access.js';
 import { ALLOWED_MOVES, BadMove, ownerView, publicView, readFundPublic, validatePitch, type Grant, type GrantState, type GrantStore } from './grants.js';
 import type { JobSpec, Lease, Micro, Offer } from '../types.js';
 import { DeadlinePassedError, SendTimeoutError } from '../errors.js';
 import { socialView, type SocialOptin } from './optin-codes.js';
 import { offerOfSnapshot, snapshotOffer, type DoorLedger, type LeaseOutcome, type LossKind } from './ledger.js';
-import { CapitalCapError, DepositPendingError, DepositTimeoutError, MAX_OUTPUT_PARTS, NotCheckedError } from './host-http.js';
+import type { LateAnswer, LateQuestion } from './late-settle.js';
+import { CapitalCapError, DepositPendingError, DepositTimeoutError, MAX_OUTPUT_PARTS, NotCheckedError, TickAlreadyPaidError } from './host-http.js';
 import type { FloorCore, TimeoutCore } from './core-shadow.js';
 import { askAbout, floorFields, floorOf, floorQuestion, floorVerdict, paidTimeShown, showsAsleep, shownLease, type FloorQuestion } from './floor-rule.js';
 import { readAsleep } from './sleep-record.js';
@@ -25,11 +27,12 @@ import { publicRecord, rankOffers, type HostRecord, type HostRegistry } from './
 import { hostRoutes } from './hosts-routes.js';
 import { slidingLimit } from './limit.js';
 import { buildReceipt, declaredBody, leaseRefOf, signReceipt, type ReceiptSigner, type SignedReceipt } from './receipts.js';
+import { errorReason } from './redact.js';
 import { safeFetch } from './safe-fetch.js';
 import { mountSleep } from './sleep-routes.js';
 import { CAMPAIGN_PATH, CAMPAIGN_TARGET } from './campaign.js';
 import { logRequests, type RequestSink } from './reqlog.js';
-import { MAX_TIMEOUT_SECONDS, MIN_WINDOW_SECONDS, SETTLE_MARGIN_SECONDS, isPayerFault, microToUsdc, paymentIdOf, settleReasonOf, settleTxOf, type Gate, type PaymentId, type Schemes, type TestHooks, type X402Config } from '../x402/seller.js';
+import { MAX_TIMEOUT_SECONDS, MIN_WINDOW_SECONDS, SETTLE_MARGIN_SECONDS, isPayerFault, microToUsdc, paymentIdOf, settleReasonOf, settleTxOf, type ExactPaymentId, type Gate, type PaymentId, type Schemes, type TestHooks, type X402Config } from '../x402/seller.js';
 import { asleep, SLEEP_HOURS_PER_PAID_HOUR } from '../sleep.js';
 import { MAX_INTERVAL_SECONDS } from '../offer.js';
 import { realGate, stubGate } from './x402.js';
@@ -78,6 +81,12 @@ export interface DoorDeps {
    * chain). Its vouchers are refused: the payer could take the balance back after the withdraw delay. Default: from `schemes`.
    */
   withdrawing?: (channelId: string) => Promise<boolean>;
+  /**
+   * Asked when an `exact` payment's settlement failed for a reason that is not the payer's: did it go through all the
+   * same (late-settle.ts)? Until it answers, neither the hour nor a loss is booked, its amount counts toward the day's
+   * cap, and the lease takes no tick. Left out, and for a channel's payment: the hour is booked as a loss at once.
+   */
+  lateSettle?: (q: LateQuestion) => Promise<LateAnswer>;
   /** Epoch ms. */
   now?: () => number;
   /** The door's data directory: output parts are kept under `output/` here. */
@@ -275,20 +284,22 @@ function asPart(v: unknown, part: number): OutputPart | undefined {
 }
 
 /**
- * The tick fields a renter is shown, from a host's tick answer: only the three the host owns, each only when it
- * is the type TickResult promises. A host is an untrusted operator and its answer is unvalidated JSON, so it
- * must not carry a leaseId or state of its own into the door's rent answer, where spreading it after the door's
- * fields once let a host call a paid, running lease a different, closed one. A field of the wrong type is left
- * out rather than shown as sent; a non-boolean `duplicate` is no duplicate.
+ * What a host's 200 to tick `index` says, only the three fields the host owns. A host is an untrusted operator and
+ * its answer is unvalidated JSON, so it must not carry a leaseId or state of its own into the door's rent answer,
+ * where spreading it after the door's fields once let a host call a paid, running lease a different, closed one.
+ * An answer that does not say the tick was counted (an empty body, a page, a count without it) is a host that failed
+ * the tick: HostError(502, 'bad_host_answer'), and the renter does not pay for it. A `paidThrough` that is no time is
+ * only left out: the door knows what the tick bought.
  */
-function tickAnswer(t: TickResult): { paidIntervals?: number; paidThrough?: number; duplicate: boolean } {
-  const raw = t as { paidIntervals?: unknown; paidThrough?: unknown; duplicate?: unknown } | null;
-  if (!raw || typeof raw !== 'object') return { duplicate: false };
+function tickAnswer(t: TickResult, index: number): { paidIntervals?: number; paidThrough?: number; duplicate: boolean } {
+  const raw = (typeof t === 'object' && t !== null ? t : {}) as { paidIntervals?: unknown; paidThrough?: unknown; duplicate?: unknown };
   const count = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+  const duplicate = raw.duplicate === true;
+  if (!duplicate && (raw.duplicate !== false || !count(raw.paidIntervals) || raw.paidIntervals <= index)) throw new HostError(502, 'bad_host_answer');
   return {
     ...(count(raw.paidIntervals) ? { paidIntervals: raw.paidIntervals } : {}),
     ...(count(raw.paidThrough) ? { paidThrough: raw.paidThrough } : {}),
-    duplicate: raw.duplicate === true,
+    duplicate,
   };
 }
 
@@ -366,7 +377,9 @@ export function doorApp(deps: DoorDeps): express.Express {
     o.openPrice <= MAX_OPEN_PRICE &&
     o.statusPrice <= MAX_STATUS_PRICE &&
     o.tickPrice <= maxTickOf(o.hostId);
-  const overCap = (): boolean => ledger.unpaidToday(now()) >= DAILY_UNPAID_CAP;
+  /** What the hosts were paid for the hours in `undecided`, micro-USDC: spent, and not yet booked as an hour or a loss. */
+  let undecidedMicro: Micro = 0n;
+  const overCap = (): boolean => ledger.unpaidToday(now()) + undecidedMicro >= DAILY_UNPAID_CAP;
   /** Offers a renter can open a job on now: trusted, unexpired, carrying a job image, of a listed host. */
   const rentable = (list: Offer[]): Offer[] =>
     list.filter((o) => trusted(o) && o.expiresAt > now() && o.images.some((i) => JOB_IMAGES.includes(i)) && listed(o.hostId));
@@ -521,6 +534,8 @@ export function doorApp(deps: DoorDeps): express.Express {
   const partInflight = new Map<string, Promise<OutputPart>>();
   /** Leases with a tick in flight: one at a time. */
   const ticking = new Set<string>();
+  /** Leases whose last payment `lateSettle` is still looking for: no tick until it is known. */
+  const undecided = new Set<string>();
   /** The keep-home link last handed to each grant's owner, so repeat reads return the same link
    *  instead of appending a fresh waiting allowance to the store on every read. */
   const keepHomeLinks = new Map<string, { allowanceId: string; ownerToken: string }>();
@@ -1045,8 +1060,12 @@ export function doorApp(deps: DoorDeps): express.Express {
   const tickGuard: express.RequestHandler = async (req, res, next) => {
     if (!allowTick(req.ip ?? 'unknown')) return void res.status(429).json({ error: 'rate_limited' });
     // A tick costs the door a status read no renter pays for, and may cost it a loss.
-    if (overCap()) return void res.status(503).json({ error: 'capacity' });
     const id = req.params.id as string;
+    if (overCap()) {
+      // The next tick of a lease whose own payment is undecided is not turned away for the cap: that payment may clear in a moment.
+      const pending = undecided.has(id) && (req.body as { index?: unknown } | undefined)?.index === ledger.get(id)?.nextIndex;
+      return void res.status(503).json({ error: pending ? 'retry_later' : 'capacity' });
+    }
     const rec = LEASE_ID.test(id) ? ledger.get(id) : undefined;
     if (!rec) return void res.status(404).json({ error: 'not_found' });
     const index = (req.body as { index?: unknown } | undefined)?.index;
@@ -1061,6 +1080,7 @@ export function doorApp(deps: DoorDeps): express.Express {
     if (seen === 'closed') return void res.status(409).json({ error: 'not_running' });
     if (index !== rec.nextIndex) return void res.status(409).json({ error: 'out_of_order', expected: rec.nextIndex });
     if (ticking.has(id)) return void res.status(409).json({ error: 'busy' });
+    if (undecided.has(id)) return void res.status(503).json({ error: 'retry_later' });
     const payment = admitPayment(req, res);
     if (payment === undefined) return;
     ticking.add(id);
@@ -1119,6 +1139,70 @@ export function doorApp(deps: DoorDeps): express.Express {
     return payment;
   };
 
+  /** An hour the host was paid for. */
+  type HostPaid = { leaseId: string; price: Micro };
+
+  /** Books an hour whose payment settled. `tx` is its transaction, when it is one of its own. */
+  const bookHour = (paid: HostPaid, payer: string | undefined, tx: string | undefined): void => {
+    // Referral code only reads what was booked: whatever it throws, the hour is booked as before. The scan
+    // for the home's first paid hour matters only when this hour could bind it: a named referral, an unbound home.
+    let first = false;
+    try {
+      const rec = deps.referrals ? ledger.get(paid.leaseId) : undefined;
+      const homeId = rec?.homeId;
+      first = homeId !== undefined && rec?.referral !== undefined && deps.referrals!.store.homeReferrer(homeId) === undefined && !ledger.homeHasPaidHour(homeId);
+    } catch (e) {
+      referralFailed(e);
+    }
+    ledger.renterTick(paid.leaseId, payer);
+    try {
+      deps.residents?.store.countTick(paid.leaseId, payer);
+    } catch (e) {
+      console.error('resident tick count failed', e);
+    }
+    try {
+      accrueReferral(paid.leaseId, payer, first);
+    } catch (e) {
+      referralFailed(e);
+    }
+    // An exact hour is one transaction on Base: keep its hash. A batch voucher settles later, in a batch.
+    if (tx) ledger.tickTx(paid.leaseId, tx, now());
+  };
+
+  /** Books an hour the host has and the renter's payment never settled, and stops the lease. */
+  const bookUnsettled = (paid: HostPaid, payer: string | undefined, kind: LossKind): void => {
+    ledger.loss(paid.leaseId, paid.price, kind, now(), payer);
+    ledger.stop(paid.leaseId);
+  };
+
+  /** Asks whether a payment went through although its settlement failed, then books the hour or the loss. Never rejects. */
+  const decideLate = async (paid: HostPaid, payer: string | undefined, payment: ExactPaymentId, ask: NonNullable<DoorDeps['lateSettle']>): Promise<void> => {
+    // The lease id reads the lease, so a log names it by its reference.
+    const what = `${paid.price} micro-USDC, lease ref ${leaseRefOf(paid.leaseId)}`;
+    undecided.add(paid.leaseId);
+    undecidedMicro += paid.price;
+    try {
+      console.log(`charter-door: looking for a payment whose settlement failed: ${what}`);
+      let answer: LateAnswer;
+      try {
+        answer = await ask({ payment });
+      } catch (e) {
+        answer = { went: 'unknown', why: errorReason(e) };
+      }
+      if (answer.went === 'paid') return bookHour(paid, payer, answer.tx);
+      if (answer.went === 'unknown') console.error(`charter-door payment undecided, booked as a loss: ${what}${answer.why ? `: ${answer.why}` : ''}`);
+      bookUnsettled(paid, payer, 'settle_failed_transient');
+    } catch (e) {
+      // What was booked may be only half written: booking the other outcome too would count the hour twice.
+      console.error(`charter-door payment undecided, its booking failed: ${what}: ${errorReason(e)}`);
+    } finally {
+      // With no await since the booking, so no request sees the amount in both sums or in neither. When the booking threw,
+      // the amount is dropped here all the same: it stays in no sum but what the ledger had already counted.
+      undecided.delete(paid.leaseId);
+      undecidedMicro -= paid.price;
+    }
+  };
+
   /** Runs the payment gate, then books the outcome once the response is final. `release` frees what the guard held. */
   const booked = (release: (req: express.Request, res: express.Response) => void): express.RequestHandler => async (req, res, next) => {
     let failure: unknown;
@@ -1130,40 +1214,20 @@ export function doorApp(deps: DoorDeps): express.Express {
       release(req, res);
       if (res.locals.paymentKey) claimed.delete(res.locals.paymentKey as string);
     }
-    const paid = res.locals.hostPaid as { leaseId: string; price: Micro } | undefined;
+    const paid = res.locals.hostPaid as HostPaid | undefined;
     if (paid) {
+      const payer = res.locals.payer as string | undefined;
+      const payment = paymentIdOf(req);
       if (!failure && res.statusCode >= 200 && res.statusCode < 300) {
-        const payer = res.locals.payer as string | undefined;
-        // Referral code only reads what was booked: whatever it throws, the hour is booked as before. The scan
-        // for the home's first paid hour matters only when this hour could bind it: a named referral, an unbound home.
-        let first = false;
-        try {
-          const rec = deps.referrals ? ledger.get(paid.leaseId) : undefined;
-          const homeId = rec?.homeId;
-          first = homeId !== undefined && rec?.referral !== undefined && deps.referrals!.store.homeReferrer(homeId) === undefined && !ledger.homeHasPaidHour(homeId);
-        } catch (e) {
-          referralFailed(e);
-        }
-        ledger.renterTick(paid.leaseId, payer);
-        try {
-          deps.residents?.store.countTick(paid.leaseId, payer);
-        } catch (e) {
-          console.error('resident tick count failed', e);
-        }
-        try {
-          accrueReferral(paid.leaseId, payer, first);
-        } catch (e) {
-          referralFailed(e);
-        }
-        // An exact hour is one transaction on Base: keep its hash. A batch voucher settles later, in a batch.
-        const id = paymentIdOf(req);
-        const tx = settleTxOf(res);
-        if (typeof id === 'object' && id.kind === 'exact' && tx) ledger.tickTx(paid.leaseId, tx, now());
-      } else {
+        bookHour(paid, payer, typeof payment === 'object' && payment.kind === 'exact' ? settleTxOf(res) : undefined);
+      } else if (!failure && isPayerFault(settleReasonOf(res))) {
         // The host has its tick and the renter's payment never settled. Only the payer's own fault counts against them.
-        const kind: LossKind = !failure && isPayerFault(settleReasonOf(res)) ? 'settle_failed' : 'settle_failed_transient';
-        ledger.loss(paid.leaseId, paid.price, kind, now(), res.locals.payer as string | undefined);
-        ledger.stop(paid.leaseId);
+        bookUnsettled(paid, payer, 'settle_failed');
+      } else if (deps.lateSettle && typeof payment === 'object' && payment.kind === 'exact') {
+        // Not awaited: the renter has its answer. The lease is held from here, with no await since `release`.
+        void decideLate(paid, payer, payment, deps.lateSettle);
+      } else {
+        bookUnsettled(paid, payer, 'settle_failed_transient');
       }
     }
     if (failure) throw failure;
@@ -1226,7 +1290,7 @@ export function doorApp(deps: DoorDeps): express.Express {
     const before = api.spent();
     try {
       // Shaped before anything reads it: the duplicate check and both answers see only the validated fields.
-      const t = tickAnswer(await api.tick(id, index, deadline === undefined ? {} : { deadline }));
+      const t = tickAnswer(await api.tick(id, index, deadline === undefined ? {} : { deadline }), index);
       if (t.duplicate) {
         // The host already counted this index: it was paid for nothing, and the renter is not charged.
         const lost = api.spent() - before;
@@ -1235,6 +1299,7 @@ export function doorApp(deps: DoorDeps): express.Express {
           outcome(id, 'host_failed');
         }
         ledger.stop(id);
+        api.booked?.(id, index);
         return void res.status(409).json({ error: 'duplicate', ...extra });
       }
       const unpaidRec = ledger.get(id)!;
@@ -1244,6 +1309,7 @@ export function doorApp(deps: DoorDeps): express.Express {
       const resting = last !== undefined && showsAsleep(last, counted, at);
       const paidThrough = paidTimeShown(counted, t.paidThrough, at, resting);
       ledger.hostTick(id, now(), paidThrough);
+      api.booked?.(id, index);
       // A home's disk is on the host its first paid tick reached: renewals and re-opens go there.
       const rec = ledger.get(id)!;
       // The money has moved, so the renter is answered whatever charter-core says; the next read of the lease waits for its yes.
@@ -1264,7 +1330,7 @@ export function doorApp(deps: DoorDeps): express.Express {
       if (!over && !(e instanceof DepositTimeoutError)) outcome(id, 'host_failed');
       // A host that answered, even with an error, took the door's money. It will not be paid again.
       // A send that timed out may have been paid, though nothing was counted.
-      const lost = e instanceof SendTimeoutError ? offer.tickPrice : api.spent() - before;
+      const lost = e instanceof SendTimeoutError ? (e.cost ?? offer.tickPrice) : api.spent() - before;
       if (lost > 0n) {
         // A host's first deposit timeout in a UTC day is the door's own wait: door spend, credited back if the
         // deposit lapses unlanded, while all hosts' such spend that day stays within its sub-cap. A second one that
@@ -1277,7 +1343,12 @@ export function doorApp(deps: DoorDeps): express.Express {
           else hostRefused(id, lost, payer);
         }
         ledger.stop(id);
+      } else if (e instanceof SendTimeoutError || (e as Error).cause instanceof TickAlreadyPaidError) {
+        // The tick has had its price, and that is booked already: it is not paid again.
+        ledger.stop(id);
       }
+      // After the ledger, never before it: a cost that is not in there yet is asked for again.
+      api.booked?.(id, index);
       if (over) return void res.status(409).json({ error: (e as HostError).error, ...extra });
       res.status(502).json({ error: hostMessage(e), ...extra });
     }
@@ -1497,12 +1568,17 @@ export function doorApp(deps: DoorDeps): express.Express {
     if (!id) return;
     try {
       const said = await hostLease(id);
-      const lease = shown(id, said);
+      const read = shown(id, said);
       const rec = ledger.get(id);
       const asked = rec && floorQuestion(said, rec, now());
       if (!(await timeChecked(id, asked))) return void res.status(503).json({ error: 'retry_later' });
       const offer = rec && offerOfSnapshot(rec.offer);
       const by = paidBy(id);
+      // The host sent the access and this read hands it to whoever holds the lease id, so only a way
+      // in that checks out is repeated (src/access.ts, as the door's MCP tool does); a refused one is
+      // dropped, never forwarded.
+      const access = cleanAccess(read.access);
+      const lease = { ...read, ...(access === undefined ? {} : { access }) };
       res.json({
         lease,
         stopped: rec?.stopped ?? false,

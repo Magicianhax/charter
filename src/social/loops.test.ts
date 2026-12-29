@@ -574,6 +574,58 @@ test('the Gemini cap reached during a mention keeps the cursor before it', async
   await mentionTick(t.deps);
   assert.equal(t.x.posts.length, 0);
   assert.equal(t.state.get().mentionSinceId, '100');
+  assert.equal(t.state.get().attempts['reply:200'], 1);
+  assert.ok(!t.tg.sent.some((m) => m.startsWith('reply dropped')));
+  assert.equal(t.state.get().log.filter((r) => r.kind === 'skip').length, 0);
+});
+
+test('a mention that hits the Gemini cap MAX_ATTEMPTS times gives up and advances the cursor so later mentions proceed', async () => {
+  let store: StateStore | undefined;
+  const capped = cappedModel(() => store!, cfg.geminiCallsCapDay);
+  let failClassify = true;
+  const model: Model = {
+    async json<T>(m: string, prompt: string, system?: string): Promise<T> {
+      if (failClassify && prompt.startsWith('Label the mention')) throw new Error('gemini 503');
+      return capped.json<T>(m, prompt, system);
+    },
+  };
+  const t = setup({ model });
+  store = t.state;
+  initMentions(t);
+
+  // Keep each mention's createdAt immutable across reads, as X returns the original creation time.
+  const t0 = Date.UTC(2026, 10, 24, 23, 30);
+  const m200 = mention('200', { createdAt: t0 - 60_000 });
+  const m300 = mention('300', { createdAt: t0 - 30_000 });
+  t.x.setMentions({ mentions: [m200, m300], newestId: '300' });
+
+  // 23:30 and 23:40 UTC: two transient classifier failures spend attempts 1 and 2; cursor stays at 100.
+  for (const offsetMin of [0, 10]) {
+    t.clock.now = t0 + offsetMin * 60_000;
+    t.beat();
+    await mentionTick(t.deps);
+  }
+  assert.equal(t.state.get().attempts['reply:200'], 2);
+  assert.equal(t.state.get().mentionSinceId, '100');
+  assert.equal(t.tg.sent.filter((m) => m.startsWith('reply dropped')).length, 0);
+
+  // 23:50 UTC: classifier recovers with 1 call left; writer hits the Gemini cap on attempt 3 -> gives up and advances cursor to 200.
+  failClassify = false;
+  t.clock.now = t0 + 20 * 60_000;
+  t.beat();
+  t.state.update((s) => void (s.geminiCallsToday = cfg.geminiCallsCapDay - 1));
+  await mentionTick(t.deps);
+  assert.equal(t.state.get().attempts['reply:200'], 3);
+  assert.equal(t.state.get().mentionSinceId, '200', 'cursor moves past 200 after MAX_ATTEMPTS even while gemini cap is active');
+  assert.equal(t.tg.sent.filter((m) => m.startsWith('reply dropped: gave up after 3 attempts')).length, 1);
+
+  // 00:00 UTC (next UTC day, same immutable m300): budget resets and 300 proceeds without being blocked by 200.
+  t.clock.now = Date.UTC(2026, 10, 25, 0, 0);
+  t.beat();
+  t.x.setMentions({ mentions: [m300], newestId: '300' });
+  await mentionTick(t.deps);
+  assert.deepEqual(t.x.posts, [{ text: REPLY, replyTo: '300' }]);
+  assert.equal(t.state.get().mentionSinceId, '300');
 });
 
 test('outsideHoursPaid counts whole hours from each lease interval', () => {
@@ -949,4 +1001,36 @@ test('yesterdayFacts counts only outside leases opened on the UTC day before, by
     { id: 'yesterday:kinds', text: "Of yesterday's leases: 2 Python jobs, 1 home." },
   ]);
   assert.deepEqual(yesterdayFacts({ ...src, leases: [] }, new Set(), now), []);
+});
+test('the daily post is about the open bounties on their line, and passes over it when none is open or the door is silent', async () => {
+  const bounty = (status: string) => ({ closesAt: Date.UTC(2027, 0, 14), list: [{ id: 'x', title: 'Do X', pay: '4.00', summary: 'S.', checks: 'C.', status, slotsLeft: 1 }] });
+  const cases: [LoopDeps['bounties'], string, number][] = [
+    [async () => bounty('open'), 'facts.md:1', 1],
+    [async () => bounty('taken'), 'facts.md:2', 2],
+    [async () => { throw new Error('door down'); }, 'facts.md:2', 2],
+  ];
+  for (const [bounties, id, topic] of cases) {
+    const model = dailyModel(['I rent machines by the hour.']);
+    const t = setup({ model, files: () => ({ ...files(), factsMd: '{{bounties}}\nRent is by the hour.' }) });
+    t.deps.bounties = bounties;
+    t.clock.now = Date.UTC(2026, 11, 28, DAILY_HOUR);
+    t.beat();
+    await dailyTick(t.deps);
+    const draft = model.prompts.find((p) => p.startsWith('Draft three'))!;
+    assert.ok(draft.includes(`the fact with id "${id}"`));
+    assert.equal(draft.includes('{{'), false);
+    assert.equal(t.state.get().daily.topic, topic);
+  }
+});
+
+test('with no bounty line in facts.md the door is not asked for bounties', async () => {
+  const model = dailyModel(['I rent machines by the hour.']);
+  const t = setup({ model, files: withFacts });
+  let asked = 0;
+  t.deps.bounties = () => { asked++; return new Promise(() => undefined); };
+  t.clock.now = Date.UTC(2026, 11, 28, DAILY_HOUR);
+  t.beat();
+  await dailyTick(t.deps);
+  assert.equal(asked, 0);
+  assert.equal(t.x.posts.length, 1);
 });

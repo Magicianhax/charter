@@ -584,7 +584,8 @@ test('512 stalled clients: the 513th gets 503, and once they are gone a request 
   const started = performance.now();
   assert.equal(await isAnswered(server.port), false);
   assert.ok(performance.now() - started < SLACK);
-  assert.ok(measure(server.pid).threads <= 1 + 512 + 64 + 8);
+  // At most 64 tell others that there is no place. One that is done gives up its own a moment before it ends, so as many again may be on their way out: far from one for each of the 200.
+  assert.ok(measure(server.pid).threads <= 1 + 512 + 64 + 64);
   for (const client of [...stalled, ...staying]) client.socket.destroy();
   assert.ok(await isAnsweredWithin(server.port, SLACK));
   for (const until = performance.now() + SLACK; measure(server.pid).threads > 1 && performance.now() < until;) await sleep(50);

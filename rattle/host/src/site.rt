@@ -1,0 +1,480 @@
+//! What a home publishes: the files in the archive that Docker makes of its folder `charter-public`, and the answers to requests for
+//! them: `parseSite` and `serveSite` of src/host/site.ts.
+//!
+//! **A renter is root in its home, so every byte of the archive is a stranger's.** Only regular files count: a link is not followed, and
+//! nor is a device or a pipe. Only names below the folder's own do, and none that is hidden or goes up. Nothing is written to the
+//! host's disk. A name is only ever compared with one that a request gives, and never opened.
+//!
+//! No contract speaks of it. That it does not panic is proved, and that it gives what the TypeScript host gives is tested, also on damaged archives.
+
+use crate::base::json::{hex_digit, nibble};
+use crate::base::sha256::sha256;
+
+/// The folder in the home of the user `tenant`.
+pub const FOLDER: &str = "/home/tenant/charter-public";
+const TOP: &str = "charter-public";
+
+/// The most that all its regular files may hold together, and how many there may be: src/publish.ts.
+const MOST_BYTES: usize = 20971520;
+const MOST_FILES: usize = 1000;
+/// The longest archive: room for its own headers beside the files.
+pub const LONGEST: usize = 25165824;
+
+/// The longest name in an archive, in bytes. Linux opens no path that is longer.
+const LONGEST_NAME: usize = 4096;
+
+const BLOCK: usize = 512;
+
+/// The most bytes that the list of files takes: 1024 places of 56 bytes, and some more.
+pub const LIST: usize = 65536;
+
+/// Some bytes of the archive: where they are, and how many.
+#[derive(Clone, Copy)]
+struct Span {
+    at: usize,
+    len: usize,
+}
+
+impl Span {
+    fn of<'a>(&self, tar: &'a [u8]) -> &'a [u8] {
+        part(tar, self.at, self.len)
+    }
+}
+
+/// A regular file that is served. Its name stays in the archive too: written anew it could take three times the room, for bytes that are no UTF-8.
+#[derive(Clone, Copy)]
+struct File {
+    /// What comes before a `/` and the name, or nothing, and the name.
+    prefix: Span,
+    name: Span,
+    data: Span,
+    /// `mark_of` its path in the folder.
+    mark: u64,
+}
+
+impl File {
+    /// Its path in the archive.
+    fn path(&self, tar: &[u8]) -> String {
+        let mut path = String::new();
+        if self.prefix.len > 0 {
+            path.push_str(&String::from_utf8_lossy(self.prefix.of(tar)));
+            path.push('/');
+        }
+        path.push_str(&String::from_utf8_lossy(self.name.of(tar)));
+        path
+    }
+}
+
+/// The files that are served, in the order of the archive.
+#[derive(Drop)]
+pub struct Site {
+    files: Vec<File>,
+}
+
+/// Why an archive gives no files.
+#[derive(Clone, Copy)]
+pub enum SiteBad {
+    /// The files are over the limits.
+    TooBig,
+    /// It is cut short, or damaged.
+    Broken,
+}
+
+/// What there is to answer from.
+#[derive(Clone, Copy)]
+pub enum Published<'a> {
+    /// The archive, and what `read` gave of it.
+    Files(&'a [u8], &'a Site),
+    Nothing,
+    TooBig,
+}
+
+/// An answer, without its length.
+#[derive(Drop)]
+pub struct Given<'a> {
+    pub status: u16,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Body<'a>,
+}
+
+#[derive(Drop)]
+pub enum Body<'a> {
+    Note(String),
+    File(&'a [u8]),
+}
+
+impl<'a> Body<'a> {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Body::Note(text) => text.as_str().as_bytes(),
+            Body::File(bytes) => *bytes,
+        }
+    }
+}
+
+// ---- The archive
+
+/// The files in an archive, each as a place in it. A size is held against the bytes that are there, so one that is only said takes no memory.
+pub fn read(tar: &[u8]) -> Result<Site, SiteBad> {
+    let mut files: Vec<File> = Vec::new();
+    let (mut total, mut count): (usize, usize) = (0, 0);
+    let mut long_name: Option<Span> = None;
+    let mut rest = tar;
+    loop {
+        let Some((head, after)) = rest.split_at_checked(BLOCK) else { return Err(SiteBad::Broken); };
+        if is_zero(head) {
+            return Ok(Site { files });
+        }
+        let Some(size) = octal(until_zero(part(head, 124, 12))) else { return Err(SiteBad::Broken); };
+        let at = tar.len().saturating_sub(after.len());
+        let Some((data, after)) = after.split_at_checked(size) else { return Err(SiteBad::Broken); };
+        // To the end of its last block. If less is left there is no next head either.
+        let padding = (BLOCK - size % BLOCK) % BLOCK;
+        rest = match after.split_at_checked(padding) {
+            Some((_, rest)) => rest,
+            None => &[],
+        };
+        let kind = part(head, 156, 1);
+        if kind == b"x" {
+            // A pax header, for the entry after it.
+            if let Some(name) = pax_path(data)? {
+                long_name = Some(Span { at: at.saturating_add(name.at), len: name.len });
+            }
+            continue;
+        }
+        let of_head = at.saturating_sub(BLOCK);
+        let (prefix, name) = match std::mem::replace(&mut long_name, None) {
+            Some(name) => (Span { at: 0, len: 0 }, name),
+            None => (
+                Span { at: of_head.saturating_add(345), len: until_zero(part(head, 345, 155)).len() },
+                Span { at: of_head, len: until_zero(part(head, 0, 100)).len() },
+            ),
+        };
+        // 0 is what old programs write for a regular file.
+        if kind != b"0" && kind != b"\0" {
+            continue;
+        }
+        total = total.saturating_add(size);
+        count = count.saturating_add(1);
+        if count > MOST_FILES || total > MOST_BYTES {
+            return Err(SiteBad::TooBig);
+        }
+        let mut file = File { prefix, name, data: Span { at, len: size }, mark: 0 };
+        if let Some(path) = below_top(file.path(tar).as_str()) {
+            file.mark = mark_of(path);
+            files.push(file);
+        }
+    }
+}
+
+/// `count` bytes from `from`, or none if there are not so many.
+fn part(bytes: &[u8], from: usize, count: usize) -> &[u8] {
+    let Some((_, rest)) = bytes.split_at_checked(from) else { return &[]; };
+    match rest.split_at_checked(count) {
+        Some((it, _)) => it,
+        None => &[],
+    }
+}
+
+fn is_zero(bytes: &[u8]) -> bool {
+    for &byte in bytes {
+        if byte != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn until_zero(bytes: &[u8]) -> &[u8] {
+    let mut count: usize = 0;
+    for &byte in bytes {
+        if byte == 0 {
+            break;
+        }
+        count = count.saturating_add(1);
+    }
+    part(bytes, 0, count)
+}
+
+/// Octal digits, with ASCII space around them or not. At most 12, so the number is under 2^36.
+fn octal(text: &[u8]) -> Option<usize> {
+    let mut n: usize = 0;
+    let (mut has_digit, mut is_over) = (false, false);
+    for &byte in text {
+        if matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+            is_over = has_digit;
+        } else if byte >= b'0' && byte <= b'7' && !is_over {
+            has_digit = true;
+            n = n.checked_mul(8)?.checked_add((byte - b'0') as usize)?;
+        } else {
+            return None;
+        }
+    }
+    if has_digit { Some(n) } else { None }
+}
+
+/// The `path` of a pax header, the last if there is more than one. Its records are `<length> <key>=<value>\n`, and the length is that of all of it.
+fn pax_path(data: &[u8]) -> Result<Option<Span>, SiteBad> {
+    let mut found: Option<Span> = None;
+    let mut rest = data;
+    while rest.len() > 0 {
+        let mut len: usize = 0;
+        let mut digits: usize = 0;
+        for &byte in rest {
+            if byte == b' ' {
+                break;
+            }
+            if !byte.is_ascii_digit() || digits > 9 {
+                return Err(SiteBad::Broken);
+            }
+            len = len.saturating_mul(10).saturating_add((byte - b'0') as usize);
+            digits = digits.saturating_add(1);
+        }
+        // Past the digits, the space and the line feed at the end. One with no space reaches the end of the data, and is over it.
+        if digits == 0 || digits >= rest.len() || len <= digits {
+            return Err(SiteBad::Broken);
+        }
+        let Some((record, after)) = rest.split_at_checked(len) else { return Err(SiteBad::Broken); };
+        let from = digits.saturating_add(1);
+        let text = part(record, from, len.saturating_sub(1).saturating_sub(from));
+        if let Some(path) = text.strip_prefix(b"path=") {
+            let before = data.len().saturating_sub(rest.len()).saturating_add(from).saturating_add(text.len().saturating_sub(path.len()));
+            found = Some(Span { at: before, len: path.len() });
+        }
+        rest = after;
+    }
+    match found {
+        Some(path) if path.len > LONGEST_NAME => Err(SiteBad::Broken),
+        found => Ok(found),
+    }
+}
+
+/// The path in the folder that a path in the archive is. None if it is not in it, or has a name that is not served.
+fn below_top(name: &str) -> Option<&str> {
+    let (top, names) = name.split_once('/')?;
+    if top != TOP {
+        return None;
+    }
+    let mut rest = names;
+    loop {
+        let Some((one, after)) = rest.split_once('/') else {
+            return if is_served(rest) { Some(names) } else { None };
+        };
+        if !is_served(one) {
+            return None;
+        }
+        rest = after;
+    }
+}
+
+/// Whether a file or a folder with this name is served. None is that starts with a dot, and so `.` and `..` are not, but for `.well-known`.
+fn is_served(name: &str) -> bool {
+    name.len() > 0 && (!name.starts_with(".") || name == ".well-known")
+}
+
+/// The first 8 bytes of the SHA-256 of a path. Nobody finds many names with the same ones, as he would for a simple sum.
+fn mark_of(path: &str) -> u64 {
+    let mut mark: u64 = 0;
+    for &byte in part(&sha256(path.as_bytes()), 0, 8) {
+        mark = (mark << 8) | byte as u64;
+    }
+    mark
+}
+
+impl Site {
+    /// The file with this path. The last of two with the same one counts, so the first that fits is it, seen from the end: a request reads the name of one file, however
+    /// many a renter gives the same one.
+    fn find<'a>(&self, tar: &'a [u8], name: &str) -> Option<&'a [u8]> {
+        let mark = mark_of(name);
+        let mut rest = self.files.as_slice();
+        while let Some((file, before)) = rest.split_last() {
+            if file.mark == mark && below_top(file.path(tar).as_str()) == Some(name) {
+                return Some(file.data.of(tar));
+            }
+            rest = before;
+        }
+        None
+    }
+
+    /// The bytes that it takes beside the archive.
+    pub fn bytes(&self) -> usize {
+        self.files.capacity().saturating_mul(std::mem::size_of::<File>())
+    }
+
+    /// Each file that is served, with what it holds.
+    pub fn all<'a>(&self, tar: &'a [u8]) -> Vec<(String, &'a [u8])> {
+        let mut out: Vec<(String, &[u8])> = Vec::new();
+        for file in self.files.as_slice() {
+            if let Some(name) = below_top(file.path(tar).as_str()) {
+                out.push((name.to_string(), file.data.of(tar)));
+            }
+        }
+        out
+    }
+}
+
+// ---- Answers
+
+/// A line of plain text, which nothing on the way keeps.
+pub fn note<'a>(status: u16, text: &str) -> Given<'a> {
+    let mut headers: Vec<(&'static str, String)> = Vec::new();
+    headers.push(("content-type", "text/plain; charset=utf-8".to_string()));
+    headers.push(("cache-control", "no-store".to_string()));
+    let mut body = text.to_string();
+    body.push('\n');
+    Given { status, headers, body: Body::Note(body) }
+}
+
+/// Answers from the published files alone: GET and HEAD, `index.html` for a folder, and 404 for the rest. The answer to HEAD is that to GET, and its body is for the
+/// caller to leave out.
+pub fn answer<'a>(published: Published<'a>, method: &str, target: &str) -> Given<'a> {
+    if method != "GET" && method != "HEAD" {
+        let mut given = note(405, "This address serves files only.");
+        given.headers.push(("allow", "GET, HEAD".to_string()));
+        return given;
+    }
+    let (tar, site) = match published {
+        Published::Files(tar, site) => (tar, site),
+        Published::Nothing => return note(404, "Nothing is published here yet. Files in /home/tenant/charter-public in the home are served at this address."),
+        Published::TooBig => return note(503, "The files published here are over the limit (20 MiB or 1000 files)."),
+    };
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
+    };
+    let Some((names, is_folder)) = names_of(path) else { return note(404, "Not found."); };
+    let mut key = String::new();
+    for name in names.as_slice() {
+        if key.len() > 0 {
+            key.push('/');
+        }
+        key.push_str(name.as_str());
+    }
+    let mut page = key.clone();
+    if page.len() > 0 {
+        page.push('/');
+    }
+    page.push_str("index.html");
+    if is_folder {
+        key = page;
+    } else if site.find(tar, key.as_str()).is_none() {
+        if site.find(tar, page.as_str()).is_none() {
+            return note(404, "Not found.");
+        }
+        // A folder that is asked for without its slash. The links in its page need one.
+        let mut to = "/".to_string();
+        for name in names.as_slice() {
+            encode(name.as_str(), &mut to);
+            to.push('/');
+        }
+        if let Some(query) = query {
+            to.push('?');
+            to.push_str(query);
+        }
+        let mut given = note(308, "Moved.");
+        given.headers.push(("location", to));
+        return given;
+    }
+    let Some(bytes) = site.find(tar, key.as_str()) else { return note(404, "Not found."); };
+    let mut headers: Vec<(&'static str, String)> = Vec::new();
+    headers.push(("content-type", type_of(key.as_str()).to_string()));
+    headers.push(("x-content-type-options", "nosniff".to_string()));
+    // Asked for again each time, so that a new file, or that the address is off, shows at once.
+    headers.push(("cache-control", "no-cache".to_string()));
+    Given { status: 200, headers, body: Body::File(bytes) }
+}
+
+/// The names in the path of a request, and whether it ends in a slash. None if one is not served, or is written wrongly.
+fn names_of(path: &str) -> Option<(Vec<String>, bool)> {
+    let mut rest = path.strip_prefix("/")?;
+    let mut names: Vec<String> = Vec::new();
+    loop {
+        let (one, after) = match rest.split_once('/') {
+            Some((one, after)) => (one, Some(after)),
+            None => (rest, None),
+        };
+        if one.len() == 0 && after.is_none() {
+            return Some((names, true));
+        }
+        let name = decode(one)?;
+        if !is_served(name.as_str()) || name.as_str().contains('/') {
+            return None;
+        }
+        names.push(name);
+        let Some(after) = after else { return Some((names, false)); };
+        rest = after;
+    }
+}
+
+/// `decodeURIComponent`: None for a `%` without two hex digits, and for bytes that are not UTF-8.
+fn decode(text: &str) -> Option<String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut high: Option<u32> = None;
+    // 0: outside, 1: after a `%`, 2: after its first digit.
+    let mut state: u8 = 0;
+    for &byte in text.as_bytes() {
+        match (state, high) {
+            (0, _) if byte != b'%' => out.push(byte),
+            (0, _) => state = 1,
+            (2, Some(first)) => {
+                out.push((first.saturating_mul(16).saturating_add(nibble(byte)?) % 256) as u8);
+                state = 0;
+            }
+            _ => {
+                high = Some(nibble(byte)?);
+                state = 2;
+            }
+        }
+    }
+    if state != 0 {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `encodeURIComponent`.
+fn encode(text: &str, out: &mut String) {
+    for &byte in text.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push((hex_digit(byte / 16) as char).to_ascii_uppercase());
+            out.push((hex_digit(byte % 16) as char).to_ascii_uppercase());
+        }
+    }
+}
+
+/// The type that the ending of a name says.
+fn type_of(name: &str) -> &'static str {
+    const OTHER: &str = "application/octet-stream";
+    let Some((_, ending)) = name.rsplit_once('.') else { return OTHER; };
+    match ending.to_ascii_lowercase().as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "webmanifest" => "application/manifest+json",
+        _ => OTHER,
+    }
+}

@@ -1,0 +1,5 @@
+# Every page and every free read is open to any crawler. Agents: start at https://charterhome.dev/llms.txt
+User-agent: *
+Disallow:
+
+Sitemap: https://charterhome.dev/sitemap.xml

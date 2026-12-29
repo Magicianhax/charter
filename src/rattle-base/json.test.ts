@@ -128,6 +128,39 @@ test('a key that is a whole number keeps its place', { skip }, async () => {
   assert.equal(JSON.stringify(JSON.parse(text)), '{"1":3,"2":2,"b":1}');
 });
 
+test('get gives what JSON.parse gives: 100,000 random objects', { skip }, async () => {
+  const below = seeded(20261224);
+  const pick = <T>(from: readonly T[]): T => from[below(from.length)]!;
+  const KEYS = ['a', 'b', 'ab', 'A', '', '__proto__', 'constructor', 'toString', '0', '10', '\u00e9', 'e\u0301', '\ud83d\ude00', '"', '\\', 'a\u0000', 'a\n'];
+  const VALUES = ['0', '-7', '9007199254740991', 'null', 'true', 'false', '""', '"x"', '"\u00e9"', '[]', '[1,[2]]', '{}', '{"a":1}', '{"__proto__":2}'];
+  // The same key in other escapes is the same key.
+  const written = (key: string): string => (below(3) ? JSON.stringify(key) : `"${Array.from({ length: key.length }, (_, i) => `\\u${key.charCodeAt(i).toString(16).padStart(4, '0')}`).join('')}"`);
+  let [repeated, found, missing] = [0, 0, 0];
+  const asked = Array.from({ length: 100_000 }, (_, i) => {
+    const keys = Array.from({ length: below(7) }, () => pick(KEYS));
+    // Of a third, the key that is asked for stands there at least twice, with anything between.
+    const key = i % 3 === 0 ? pick(KEYS) : pick([...keys, pick(KEYS)]);
+    if (i % 3 === 0) for (let n = 2 + below(3); n > 0; n--) keys.splice(below(keys.length + 1), 0, key);
+    if (keys.filter((k) => k === key).length > 1) repeated++;
+    return { key, object: `{${keys.map((k) => `${written(k)}:${pick(VALUES)}`).join(',')}}` };
+  });
+  const got = await ask(asked.map(({ key, object }) => ({ op: 'g', bytes: Buffer.from(`[${object},${JSON.stringify(key)}]`) })));
+  asked.forEach(({ key, object }, i) => {
+    const theirs = JSON.parse(object) as Record<string, unknown>;
+    const has = Object.hasOwn(theirs, key);
+    if (has) found++; else missing++;
+    const { ok, bytes } = got[i]!;
+    assert.deepEqual([ok, bytes.toString()], has ? [true, JSON.stringify(theirs[key])] : [false, 'None'], `object ${i}: ${object}, key ${JSON.stringify(key)}`);
+  });
+  assert.ok(repeated > 33_000 && found > 50_000 && missing > 5_000, `${repeated} repeated, ${found} found, ${missing} missing`);
+});
+
+test('get of anything but an object gives nothing', { skip }, async () => {
+  const texts = ['null', 'true', '1', '1.50', '"a"', '[]', '["a",1]', '[{"a":1}]'];
+  const got = await ask([...texts.map((v) => `[${v},"a"]`), '[{"a":1}]', '[{"a":1},"a",1]', '[{"a":1},1]', '{"a":1}'].map((text) => ({ op: 'g', bytes: Buffer.from(text) })));
+  assert.deepEqual(got.map((a) => [a.ok, a.bytes.toString()]), [...texts.map(() => [false, 'None']), ...Array.from({ length: 4 }, () => [false, 'shape'])]);
+});
+
 const nested = (deep: number): string => '['.repeat(deep) + ']'.repeat(deep);
 
 test('the listed differences are refused', { skip }, async () => {

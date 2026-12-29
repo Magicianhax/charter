@@ -58,6 +58,23 @@ pub fn read(text: &[u8]) -> Result<Json, Bad>
     Ok(v)
 }
 
+/// The last member of an object that has the key, which is the one that `JSON.parse` keeps. None if there is none, and for
+/// anything but an object.
+pub fn get<'a>(v: &'a Json, key: &str) -> Option<&'a Json>
+    ensures gives_the_last {
+        elim result [ None ↦ json.HasNone key.now (json.members v.now) | Some it ↦ json.IsLast key.now it.now (json.members v.now) ]
+    }
+{
+    let Json::Obj(members) = v else { return None; };
+    let mut found = None;
+    for (name, item) in members.as_slice() {
+        if name.as_bytes() == key.as_bytes() {
+            found = Some(item);
+        }
+    }
+    found
+}
+
 /// The first byte, and what follows it.
 pub fn next(text: &[u8]) -> Option<(u8, &[u8])>
     ensures { text.now ≡ elim result [ None ↦ [] | Some it ↦ it.0 ∷ it.1.now ] }

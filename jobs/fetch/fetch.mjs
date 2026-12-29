@@ -6,7 +6,7 @@ import { chromium } from 'playwright';
 import { writeFile } from 'node:fs/promises';
 import { checkUrl } from './guard.mjs';
 import { chromiumArgs } from './launch.mjs';
-import { shouldFollowRedirect, downgradeForRedirect, stripContentHeaders } from './redirect.mjs';
+import { shouldFollowRedirect, downgradeForRedirect, stripContentHeaders, stripCrossOriginHeaders } from './redirect.mjs';
 import { collectPages, loadPage } from './pages.mjs';
 
 const MAX_URLS = 5;
@@ -77,7 +77,7 @@ async function main() {
       const isMain = request.isNavigationRequest() && request.frame().parentFrame() === null;
       let url = request.url();
       let method = request.method();
-      let headers; // set once a hop downgrades to GET, with content headers stripped
+      let headers; // set once a hop downgrades to GET or crosses origin, with the headers that hop must not carry stripped
       for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
         const verdict = await verdictFor(url);
         if (!verdict.ok) {
@@ -86,12 +86,14 @@ async function main() {
         }
         let response;
         try {
-          // route.fetch replays the original request's method and body even when
-          // a method override is passed, so a hop downgraded to GET is fetched
-          // through the context's request instead, which sends no body.
+          // route.fetch replays the original request's method, headers and body even when
+          // overrides are passed, so a hop that downgrades to GET or crosses origin is
+          // fetched through the context's request instead, with exactly the headers (and,
+          // for a replayed 307/308, the body) that hop may carry.
+          const data = method === 'GET' || method === 'HEAD' ? undefined : request.postDataBuffer() ?? undefined;
           response = headers === undefined
             ? await route.fetch({ url, maxRedirects: 0 })
-            : await context.request.fetch(url, { method, headers, maxRedirects: 0 });
+            : await context.request.fetch(url, { method, headers, ...(data ? { data } : {}), maxRedirects: 0 });
         } catch {
           return route.abort('failed');
         }
@@ -104,7 +106,13 @@ async function main() {
           }
           if (downgradeForRedirect(response.status(), method)) {
             method = 'GET';
-            headers = stripContentHeaders(request.headers());
+            headers = stripContentHeaders(headers ?? request.headers());
+          }
+          // A hop to another origin must not carry the page's Authorization for
+          // this one, downgrade or not: fetch strips it there, route.fetch would not.
+          // Once headers are set they stay set, so a later hop back cannot restore it.
+          if (new URL(url).origin !== new URL(next).origin) {
+            headers = stripCrossOriginHeaders(headers ?? request.headers(), url, next);
           }
           url = next;
           continue;

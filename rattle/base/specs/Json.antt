@@ -15,7 +15,7 @@ from Rattle.job.types use
     base-json-Place as Place
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, pos, true, ⊤, ℕ, ℤ,
-    ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌
+    ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌
 from text.TextBytes use bytes
 
 -- ---- How a value is written
@@ -166,7 +166,25 @@ abbrev mutual
 abbrev pub WellFormed : Json → Type 0
 WellFormed v = depth v ≤ 64 × Values v
 
--- No control character, so no line feed: written into a file of lines, it stays one line.
+-- No byte under 32, so no line feed: written into a file of lines, it stays one line. The byte 127, a control character too,
+-- may be there.
 abbrev pub IsLine : List ℕ → Type 0
 IsLine [] = ⊤
 IsLine (byte ∷ rest) = 32 ≤ byte × IsLine rest
+
+-- ---- Looking up a key
+
+-- What an object holds. Nothing else has members.
+abbrev pub members : Json → Members
+members (Obj all) = all
+members _ = Members-nil
+
+abbrev pub HasNone : List ℕ → Members → Type 0
+HasNone key Members-nil = ⊤
+HasNone key (Members-cons (Member-make name _) rest) = (name ≢ key) × HasNone key rest
+
+-- `it` is the value of a member with the key, and no member after that one has the key.
+abbrev pub IsLast : List ℕ → Json → Members → Type 0
+IsLast key it Members-nil = ⊥
+IsLast key it (Members-cons (Member-make name item) rest) =
+    ((name ≡ key) × (item ≡ it) × HasNone key rest) ⊎ IsLast key it rest

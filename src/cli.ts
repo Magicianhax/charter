@@ -16,6 +16,9 @@ import { tickLeadMs } from './lease.js';
 import { asleep, parseSleep, type SleepRequest } from './sleep.js';
 import { checkJob, getFile, homeProblem, putFile, runCommand, startJob, type HomeAt, type HomeSsh, type JobResult, type UseOpts } from './home-ssh.js';
 import { publishIo, publishSite, SITE_DIR, type Published, type PublishTarget } from './publish.js';
+import { ONION, extraAccess, sshLine, validAccess } from './access.js';
+
+export { sshLine };
 import { DoorOfferMovedError, doorHostApi, leaseOfferOf, type DoorOffer } from './tenant/door-host-api.js';
 import { FromMismatchError, continueLease, runLease, type LeaseEvent, type RunLeaseOpts, type RunLeaseResult } from './tenant/run-lease.js';
 
@@ -93,6 +96,28 @@ const defaultDeps: CliDeps = {
 
 class UsageError extends Error {}
 
+/**
+ * parseArgs, but a repeated flag is a usage error instead of silently last-wins: `rent --referral A
+ * --referral B` paid the referral share to B, `grant pitch --keys mine.pub --keys theirs.pub` pitched a
+ * home for their keys, and a second --door quietly re-aimed every call. The same rule charter-mcp's CLI
+ * and charter-x402's flags keep.
+ */
+function parseOnce<T extends Record<string, { type: 'string' | 'boolean' }>>(config: {
+  args: string[];
+  options: T;
+  allowPositionals?: boolean;
+  strict: true;
+}): { values: { [K in keyof T]: T[K]['type'] extends 'boolean' ? boolean | undefined : string | undefined }; positionals: string[] } {
+  const parsed = parseArgs({ ...config, tokens: true });
+  const seen = new Set<string>();
+  for (const t of parsed.tokens) {
+    if (t.kind !== 'option') continue;
+    if (seen.has(t.name)) throw new UsageError(`--${t.name} given more than once`);
+    seen.add(t.name);
+  }
+  return parsed as never;
+}
+
 /** 1000000n -> "1", 5000n -> "0.005". */
 export function formatUsdc(n: Micro): string {
   const whole = n / 1_000_000n;
@@ -145,81 +170,6 @@ function keyFrom(env: Env): `0x${string}` {
   const m = /^(?:0x)?([0-9a-fA-F]{64})$/.exec(text.trim());
   if (!m) throw new Error(`CHARTER_KEY_FILE ${file} must hold one hex private key (64 hex, 0x optional)`);
   return `0x${m[1]!.toLowerCase()}`;
-}
-
-const ONION = /^[a-z2-7]{56}\.anyone$/;
-const IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
-const HOSTNAME = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
-
-/**
- * Whether a shape-checked dotted quad is a public IPv4 address: the ranges that are never a rented home on
- * the public internet — this network, private, CGNAT, loopback, link-local, documentation, benchmarking,
- * multicast and reserved. The same list as the other sshLine copies (web/keys.ts, mcp/src/core.ts) and the
- * host config's publicIPv4 (src/host/config.ts), which enforces it at publish.
- */
-function isPublicIPv4(host: string): boolean {
-  const o = host.split('.').map(Number);
-  const a = o[0]!;
-  const b = o[1]!;
-  const c = o[2]!;
-  if (a === 0 || a === 10 || a === 127) return false;
-  if (a === 100 && b >= 64 && b <= 127) return false;
-  if (a === 169 && b === 254) return false;
-  if (a === 172 && b >= 16 && b <= 31) return false;
-  if (a === 192 && b === 168) return false;
-  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
-  if (a === 198 && b >= 18 && b <= 19) return false;
-  if (a === 198 && b === 51 && c === 100) return false;
-  if (a === 203 && b === 0 && c === 113) return false;
-  if (a >= 224) return false;
-  return true;
-}
-
-/**
- * Whether a shape-checked hostname can be a public DNS name: dotted, not localhost/.localhost/.local, and
- * not all-numeric-or-hex (an abbreviated IP such as 127.1, or a hex form such as 0x7f.0.0.1, which
- * inet_aton reads as 127.0.0.1). A hex label beside a real name (0x7f.example.com) is still a DNS name. A
- * public name can still resolve to a private address; only the literal cases are visible here.
- */
-function isPublicHostname(host: string): boolean {
-  const lower = host.toLowerCase();
-  if (lower === 'localhost' || lower.endsWith('.localhost') || lower.endsWith('.local')) return false;
-  const labels = lower.split('.');
-  if (labels.length < 2) return false;
-  if (labels.every((l) => /^\d+$/.test(l) || /^0x[0-9a-f]+$/.test(l))) return false;
-  return true;
-}
-
-/**
- * How a tenant reaches its home: plain ssh to a public host, or through Anyone for an onion host (the port is
- * the tenant's own SOCKS port). The line is meant to be pasted into a shell and is built from what the host
- * sent, so it is given only for a public host (the same rules as web/keys.ts); anything else is undefined.
- */
-export function sshLine(a: HomeAccess): string | undefined {
-  const { host, port, user } = (a?.ssh ?? {}) as Partial<HomeAccess['ssh']>;
-  if (typeof host !== 'string' || user !== 'tenant') return undefined;
-  if (ONION.test(host)) {
-    if (port !== 22) return undefined;
-    return `ssh -o ProxyCommand="nc -x 127.0.0.1:<your Anyone SOCKS port> %h %p" tenant@${host}`;
-  }
-  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) return undefined;
-  const plain = IPV4.test(host)
-    ? isPublicIPv4(host)
-    : HOSTNAME.test(host) && !host.startsWith('-') && isPublicHostname(host);
-  if (host.toLowerCase().endsWith('.anyone') || host.startsWith('-') || !plain) return undefined;
-  return `ssh -p ${port} tenant@${host}`;
-}
-
-/**
- * The access the JSON path may repeat: the ssh login the text path would print (same rules as sshLine),
- * normalized to exactly its three fields, plus the onion login and https address it prints beside it
- * (extraAccess). A host-sent shape the text path refuses — a bad host, a non-tenant user, an out-of-range
- * port, or no ssh login at all — is omitted rather than handed through verbatim.
- */
-export function validAccess(a: HomeAccess | null | undefined): HomeAccess | undefined {
-  if (!a || sshLine(a) === undefined) return undefined;
-  const { host, port, user } = a.ssh;
-  return { ssh: { host, port, user }, ...extraAccess(a) };
 }
 
 /**
@@ -331,7 +281,7 @@ function checkPrice(o: DoorOffer, cap: Micro): void {
 }
 
 async function offersCommand(rest: string[], env: Env, d: CliDeps): Promise<number> {
-  const { values } = parseArgs({ args: rest, options: { door: { type: 'string' } }, strict: true });
+  const { values } = parseOnce({ args: rest, options: { door: { type: 'string' } }, strict: true });
   const c = await d.client({ doorUrl: doorUrl(values.door, env), maxTickMicro: maxTick(env) });
   const offers = (await read(c, '/v1/offers')) as DoorOffer[];
   if (offers.length === 0) {
@@ -419,7 +369,7 @@ function pickOffer(offers: DoorOffer[], job: JobSpec, ref: string | undefined, c
 }
 
 async function rentCommand(rest: string[], env: Env, d: CliDeps): Promise<number> {
-  const { values } = parseArgs({
+  const { values } = parseOnce({
     args: rest,
     options: {
       offer: { type: 'string' },
@@ -479,7 +429,7 @@ export function idleWaitMs(paidThrough: number | undefined, intervalSeconds: num
 }
 
 async function renewCommand(rest: string[], env: Env, d: CliDeps): Promise<number> {
-  const { values } = parseArgs({
+  const { values } = parseOnce({
     args: rest,
     options: {
       lease: { type: 'string' },
@@ -536,28 +486,6 @@ async function renewCommand(rest: string[], env: Env, d: CliDeps): Promise<numbe
   return printResult(d, r, values.json);
 }
 
-/**
- * The other ways into a home the host published beside `access.ssh`: the onion login (only for a real onion
- * name, through sshLine) and the public https address (only https://<name>, as the MCP server keeps it),
- * each normalized to its fields. A shape outside those rules is host-sent text and is left out.
- */
-function extraAccess(a: HomeAccess): Pick<HomeAccess, 'onion' | 'http'> {
-  const out: Pick<HomeAccess, 'onion' | 'http'> = {};
-  const onion = a.onion;
-  if (typeof onion?.host === 'string' && ONION.test(onion.host) && sshLine({ ssh: onion }) !== undefined) {
-    out.onion = { host: onion.host, port: onion.port, user: onion.user };
-  }
-  const url = a.http?.url;
-  if (typeof url === 'string' && url.startsWith('https://')) {
-    const name = url.slice('https://'.length);
-    if (HOSTNAME.test(name) && name.includes('.') && !name.toLowerCase().endsWith('.anyone')) {
-      const port = a.http?.port;
-      out.http = { url, port: typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 8080, ...(a.http?.static === true ? { static: true as const } : {}) };
-    }
-  }
-  return out;
-}
-
 /** The text lines for extraAccess: the onion ssh line and the https address. */
 function moreAccessLines(a: HomeAccess): string[] {
   const { onion, http } = extraAccess(a);
@@ -568,7 +496,7 @@ function moreAccessLines(a: HomeAccess): string[] {
 }
 
 async function statusCommand(rest: string[], env: Env, d: CliDeps): Promise<number> {
-  const { values, positionals } = parseArgs({
+  const { values, positionals } = parseOnce({
     args: rest,
     options: { door: { type: 'string' }, json: { type: 'boolean' } },
     allowPositionals: true,
@@ -800,7 +728,7 @@ interface ReferralAnswer {
  * it pays nothing. A malformed address exits 1 before any request; an address the door never saw prints zeros.
  */
 async function referralCommand(rest: string[], env: Env, d: CliDeps): Promise<number> {
-  const { values, positionals } = parseArgs({
+  const { values, positionals } = parseOnce({
     args: rest,
     options: { door: { type: 'string' }, json: { type: 'boolean' } },
     allowPositionals: true,
@@ -863,7 +791,7 @@ function readNamedFile(flag: string, file: string): string {
  * it is the only way to read the lease id later.
  */
 async function grantPitchCommand(rest: string[], env: Env, d: CliDeps): Promise<number> {
-  const { values } = parseArgs({
+  const { values } = parseOnce({
     args: rest,
     options: {
       name: { type: 'string' },
@@ -888,8 +816,18 @@ async function grantPitchCommand(rest: string[], env: Env, d: CliDeps): Promise<
   const pitch = readNamedFile('--pitch-file', pitchFile).trim();
   if (pitch.length < 1 || pitch.length > 2000) throw new Error('the pitch is 1 to 2000 characters');
   if (values.image !== undefined && !isHomeImage(values.image)) throw new Error(`--image must be a home image: ${HOME_IMAGES.join(', ')}`);
-  if (values.link !== undefined && (values.link.length > 200 || !/^https:\/\//.test(values.link) || !URL.canParse(values.link))) {
-    throw new Error('the link is optional, https:// only, at most 200 characters');
+  // The door publishes the link with the grant and refuses one carrying a username or password; refuse it
+  // here too, as charter-mcp pitch does, so a credential in the link never leaves this machine.
+  if (values.link !== undefined) {
+    let u: URL | undefined;
+    try {
+      u = new URL(values.link);
+    } catch {
+      u = undefined;
+    }
+    if (values.link.length > 200 || !u || u.protocol !== 'https:' || u.username !== '' || u.password !== '') {
+      throw new Error('the link is optional, https:// only with no username or password in it, at most 200 characters');
+    }
   }
   const c = await d.client({ doorUrl: doorUrl(values.door, env), maxTickMicro: maxTick(env) });
   const a = await c.post('/v1/grants', {
@@ -943,7 +881,7 @@ interface GrantAnswer {
  * printed with the only copy of its owner token.
  */
 async function grantStatusCommand(rest: string[], env: Env, d: CliDeps): Promise<number> {
-  const { values, positionals } = parseArgs({
+  const { values, positionals } = parseOnce({
     args: rest,
     options: { token: { type: 'string' }, door: { type: 'string' }, json: { type: 'boolean' } },
     allowPositionals: true,
@@ -995,7 +933,7 @@ async function grantCommand(rest: string[], env: Env, d: CliDeps): Promise<numbe
 }
 
 function addressCommand(rest: string[], env: Env, d: CliDeps): number {
-  parseArgs({ args: rest, options: {}, strict: true });
+  parseOnce({ args: rest, options: {}, strict: true });
   d.out(privateKeyToAccount(keyFrom(env)).address);
   return 0;
 }

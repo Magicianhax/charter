@@ -1,0 +1,96 @@
+//! Values of headers that have bytes from 0x80 up: `obs-text` of RFC 9110, which is UTF-8 or Latin-1, and nobody says which. head.rt refuses them, and
+//! so does every reader of its own. A server that only passes a head on has them here, byte for byte.
+//!
+//! **head.rt still judges the whole head**: it reads and writes one that has a `?` in the place of each such byte, and the bytes are put back after it has written. So
+//! nothing else is let through than with it alone. No byte that is put back ends a line, since each is 0x80 or more, and the lines have the same lengths. A `?` is in no name, so no name
+//! of a header, no length and no coding is taken for one that it is not.
+
+use super::head::{cut, line, trim};
+
+/// For each header of a head, in order, its value as it came if it has such a byte. If not, nothing.
+#[derive(Drop)]
+pub struct Values(Vec<Vec<u8>>);
+
+impl Values {
+    /// The value of the header with this place.
+    pub fn at(&self, place: usize) -> &[u8] {
+        match self.0.as_slice().get(place) {
+            Some(value) => value.as_slice(),
+            None => &[],
+        }
+    }
+}
+
+/// The head with a `?` for each such byte in a value, and what these values were. One in another place stays, and head.rt refuses it.
+pub fn narrow(head: &[u8]) -> (Vec<u8>, Values) {
+    let mut out: Vec<u8> = Vec::new();
+    let mut values: Vec<Vec<u8>> = Vec::new();
+    let mut is_first = true;
+    let mut rest = head;
+    loop {
+        let Some((one, after)) = line(rest) else {
+            out.extend_from_slice(rest);
+            return (out, Values(values));
+        };
+        match cut(one, b':') {
+            Some((name, value)) if !is_first => {
+                out.extend_from_slice(name);
+                out.push(b':');
+                let mut is_wide = false;
+                for &byte in value {
+                    is_wide = is_wide || byte >= 0x80;
+                    out.push(if byte >= 0x80 { b'?' } else { byte });
+                }
+                let mut raw: Vec<u8> = Vec::new();
+                if is_wide {
+                    raw.extend_from_slice(trim(value));
+                }
+                values.push(raw);
+            }
+            _ => out.extend_from_slice(one),
+        }
+        out.extend_from_slice(b"\r\n");
+        is_first = false;
+        rest = after;
+    }
+}
+
+/// A head that head.rt has written, with these values in its first headers where they are not empty. None if one is not of the length that is there.
+pub fn widen(head: Vec<u8>, values: &[&[u8]]) -> Option<Vec<u8>> {
+    let mut is_wide = false;
+    for value in values {
+        is_wide = is_wide || value.len() > 0;
+    }
+    if !is_wide {
+        return Some(head);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let (first, mut rest) = line(head.as_slice())?;
+    out.extend_from_slice(first);
+    out.extend_from_slice(b"\r\n");
+    for value in values {
+        let (one, after) = line(rest)?;
+        if value.len() == 0 {
+            out.extend_from_slice(one);
+        } else {
+            let (name, narrow) = cut(one, b':')?;
+            let narrow = trim(narrow);
+            if narrow.len() != value.len() {
+                return None;
+            }
+            out.extend_from_slice(name);
+            out.extend_from_slice(b": ");
+            let mut before = narrow;
+            for &byte in *value {
+                let (&was, more) = before.split_first()?;
+                before = more;
+                // Only where a byte was taken out.
+                out.push(if byte >= 0x80 { byte } else { was });
+            }
+        }
+        out.extend_from_slice(b"\r\n");
+        rest = after;
+    }
+    out.extend_from_slice(rest);
+    Some(out)
+}

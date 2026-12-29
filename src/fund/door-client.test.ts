@@ -183,3 +183,26 @@ test('pay() reports the exact amount it signed on a 2xx answer, and none on a re
   const { f: free } = fake({}, (u) => (u.endsWith('/v1/free') ? json(200, {}) : undefined));
   assert.equal((await (await mk(free)).pay('/v1/free', {})).paid, undefined, 'nothing asked, nothing paid');
 });
+
+test('pay() signs nothing above a per-call cap below the client cap', async () => {
+  // The door's challenge rose to 9000 after the caller checked a 7000 listing; the client cap is 10000.
+  const offer = {
+    x402Version: 2, error: 'payment required', resource: { url: 'https://door.test/v1/rent' },
+    accepts: [{ ...req({ amount: '9000' }), maxTimeoutSeconds: 300, extra: { name: 'USD Coin', version: '2' } }],
+  };
+  const { f, calls } = fake({}, (u, init) => {
+    if (!u.endsWith('/v1/rent')) return undefined;
+    const signed = init?.headers ? new Headers(init.headers).get('payment-signature') : null;
+    return signed ? json(200, { leaseId: 'x' }) : json(402, {}, { 'payment-required': Buffer.from(JSON.stringify(offer)).toString('base64') });
+  });
+  const f2 = (async (input: RequestInfo | URL, init?: RequestInit) =>
+    input instanceof Request ? f(input.url, { method: input.method, headers: input.headers }) : f(input, init)) as typeof fetch;
+  const c = await mk(f2);
+  const no = await c.pay('/v1/rent', { a: 1 }, 7000n);
+  assert.equal(no.status, 402, "the door's own 402, not a lost answer: nothing was sent");
+  assert.equal(no.paid, undefined);
+  assert.equal(calls.filter((x) => x.url.endsWith('/v1/rent')).length, 1, 'no retry with a payment above the per-call cap');
+  const a = await c.pay('/v1/rent', { a: 1 }, 9000n);
+  assert.equal(a.status, 200);
+  assert.equal(a.paid, 9000n);
+});

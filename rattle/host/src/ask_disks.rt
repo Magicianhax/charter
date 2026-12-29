@@ -1,0 +1,155 @@
+//! The questions of `charter-host ask` about homes and their disks: `d`, which opens files, and the call `homes` of `0`, which works on
+//! the Docker for tests that the program was given (rattle/README.md, "Questions").
+
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::ask::{count, home_flag, shape};
+use crate::ask_boxes::failed;
+use crate::base::json::{self, Json};
+use crate::boxes::{BoxBad, code_name};
+use crate::config::{Config, digits};
+use crate::disks;
+use crate::homes::{self, Homes};
+use crate::offer::add;
+use crate::records::{Contents, Records, Unsaved};
+use crate::shapes::{Record, access_json};
+
+#[unconfined]
+pub fn answer(bytes: &[u8]) -> Result<Json, String> {
+    let Ok(Json::Arr(items)) = json::read(bytes) else { return Err(shape()); };
+    match items.as_slice() {
+        [Json::Str(name), Json::Str(free), Json::Str(pending), Json::Str(gib)] if name.as_str() == "fit" => {
+            let (Some(free), Some(pending), Some(gib)) = (digits(free.as_str()), digits(pending.as_str()), digits(gib.as_str())) else {
+                return Err(shape());
+            };
+            Ok(Json::Str(disks::fit(free, pending, gib).to_string()))
+        }
+        [Json::Str(name), Json::Str(folder)] if name.as_str() == "room" => {
+            let mut out: Vec<Json> = Vec::new();
+            out.push(or_null(disks::free_bytes(folder.as_str())));
+            out.push(or_null(disks::pending_growth(folder.as_str()).ok()));
+            Ok(Json::Arr(out))
+        }
+        _ => Err(shape()),
+    }
+}
+
+fn or_null(n: Option<u64>) -> Json {
+    match n {
+        Some(n) => Json::Str(n.to_string()),
+        None => Json::Null,
+    }
+}
+
+/// What one host with these settings says to each step. Each lane is a thread, which does its steps in turn. `mib` is what counts as a GiB of a disk.
+#[unconfined]
+pub fn lanes(socket: &str, settings: &Json, mib: &Json, lanes: &Json) -> Result<Json, String> {
+    let c = home_flag(settings, false)?;
+    let homes = Homes::with_small_disks(count(mib)?.saturating_mul(1048576));
+    let records = Records::open(c.data_dir.as_str(), c.home.is_some())?;
+    let Json::Arr(lanes) = lanes else { return Err(shape()); };
+    let (c, homes, records) = (&c, &homes, &records);
+    let said = thread::scope(|scope| {
+        let mut running = Vec::new();
+        for lane in lanes.as_slice() {
+            running.push(scope.spawn(move || steps(socket, c, homes, records, lane)));
+        }
+        let mut said: Vec<Json> = Vec::new();
+        for it in running {
+            said.push(it.join());
+        }
+        said
+    });
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "ok", Json::Arr(said));
+    Ok(Json::Obj(out))
+}
+
+#[unconfined]
+fn steps(socket: &str, c: &Config, homes: &Homes, records: &Records, lane: &Json) -> Json {
+    let mut out: Vec<Json> = Vec::new();
+    if let Json::Arr(lane) = lane {
+        for it in lane.as_slice() {
+            out.push(match step(socket, c, homes, records, it) {
+                Ok(Ok(v)) => {
+                    let mut said: Vec<(String, Json)> = Vec::new();
+                    add(&mut said, "ok", v);
+                    Json::Obj(said)
+                }
+                Ok(Err(bad)) => failed(code_name(bad.code), bad.why.as_str().to_string()),
+                Err(name) => failed(name.as_str(), String::new()),
+            });
+        }
+    }
+    Json::Arr(out)
+}
+
+#[unconfined]
+fn step(socket: &str, c: &Config, homes: &Homes, records: &Records, it: &Json) -> Result<Result<Json, BoxBad>, String> {
+    let Json::Arr(items) = it else { return Err(shape()); };
+    let (name, id, rest) = match items.as_slice() {
+        [Json::Str(name), Json::Str(id)] => (name.as_str(), id.as_str(), None),
+        [Json::Str(name), Json::Str(id), rest] => (name.as_str(), id.as_str(), Some(rest)),
+        _ => return Err(shape()),
+    };
+    let yes = |()| Json::Bool(true);
+    Ok(match (name, rest) {
+        ("ensure", Some(now)) => homes.ensure(socket, records, c, id, count(now)?).map(|it| it.json().unwrap_or(Json::Null)),
+        ("remove", Some(Json::Bool(may_go))) => homes.remove(socket, records, c, id, |_: &Contents| *may_go).map(Json::Bool),
+        ("remove", Some(Json::Str(_))) => homes.remove(socket, records, c, id, |r: &Contents| match r.home(id) {
+            Some(home) => !home.paid_once,
+            None => true,
+        }).map(Json::Bool),
+        ("access", None) => homes::access(records, c, id).map(|it| access_json(&it)),
+        ("paidThrough", Some(at)) => homes::write_paid_through(c, id, count(at)?).map(yes),
+        // The steps of `ensure`, for a home whose folder may not be there.
+        ("make", None) => {
+            let Some(it) = &c.home else { return Err(shape()); };
+            if let Ok(folder) = disks::folder_of(it.dir.as_str(), id) {
+                let _ = std::fs::create_dir_all(folder);
+            }
+            homes.make_disk(socket, it, id, it.is_root).map(|_| Json::Bool(true))
+        }
+        ("attach", None) => {
+            let Some(it) = &c.home else { return Err(shape()); };
+            disks::attach(socket, it.dir.as_str(), id).map(|it| Json::Str(it.name))
+        }
+        ("detach", None) => {
+            let Some(it) = &c.home else { return Err(shape()); };
+            disks::detach(socket, it.dir.as_str(), id).map(yes)
+        }
+        // What another request does with the records meanwhile.
+        ("paid", None) => {
+            let saved: Result<(), Unsaved<()>> = records.change(|r| {
+                if let Some(home) = r.home_mut(id) {
+                    home.paid_once = true;
+                }
+                Ok(())
+            });
+            if saved.is_err() {
+                return Err("save".to_string());
+            }
+            Ok(Json::Bool(true))
+        }
+        // Waits for a file, at most 20 seconds.
+        ("until", None) => Ok(Json::Bool(is_there_soon(id))),
+        _ => return Err(shape()),
+    })
+}
+
+#[unconfined]
+fn is_there_soon(path: &str) -> bool {
+    let Ok(began) = Instant::try_now() else { return false; };
+    loop {
+        if Path::new(path).exists() {
+            return true;
+        }
+        let Ok(now) = Instant::try_now() else { return false; };
+        if now.saturating_duration_since(began) > Duration::from_secs(20) {
+            return false;
+        }
+        let _ = thread::try_sleep(Duration::from_millis(1));
+    }
+}

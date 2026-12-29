@@ -21,6 +21,7 @@ import {
   allowanceLink,
   allowanceStatus,
   allowanceStop,
+  isSshKeyLine,
   rent,
   referralStatus,
   sshHow,
@@ -506,6 +507,17 @@ test('fetch output drops the screenshots and long text is cut', async () => {
   await assert.rejects(output(d, ID, MAX_PARTS + 1), new RegExp(`at most ${MAX_PARTS} are read`));
   await assert.rejects(output(d, ID, 1e9), new RegExp(`at most ${MAX_PARTS} are read`));
   assert.equal(d.gets.length, 5);
+  // A host's output is relayed as stored: a null page entry reads as an empty page, not a TypeError
+  // the agent is told to retry for ever (the door's own copy, src/door/mcp.ts, already reads it so).
+  const withNull = Buffer.from(JSON.stringify({ pages: [null, { url: 'https://b.example', text: 'hi' }] }));
+  const dn = fake({
+    [`/v1/leases/${ID}/output/0`]: { status: 200, body: { part: 0, parts: 1, data: withNull.toString('base64') } },
+  });
+  const outNull = (await output(dn, ID, 1)) as { pages: any[] };
+  assert.deepEqual(outNull.pages, [
+    { url: undefined, text: '', screenshot: 'none' },
+    { url: 'https://b.example', text: 'hi', screenshot: 'none' },
+  ]);
 });
 
 test('an output the host may store whole, past 3 MiB, is read in every part the door serves', async () => {
@@ -575,6 +587,32 @@ test('extend refuses a lease that is over and pays nothing', async () => {
 
 const KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL6GHRl6kuACvtyvt4Dact1/vOFOty0ZmRPBMUeSCR2k test@charter';
 const JUNK_KEY = 'ssh-ed25519 AAAA one';
+const RSA_1024 = 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQC8yoPDCF7LDYWpIV2PQypz2RbO1JJfrmw6rbphmEcZ0CB0XT4dzM1RBfOIZ/LkcNdg+H6ZRBoJCmyMYPHuc8fKy0dPSFlcvYkco85F0NZJcaHSDAbG/X2Sf8ccb+qGRAb/8OsZqSi2qgw0OV5VK0pM3u7XIZCDoBuzJPxJGSNZHQ==';
+test('isSshKeyLine refuses an RSA key sshd would refuse', () => {
+  const field = (b: Buffer) => {
+    const h = Buffer.alloc(4);
+    h.writeUInt32BE(b.length, 0);
+    return Buffer.concat([h, b]);
+  };
+  const rsa = (e: Buffer, n: Buffer) =>
+    'ssh-rsa ' + Buffer.concat([field(Buffer.from('ssh-rsa')), field(e), field(n)]).toString('base64');
+  const e = Buffer.from([1, 0, 1]);
+  const n1024 = Buffer.concat([Buffer.from([0x00, 0x80]), Buffer.alloc(126, 1)]);
+  assert.equal(isSshKeyLine(RSA_1024), true, 'a real 1024-bit RSA key still passes');
+  const short =
+    'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAQQD/AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQED';
+  for (const [why, line] of [
+    ['a 512-bit modulus', short],
+    ['a 1023-bit modulus', rsa(e, Buffer.concat([Buffer.from([0x7f]), Buffer.alloc(127, 0xff)]))],
+    ['a negative exponent', rsa(Buffer.from([0x80]), n1024)],
+    ['a negative modulus', rsa(e, Buffer.concat([Buffer.from([0x80]), Buffer.alloc(127, 1)]))],
+    ['a zero exponent', rsa(Buffer.from([0]), n1024)],
+    ['a zero modulus', rsa(e, Buffer.alloc(128, 0))],
+    ['an exponent of 1', rsa(Buffer.from([1]), n1024)],
+    ['an even exponent', rsa(Buffer.from([2]), n1024)],
+    ['an even 1024-bit modulus', rsa(e, Buffer.concat([Buffer.from([0x00, 0x80]), Buffer.alloc(125, 1), Buffer.from([0])]))],
+  ] as const) assert.equal(isSshKeyLine(line), false, why);
+});
 test('the door\'s 409 busy is a payment already in flight, not a full machine; the host\'s busy still says full', async () => {
   const notFull = (e: unknown) => !/slot is taken/.test((e as Error).message);
   // The door's tick guard: another payment on this lease has not answered yet (src/door/server.ts tickGuard).

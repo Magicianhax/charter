@@ -7,7 +7,12 @@
 Description=Charter host: compute leases paid by the door over x402 on Base
 # A user unit cannot order against docker.service (a system unit): this After= is ignored.
 # The ExecStartPre below waits for dockerd instead, and reconcile waits again before judging leases.
-After=network-online.target docker.service
+# The Rattle host (charter-host-rattle.service) works on the same data folder, and this host collects by itself. A start of
+# this one stops both first, and one of theirs stops this: Conflicts= with After= is one step for systemd, in that order.
+After=network-online.target docker.service charter-host-rattle.service charter-collector.service
+Conflicts=charter-host-rattle.service charter-collector.service
+# Tries for as long as it takes: a lock that a killed program left can hold a start up for a minute.
+StartLimitIntervalSec=0
 
 [Service]
 EnvironmentFile=%h/.config/charter/env
@@ -18,7 +23,10 @@ Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/sbin:/usr/bin:/bin
 TimeoutStartSec=150
 # `$$` is systemd's escape for a literal `$`.
 ExecStartPre=/bin/sh -c 'for i in $$(seq 1 60); do [ -S /var/run/docker.sock ] && docker info >/dev/null 2>&1 && exit 0; sleep 2; done; exit 1'
-ExecStart=%h/.local/bin/charter-host run
+# The lock is on the data folder, so not even a unit without Conflicts= can be a second host there. The Rattle host takes the same.
+# A second one ends at once with 75, and systemd tries it again. No program is left with the lock: `flock` becomes the host (-F).
+ExecStartPre=/bin/mkdir -p -m 0700 ${CHARTER_DATA_DIR}
+ExecStart=/usr/bin/flock --verbose --no-fork --nonblock --conflict-exit-code 75 ${CHARTER_DATA_DIR}/host.lock %h/.local/bin/charter-host run
 Restart=on-failure
 RestartSec=5
 

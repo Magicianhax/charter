@@ -47,6 +47,31 @@ function refererHost(h: string | undefined): string | undefined {
 /** A path segment that looks like a bearer id: 32+ lowercase hex chars (lease, grant, allowance ids). */
 const ID_SEGMENT = /^[0-9a-f]{32,}$/;
 
+/** Rounds of decoding a segment gets. Each costs the whole segment, so an unlimited loop lets one long URL hold the door up. */
+const MAX_DECODES = 25;
+
+/** The id a segment spells once decoded until it stops changing; undefined when it is nested past MAX_DECODES. */
+function fullyDecoded(seg: string): string | undefined {
+  let decoded = seg;
+  for (let round = 0; round < MAX_DECODES; round++) {
+    let next: string;
+    try {
+      next = decodeURIComponent(decoded);
+    } catch {
+      // An invalid escape (a trailing `%zz`) must not shield the id in
+      // front of it: decode the escapes that are valid and judge what
+      // remains, invalid tail and all, in redactPath.
+      const salvaged = decoded.replace(/%[0-9a-f]{2}/gi, (escape) => String.fromCharCode(parseInt(escape.slice(1), 16)));
+      if (salvaged === decoded) return decoded;
+      decoded = salvaged;
+      continue;
+    }
+    if (next === decoded) return decoded;
+    decoded = next;
+  }
+  return undefined;
+}
+
 /** Replace bearer-looking path segments with `:id`, keeping the route shape for the operator. */
 export function redactPath(p: string): string {
   return p
@@ -54,13 +79,16 @@ export function redactPath(p: string): string {
     .map((seg) => {
       // Express decodes percent-encoding before a route reads its id, so `%61bc…` reaches the lease
       // as the raw id while `req.path` still spells it encoded; judge the decoded segment too.
-      let decoded = seg;
-      try {
-        decoded = decodeURIComponent(seg);
-      } catch {
-        // Not valid percent-encoding: the route cannot read an id out of it either.
-      }
-      return ID_SEGMENT.test(decoded) ? ':id' : seg;
+      // An id respelled in uppercase or encoded twice decodes straight back to the same bearer
+      // id, so judge the fully-decoded, lowercased segment — the log must never keep a
+      // spelling any log reader can turn back into the id.
+      // One nested too deep to judge is hidden as an id too.
+      const spelled = fullyDecoded(seg);
+      if (spelled === undefined) return ':id';
+      const lower = spelled.toLowerCase();
+      // A leftover `%` is an escape that never decoded; if a bearer-length
+      // hex run survives beside it, fail closed rather than log the id raw.
+      return ID_SEGMENT.test(lower) || (lower.includes('%') && /[0-9a-f]{32,}/.test(lower)) ? ':id' : seg;
     })
     .join('/');
 }

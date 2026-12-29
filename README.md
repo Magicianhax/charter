@@ -15,9 +15,11 @@ address.
 **All in on Rattle, money first.** [Rattle](https://github.com/anthropics/rattle) is a Rust-like language whose
 programs carry machine-checked proofs, and Charter is moving its server code to it. In charge now: a small Rattle
 program, [`core/`](core/README.md), beside the TypeScript money rules. When Charter's door pays a host it signs only if both give the
-same number. Still TypeScript: the host program, the door, the other services and signing. `web/` and the tools that
-run on a renter's own machine stay TypeScript. Which rules Rattle has checked, and what each check leaves out:
-https://charterhome.dev/rattle. Rattle is a research preview whose authors say not to use it in production, and
+same number. The host program on Charter's own servers now runs on Rattle ([`rattle/`](rattle/README.md)), and so does the
+program that serves the website. The door's API, the other services and signing are still TypeScript, including the small
+program that collects a host's earnings. A host run by someone else may still run the TypeScript version. The code in
+`web/`, which runs in the browser, and the tools that run on a renter's own machine stay TypeScript. Which rules Rattle
+has checked, and what each check leaves out: https://charterhome.dev/rattle. Rattle is a research preview whose authors say not to use it in production, and
 Charter is not affiliated with Anthropic.
 
 **Rent a home with Rattle in it.** On a host whose offer lists `charter-rattle-home`, a home comes with the toolchain
@@ -382,7 +384,7 @@ top for renters.
      that is never listed.
 4. **Start**: `mkdir -p ~/.config/systemd/user && cp deploy/host/charter-host.service ~/.config/systemd/user/`
    (a new user has no such folder), then
-   `systemctl --user daemon-reload && systemctl --user enable --now charter-host`.
+   `systemctl --user daemon-reload && systemctl --user enable --now charter-host`. (On a server that was switched to the host in Rattle, see `docs/ops.md`, "On a switched server".)
    The host registers itself with the door (`POST /v1/hosts`) at boot, again every minute until accepted,
    and whenever its free home slots change. `charter-host offer --print` shows what it serves.
 5. **The probe.** The door opens a small paid python job on your host (it deposits 0.10 USDC into a channel

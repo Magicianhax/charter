@@ -17,6 +17,20 @@ test('allows public IPv4, including just outside the private ranges', () => {
   }
 });
 
+test('blocks the TEST-NET documentation IPv4 ranges, like the door', () => {
+  for (const a of [
+    '192.0.2.0', '192.0.2.1', '192.0.2.255',
+    '198.51.100.0', '198.51.100.1', '198.51.100.255',
+    '203.0.113.0', '203.0.113.1', '203.0.113.255',
+    '::ffff:192.0.2.1', '::ffff:198.51.100.1', '::ffff:203.0.113.1',
+  ]) {
+    assert.equal(isBlockedAddress(a), true, a);
+  }
+  for (const a of ['192.0.1.1', '192.0.3.1', '198.51.99.1', '198.51.101.1', '203.0.112.1', '203.0.114.1']) {
+    assert.equal(isBlockedAddress(a), false, a);
+  }
+});
+
 test('blocks loopback, unspecified, link-local, ULA and mapped IPv6', () => {
   for (const a of [
     '::1', '::', 'fe80::1', 'febf::1', 'fc00::1', 'fd12:3456::1', 'ff02::1',
@@ -46,7 +60,7 @@ test('a non-IP string is refused', () => {
 });
 
 test('blocks localhost names', () => {
-  for (const h of ['localhost', 'LOCALHOST', 'localhost.', 'a.localhost', 'host.docker.internal', 'host.docker.internal.']) {
+  for (const h of ['localhost', 'LOCALHOST', 'localhost.', 'a.localhost', 'host.docker.internal', 'host.docker.internal.', 'printer.local', 'metadata.internal', 'router.home.arpa', 'home.arpa']) {
     assert.equal(isBlockedHostname(h), true, h);
   }
   assert.equal(isBlockedHostname('example.com'), false);
@@ -85,6 +99,14 @@ test('checkUrl: lookup failure blocks by default and allows when the proxy resol
   const lookup = resolver({});
   assert.equal((await checkUrl('http://abc.onion/', { lookup })).ok, false);
   assert.equal((await checkUrl('http://abc.onion/', { lookup, lookupFailure: 'allow' })).ok, true);
+});
+
+test('checkUrl blocks local-use names even when the proxy resolves', async () => {
+  const boom = async () => assert.fail('lookup must not run');
+  for (const u of ['http://printer.local/', 'http://metadata.internal/', 'http://router.home.arpa/']) {
+    const r = await checkUrl(u, { lookup: boom, lookupFailure: 'allow' });
+    assert.equal(r.ok, false, u);
+  }
 });
 
 test('checkUrl refuses other schemes but lets data and about through', async () => {

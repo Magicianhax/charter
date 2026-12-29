@@ -1,0 +1,536 @@
+//! The web names of homes: `h<home id>.<CHARTER_HOME_WEB_DOMAIN>`, as src/host/web.ts answers them. Caddy ends TLS, asks `/ask` here whether a name may have a
+//! certificate, and sends the requests here, on a port of 127.0.0.1 that is not the door's.
+//!
+//! A request goes to the home that its `Host` names, at that home's own port on this machine, and to nothing else. With `WEB=static`, or when nothing in the home
+//! answers a GET, the answer is a file from the host's copy of the published folder (copies.rt). A home that is asleep, off, closed or not up is not asked, and no
+//! request wakes one: anyone can send it, and the renter pays for the time awake.
+//!
+//! **Whether a home may be served is asked again** once the connection to it is there and before a byte is sent, and every 2 seconds after that. So a home that is taken down is cut off
+//! within 5 seconds, and a port that became another's in between gets nothing.
+//!
+//! **It can't hold up a tick.** It has its own thread to accept, its own limits on connections and memory, and shares only the records with the rest, which it holds for as long
+//! as one look takes. No contract speaks of any of this.
+
+use std::fs;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicUsize;
+use std::thread::{self, Builder};
+use std::time::Duration;
+
+use crate::base::http::head::{Request, is_called, write_response};
+use crate::base::http::relay::{self, Relayed, Waits};
+use crate::base::http::wide::Values;
+use crate::base::http::server::{Bad, Place, STACK, linger, next_request, says};
+use crate::copies::{Copies, Read, Times};
+use crate::host::Host;
+use crate::lease::{State, web_off, web_static};
+use crate::shapes::is_hex;
+use crate::site::{self, Given, note};
+use crate::sleep::asleep;
+
+/// Connections at once, and requests at once to one home.
+const CONNECTIONS: usize = 256;
+const OF_ONE_HOME: u64 = 64;
+/// More places, for the question of Caddy alone, when all of those are taken, and how long the head of one may take. Caddy is on this machine and sends it at once.
+const QUESTIONS: usize = 8;
+const QUESTION_MS: u64 = 250;
+/// What the rest of the host may need of the files that Linux lets it open, and how many a connection here has: to the client, to the home, and what waits for both.
+const OTHER_FILES: usize = 400;
+const FILES_EACH: usize = 3;
+
+const HEAD_MS: u64 = 10000;
+/// Longer than Caddy keeps an idle connection, so that it is the one to close.
+const IDLE_MS: u64 = 125000;
+const REQUESTS: u64 = 1000;
+/// For a short answer, which fits into what Linux holds for a connection, and for one that the thread writes which accepts.
+const NOTE_MS: u64 = 5000;
+const AT_ONCE_MS: u64 = 10;
+const PAUSE_MS: u64 = 100;
+const TIDY_MS: u64 = 60000;
+
+/// The homes' ports for SSH, and how far above it that for the web is: slots.rt and boxes.rt.
+const FIRST_PORT: u16 = 22000;
+const LAST_PORT: u16 = 22099;
+const ABOVE_SSH: u16 = 1000;
+
+/// A minute for the head of an answer, as in TypeScript. The others are this host's own. At 8 KiB a second, 64 kbit, a client has the 20 MiB that may be published after 43 minutes, and
+/// 5 minutes more are for pauses. TypeScript has no such limit.
+pub const WAITS: Waits = Waits { answer_ms: 60000, request_ms: 300000, taken_ms: 300000, least_rate: 8192, still_ms: 2000 };
+
+#[derive(Drop)]
+pub struct Web {
+    host: Arc<Host>,
+    domain: String,
+    waits: Waits,
+    copies: Copies,
+    /// How many requests to each home are open.
+    open: Mutex<Vec<(String, u64)>>,
+}
+
+/// What there is at a name now.
+#[derive(Drop, Clone)]
+enum Look {
+    Nobody,
+    /// It has no web address.
+    Off,
+    /// No lease runs in it, or its box is not up.
+    Stopped,
+    /// Until then, if it is known.
+    Asleep(Option<u64>),
+    /// Its published files, and nothing else.
+    Static { lease: String },
+    At { lease: String, port: u16 },
+}
+
+/// Whether the connection takes another request.
+#[derive(Clone, Copy)]
+enum Then {
+    Next,
+    Close,
+}
+
+impl Web {
+    pub fn new(host: Arc<Host>, domain: &str, waits: Waits, times: Times) -> Web {
+        Web { host, domain: domain.to_string(), waits, copies: Copies::new(times), open: Mutex::new(Vec::new()) }
+    }
+
+    fn look(&self, home_id: &str) -> Look {
+        let host = &self.host;
+        host.records.with(|r| {
+            let Some(home) = r.home(home_id) else { return Look::Nobody; };
+            for l in r.leases() {
+                let Some(id) = &l.home_id else { continue; };
+                if id.as_str() != home_id || !matches!(l.state, State::Running) {
+                    continue;
+                }
+                if web_off(l) {
+                    return Look::Off;
+                }
+                if asleep(l) {
+                    return Look::Asleep(match &l.sleep {
+                        Some(sleep) => sleep.schedule.wake_at,
+                        None => None,
+                    });
+                }
+                if host.is_down(l) {
+                    return Look::Stopped;
+                }
+                if web_static(l) {
+                    return Look::Static { lease: l.id.clone() };
+                }
+                if home.port < FIRST_PORT || home.port > LAST_PORT {
+                    return Look::Stopped;
+                }
+                return Look::At { lease: l.id.clone(), port: home.port.saturating_add(ABOVE_SSH) };
+            }
+            Look::Stopped
+        })
+    }
+
+    fn is_still(&self, home_id: &str, was: &Look) -> bool {
+        match (self.look(home_id), was) {
+            (Look::Static { lease }, Look::Static { lease: before }) => lease.as_str() == before.as_str(),
+            (Look::At { lease, port }, Look::At { lease: before, port: port_before }) => lease.as_str() == before.as_str() && port == *port_before,
+            _ => false,
+        }
+    }
+
+    /// The home that a `Host` names, with a port after it or not.
+    fn home_id(&self, name: &str) -> Option<String> {
+        let name = name.to_ascii_lowercase();
+        let mut name = name.as_str();
+        if let Some((before, port)) = name.rsplit_once(':') {
+            if crate::config::digits(port).is_some() {
+                name = before;
+            }
+        }
+        let first = name.strip_suffix(self.domain.as_str())?.strip_suffix(".")?.strip_prefix("h")?;
+        if is_hex(first, 16) { Some(first.to_string()) } else { None }
+    }
+
+    /// Whether Caddy may get a certificate for the name that it asks about.
+    fn may_have_certificate(&self, target: &str) -> bool {
+        let Some((_, query)) = target.split_once('?') else { return false; };
+        let mut rest = query;
+        loop {
+            let (one, after) = match rest.split_once('&') {
+                Some((one, after)) => (one, Some(after)),
+                None => (rest, None),
+            };
+            if let Some(name) = one.strip_prefix("domain=") {
+                let Some(id) = self.home_id(name) else { return false; };
+                return !matches!(self.look(id.as_str()), Look::Nobody | Look::Off);
+            }
+            let Some(after) = after else { return false; };
+            rest = after;
+        }
+    }
+
+    /// The answer to Caddy.
+    fn certificate<'a>(&self, target: &str) -> Given<'a> {
+        if self.may_have_certificate(target) { note(200, "ok") } else { nobody() }
+    }
+
+    /// False if as many are open as may be.
+    fn enter(&self, home_id: &str) -> bool {
+        let mut open = self.open.lock();
+        for (id, count) in open.as_mut_slice() {
+            if id.as_str() == home_id {
+                if *count >= OF_ONE_HOME {
+                    return false;
+                }
+                *count = count.saturating_add(1);
+                return true;
+            }
+        }
+        open.push((home_id.to_string(), 1));
+        true
+    }
+
+    fn leave(&self, home_id: &str) {
+        let mut open = self.open.lock();
+        let mut rest: Vec<(String, u64)> = Vec::new();
+        for (id, count) in std::mem::replace(&mut *open, Vec::new()) {
+            let count = if id.as_str() == home_id { count.saturating_sub(1) } else { count };
+            if count > 0 {
+                rest.push((id, count));
+            }
+        }
+        *open = rest;
+    }
+}
+
+/// Starts to answer on this listener, on threads of its own.
+#[unconfined]
+pub fn start(web: Arc<Web>, listener: TcpListener) -> std::io::Result<()> {
+    let of = web.clone();
+    Builder::new().spawn(move || {
+        loop {
+            let _ = thread::try_sleep(Duration::from_millis(TIDY_MS));
+            if let Some(now) = crate::now() {
+                of.copies.tidy(now);
+            }
+            std::alloc::release_kept();
+        }
+    })?;
+    let most = connections();
+    if most < CONNECTIONS {
+        let mut line = "web names have at most ".to_string();
+        line.push_str(most.to_string().as_str());
+        line.push_str(" connections at once and not 256: that needs a limit on open files of 1168 or more (LimitNOFILE)");
+        crate::host::log(line.as_str());
+    }
+    Builder::new().spawn(move || accept(&web, &listener, most))?;
+    Ok(())
+}
+
+/// How many connections there may be at once, so that the rest of the host still has files to open.
+#[unconfined]
+fn connections() -> usize {
+    let Ok(text) = fs::read_to_string("/proc/self/limits") else { return CONNECTIONS / 4; };
+    for line in text.as_str().lines() {
+        let Some(rest) = line.strip_prefix("Max open files") else { continue; };
+        let rest = rest.trim_ascii();
+        let soft = match rest.split_once(' ') {
+            Some((soft, _)) => soft,
+            None => rest,
+        };
+        if soft == "unlimited" {
+            return CONNECTIONS;
+        }
+        let Some(files) = crate::config::digits(soft) else { break; };
+        let most = usize::try_from(files).unwrap_or(0).saturating_sub(OTHER_FILES) / FILES_EACH;
+        return if most > CONNECTIONS { CONNECTIONS } else if most < 16 { 16 } else { most };
+    }
+    CONNECTIONS / 4
+}
+
+#[unconfined]
+fn accept(web: &Arc<Web>, listener: &TcpListener, most: usize) {
+    let open = Arc::new(AtomicUsize::new(0));
+    let questions = Arc::new(AtomicUsize::new(0));
+    loop {
+        let Ok((stream, _)) = listener.accept() else {
+            let _ = thread::try_sleep(Duration::from_millis(PAUSE_MS));
+            continue;
+        };
+        let (place, is_full) = match Place::take(&open, most) {
+            Some(place) => (Some(place), false),
+            None => (Place::take(&questions, QUESTIONS), true),
+        };
+        let Some(place) = place else {
+            send_at_once(&stream);
+            continue;
+        };
+        let web = web.clone();
+        // One that is refused a thread is dropped, and its place is free again.
+        let _ = Builder::new().stack_size(STACK).spawn(move || {
+            if is_full {
+                answer_question(&web, &stream);
+            } else {
+                converse(&web, &stream);
+            }
+            drop(stream);
+            drop(place);
+        });
+    }
+}
+
+/// Says that there is no place, in a time that no client can make longer.
+#[unconfined]
+fn send_at_once(stream: &TcpStream) {
+    if let Some(bytes) = written(&no_place(), false, true) {
+        let _ = relay::put(stream, bytes.as_slice(), AT_ONCE_MS);
+    }
+}
+
+fn no_place<'a>() -> Given<'a> {
+    note(503, "Too many connections are open.")
+}
+
+/// Answers one request where there is no place for more: whether a name may have a certificate, and nothing else. It does not wait for the client to close.
+#[unconfined]
+fn answer_question(web: &Web, stream: &TcpStream) {
+    let mut buffer: Vec<u8> = Vec::new();
+    let Ok((request, _)) = next_request(stream, &mut buffer, QUESTION_MS) else { return; };
+    let is_question = relay::may_pass(&request) && web.home_id(host_of(&request)).is_none() && asks_for_certificate(request.target.as_str());
+    let given = if is_question { web.certificate(request.target.as_str()) } else { no_place() };
+    if let Some(bytes) = written(&given, request.method.as_str() == "HEAD", true) {
+        let _ = relay::put(stream, bytes.as_slice(), AT_ONCE_MS);
+    }
+}
+
+fn asks_for_certificate(target: &str) -> bool {
+    target == "/ask" || target.starts_with("/ask?")
+}
+
+/// Answers the requests of one connection.
+#[unconfined]
+fn converse(web: &Web, stream: &TcpStream) {
+    if stream.set_nodelay(true).is_err() {
+        return;
+    }
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut left = REQUESTS;
+    loop {
+        let (request, values) = match next_request(stream, &mut buffer, HEAD_MS) {
+            Ok(it) => it,
+            Err(Bad::Gone) => return,
+            Err(_) => {
+                say(stream, &note(400, "Bad request."), false, true);
+                return;
+            }
+        };
+        left = left.saturating_sub(1);
+        let closes = left == 0 || request.is_old || says(request.headers.as_slice(), b"connection", b"close");
+        if matches!(answer(web, stream, &mut buffer, &request, &values, closes), Then::Close) {
+            return;
+        }
+        drop(request);
+        drop(values);
+        std::alloc::release_kept();
+        if !relay::waits_for_next(stream, &mut buffer, IDLE_MS) {
+            return;
+        }
+    }
+}
+
+#[unconfined]
+fn answer(web: &Web, stream: &TcpStream, buffer: &mut Vec<u8>, request: &Request, values: &Values, closes: bool) -> Then {
+    let is_head = request.method.as_str() == "HEAD";
+    if !relay::may_pass(request) {
+        return say(stream, &note(400, "Bad request."), is_head, true);
+    }
+    let is_last = closes;
+    // A body that nobody reads here would be taken for the next request.
+    let closes = closes || relay::has_body(request);
+    let target = request.target.as_str();
+    let Some(home_id) = web.home_id(host_of(request)) else {
+        // Another reader takes what follows two slashes for the name of a host.
+        if target.starts_with("//") || target.starts_with("/\\") {
+            return say(stream, &note(400, "Bad request."), is_head, true);
+        }
+        let given = if asks_for_certificate(target) { web.certificate(target) } else { nobody() };
+        return say(stream, &given, is_head, closes);
+    };
+    let id = home_id.as_str();
+    let look = web.look(id);
+    if !matches!(look, Look::Static { .. } | Look::At { .. }) {
+        return say(stream, &refusal(&look), is_head, closes);
+    }
+    if !web.enter(id) {
+        return say(stream, &note(503, "Too many requests to this home are open."), is_head, closes);
+    }
+    let then = match &look {
+        Look::At { port, .. } => pass(web, stream, buffer, request, values, id, &look, *port, is_last),
+        _ => serve(web, stream, request, id, &look, closes),
+    };
+    web.leave(id);
+    then
+}
+
+fn host_of(request: &Request) -> &str {
+    for (name, value) in request.headers.as_slice() {
+        if is_called(name.as_bytes(), b"host") {
+            return value.as_str();
+        }
+    }
+    ""
+}
+
+/// Passes a request to the home.
+#[unconfined]
+fn pass(web: &Web, stream: &TcpStream, buffer: &mut Vec<u8>, request: &Request, values: &Values, id: &str, look: &Look, port: u16, is_last: bool) -> Then {
+    let is_late = match relay::pass(stream, buffer, request, values, port, is_last, web.waits, &|| web.is_still(id, look)) {
+        Relayed::Done { goes_on: true } => return Then::Next,
+        Relayed::Done { goes_on: false } => {
+            linger(stream);
+            return Then::Close;
+        }
+        Relayed::Cut => {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Then::Close;
+        }
+        Relayed::NoAnswer { is_late } => is_late,
+    };
+    let closes = is_last || relay::has_body(request);
+    let is_head = request.method.as_str() == "HEAD";
+    if !web.is_still(id, look) {
+        return say(stream, &refusal(&web.look(id)), is_head, closes);
+    }
+    if !is_late && (is_head || request.method.as_str() == "GET") {
+        return serve(web, stream, request, id, look, closes);
+    }
+    say(stream, &nothing_answers(), is_head, closes)
+}
+
+fn nobody<'a>() -> Given<'a> {
+    note(404, "There is no home at this name.")
+}
+
+fn nothing_answers<'a>() -> Given<'a> {
+    note(502, "Nothing in this home is answering on port 8080.")
+}
+
+/// Answers from the published files. Where the home's own server is asked first, no files is no answer.
+#[unconfined]
+fn serve(web: &Web, stream: &TcpStream, request: &Request, id: &str, look: &Look, closes: bool) -> Then {
+    let is_head = request.method.as_str() == "HEAD";
+    let (lease, is_static) = match look {
+        Look::Static { lease } => (lease.as_str(), true),
+        Look::At { lease, .. } => (lease.as_str(), false),
+        _ => return say(stream, &refusal(look), is_head, closes),
+    };
+    let read = web.copies.read(&web.host, lease);
+    // That took a while.
+    if !web.is_still(id, look) {
+        return say(stream, &refusal(&web.look(id)), is_head, closes);
+    }
+    let Some(read) = read else {
+        return say(stream, &if is_static { note(503, "The files published here cannot be read right now.") } else { nothing_answers() }, is_head, closes);
+    };
+    if !is_static && matches!(read, Read::Nothing) {
+        return say(stream, &nothing_answers(), is_head, closes);
+    }
+    let given = site::answer(read.published(), request.method.as_str(), request.target.as_str());
+    let Some(head) = head_of(&given, closes) else { return Then::Close; };
+    let body: &[u8] = if is_head { &[] } else { given.body.bytes() };
+    if !relay::give(stream, head.as_slice(), body, web.waits, &|| !read.is_given_up() && web.is_still(id, look)) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Then::Close;
+    }
+    if !closes {
+        return Then::Next;
+    }
+    linger(stream);
+    Then::Close
+}
+
+/// What a home answers that may not be served. One that is there again, and is another than before, is not running for this request.
+#[unconfined]
+fn refusal<'a>(look: &Look) -> Given<'a> {
+    match look {
+        Look::Nobody => nobody(),
+        Look::Off => note(404, "This home has no web address."),
+        Look::Asleep(until) => {
+            let (Some(until), Some(now)) = (*until, crate::now()) else { return note(503, "This home is asleep."); };
+            let mut text = "This home is asleep".to_string();
+            if let Some(time) = written_time(until) {
+                text.push_str(" until ");
+                text.push_str(time.as_str());
+            }
+            text.push('.');
+            let mut given = note(503, text.as_str());
+            let seconds = until.saturating_sub(now).saturating_add(999) / 1000;
+            given.headers.push(("retry-after", (if seconds == 0 { 1 } else { seconds }).to_string()));
+            given
+        }
+        _ => note(503, "This home is not running."),
+    }
+}
+
+/// Sends a short answer.
+#[unconfined]
+fn say(stream: &TcpStream, given: &Given<'_>, is_head: bool, closes: bool) -> Then {
+    let Some(bytes) = written(given, is_head, closes) else { return Then::Close; };
+    if !relay::put(stream, bytes.as_slice(), NOTE_MS) {
+        return Then::Close;
+    }
+    if !closes {
+        return Then::Next;
+    }
+    linger(stream);
+    Then::Close
+}
+
+fn written(given: &Given<'_>, is_head: bool, closes: bool) -> Option<Vec<u8>> {
+    let mut out = head_of(given, closes)?;
+    if !is_head {
+        out.extend_from_slice(given.body.bytes());
+    }
+    Some(out)
+}
+
+fn head_of(given: &Given<'_>, closes: bool) -> Option<Vec<u8>> {
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    for (name, value) in given.headers.as_slice() {
+        headers.push((*name, value.as_str()));
+    }
+    if closes {
+        headers.push(("Connection", "close"));
+    }
+    write_response(given.status, headers.as_slice(), given.body.bytes().len())
+}
+
+// ---- Time
+
+/// `Date.toISOString` of a time in milliseconds since 1970. None after the year 9999.
+fn written_time(ms: u64) -> Option<String> {
+    if ms > 253402300799999 {
+        return None;
+    }
+    let seconds = ms / 1000;
+    let (days, second) = (seconds / 86400, seconds % 86400);
+    // Counted from the first of March of the year 0, so that a leap day is the last of its year. An era has 400 years.
+    let days = days.saturating_add(719468);
+    let (era, day) = (days / 146097, days % 146097);
+    let year = (day.saturating_sub(day / 1460).saturating_add(day / 36524).saturating_sub(day / 146096)) / 365;
+    let day = day.saturating_sub((year.saturating_mul(365).saturating_add(year / 4)).saturating_sub(year / 100));
+    let month = (day.saturating_mul(5).saturating_add(2)) / 153;
+    let date = day.saturating_sub((month.saturating_mul(153).saturating_add(2)) / 5).saturating_add(1);
+    let month = if month < 10 { month.saturating_add(3) } else { month.saturating_sub(9) };
+    let year = year.saturating_add(era.saturating_mul(400)).saturating_add(if month <= 2 { 1 } else { 0 });
+    let mut out = String::new();
+    for (n, width, mark) in [(year, 4, '-'), (month, 2, '-'), (date, 2, 'T'), (second / 3600, 2, ':'), (second / 60 % 60, 2, ':'), (second % 60, 2, '.'), (ms % 1000, 3, 'Z')] {
+        let digits = n.to_string();
+        let mut missing: usize = width;
+        while missing > digits.len() {
+            out.push('0');
+            missing = missing.saturating_sub(1);
+        }
+        out.push_str(digits.as_str());
+        out.push(mark);
+    }
+    Some(out)
+}

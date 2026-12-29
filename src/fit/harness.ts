@@ -18,7 +18,7 @@ export const OUTPUT_MARK = 'FITOUTPUT';
  * It reads memory in use before, the highest reading while the script runs (one reading a second), and the
  * reading SETTLE_SECONDS after it ends; the disk in use before and after; the exit code and the seconds it took.
  */
-export function harnessScript(): string {
+export function harnessScript(settleSeconds: number = SETTLE_SECONDS): string {
   return `set -u
 mem_used() { awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}END{print int((t-a)/1024)}' /proc/meminfo; }
 disk_used() { df -Pm "$HOME" | awk 'NR==2{print $3}'; }
@@ -34,13 +34,20 @@ timeout -k 5 ${SCRIPT_SECONDS} sh "$HOME/fit-script" > "$D/out" 2>&1 < /dev/null
 code=$?
 t1=$(date +%s)
 kill "$S" 2>/dev/null
-sleep ${SETTLE_SECONDS}
+sleep ${settleSeconds}
+# The captured output is the harness's own file, not the script's disk use:
+# keep only its tail and empty it before the after readings, or a chatty
+# install script is reported as using its whole log's worth of disk. This
+# runs after the settle so output a leftover process writes during it is
+# neither counted as disk nor missing from the tail.
+tail -c ${OUTPUT_TAIL_BYTES} "$D/out" > "$D/tail"
+: > "$D/out"
 after=$(mem_used)
 d1=$(disk_used)
 peak=$(cat "$D/peak")
 echo "${REPORT_MARK} base=$base peak=$peak after=$after disk0=$d0 disk1=$d1 code=$code secs=$((t1 - t0))"
 echo "${OUTPUT_MARK}"
-tail -c ${OUTPUT_TAIL_BYTES} "$D/out"
+cat "$D/tail"
 `;
 }
 
@@ -83,7 +90,7 @@ export function parseReport(raw: string): FitReport {
   // A script that ignores the timeout's TERM is KILLed after the 5 s grace and `timeout` reports 137,
   // the same code as an OOM kill; only that path runs to SCRIPT_SECONDS + 5, so the seconds tell them apart.
   const verdict: Verdict =
-    code === 0 ? 'fits' : code === 124 || (code === 137 && secs >= SCRIPT_SECONDS + 5) ? 'timed_out' : code === 137 ? 'killed' : 'script_failed';
+    code === 0 ? 'fits' : (code === 124 && secs >= SCRIPT_SECONDS) || (code === 137 && secs >= SCRIPT_SECONDS + 5) ? 'timed_out' : code === 137 ? 'killed' : 'script_failed';
   const summary =
     verdict === 'fits'
       ? `The script ended with exit code 0. Memory in use peaked at ${peak} MiB of ${HOME_MEMORY_MIB} and was ${after} MiB ${SETTLE_SECONDS} seconds after it ended.`

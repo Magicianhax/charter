@@ -198,6 +198,11 @@ pub fn take_chunks(stream: &TcpStream, buffer: &mut Vec<u8>, limit: usize, until
     }
 }
 
+/// Where the first blank line ends, with the end of the line before it.
+pub fn head_end(bytes: &[u8]) -> Option<usize> {
+    blank_line(bytes, 0)
+}
+
 /// Where the first blank line ends that starts at `from` or later, with the end of the line before it.
 fn blank_line(bytes: &[u8], from: usize) -> Option<usize> {
     let mut i = from;

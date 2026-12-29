@@ -1,0 +1,497 @@
+//! What each path answers. The paths are those of src/host/http.ts, and only as they are written here: Express also takes them in
+//! capitals and with a slash at the end.
+//!
+//! A new route of a lease goes in `is_lease_route`, and in `answer` behind `admit`. What each does is in leasing.rt. The one that is paid is `paid`.
+
+use std::marker::Unconditional;
+use std::thread::{self, Builder};
+use std::time::Duration;
+
+use crate::admit::{self, admit, is_get, only};
+use crate::base::base64;
+use crate::base::http::head::{Request, cut};
+use crate::base::http::server::Answer;
+use crate::base::json::{self, Json};
+use crate::base::sha256::hex;
+use crate::base::signer::{Address, checksummed};
+use crate::channels::{self, Charged, Place, Record, Reservation, Trouble};
+use crate::config::Config;
+use crate::facilitator::{self, Deposited, PayBad};
+use crate::host::Host;
+use crate::lease::lease_tick_price;
+use crate::leasing;
+use crate::offer::{self, add, number};
+use crate::payment::{self, Kind, NETWORK, Numbers, Payment, Refusal, Terms, Verdict, Verified, channel_id, judge, requirements, write_id};
+
+/// How often a payment is judged when the channel's record changes under it.
+const TRIES: u8 = 3;
+
+/// The pause before a reservation that could not be ended is tried again.
+const FREE_EVERY_MS: u64 = 1000;
+
+/// The reasons of the library that the door's client knows (`Err..` of @x402/evm 2.28.0).
+const MISMATCH: &str = "invalid_batch_settlement_evm_cumulative_amount_mismatch";
+const BUSY: &str = "invalid_batch_settlement_evm_channel_busy";
+
+/// What is after `/v1/leases` and its slash in the path of a request that has to be the door's, or the answer to any other, for which no body counts.
+#[unconfined]
+fn route<'a>(host: &Host, request: &'a Request, now: u64) -> Result<&'a [u8], Answer> {
+    let path = match cut(request.target.as_bytes(), b'?') {
+        Some((path, _)) => path,
+        None => request.target.as_bytes(),
+    };
+    if is_get(request) {
+        if path == b"/v1/health" {
+            let mut members: Vec<(String, Json)> = Vec::new();
+            offer::add(&mut members, "ok", Json::Bool(true));
+            return Err(Answer::json(200, &Json::Obj(members)));
+        }
+        if path == b"/v1/offer" {
+            return Err(Answer::json(200, &offer::json(&host.c, host.free_homes(now), now)));
+        }
+    }
+    match path.strip_prefix(b"/v1/leases") {
+        Some(rest) if rest.len() == 0 && request.method.as_str() == "POST" => Ok(rest),
+        Some(rest) => match rest.strip_prefix(b"/") {
+            Some(rest) if is_lease_route(request, rest) => Ok(rest),
+            _ => Err(Answer::error(404, "not_found")),
+        },
+        None => Err(Answer::error(404, "not_found")),
+    }
+}
+
+fn not_let_in(why: admit::Refusal) -> Answer {
+    match why {
+        admit::Refusal::BadRequest => Answer::error(400, "bad_request"),
+        admit::Refusal::NotDoor => Answer::error(401, "not_door"),
+    }
+}
+
+/// The answer to a request that can't be the door's, before its body is read, so that strangers with slow bodies do not take the places that the door
+/// needs. None if the body has to be read.
+#[unconfined]
+pub fn refuse(host: &Host, request: &Request, now: u64) -> Option<Answer> {
+    match route(host, request, now) {
+        Err(answer) => Some(answer),
+        Ok(_) => admit::without_body(request).err().map(not_let_in),
+    }
+}
+
+/// Answers one request. `now` is in milliseconds.
+#[unconfined]
+pub fn answer(host: &Host, request: &Request, body: &[u8], now: u64) -> Answer {
+    let rest = match route(host, request, now) {
+        Ok(rest) => rest,
+        Err(answer) => return answer,
+    };
+    let door = host.door();
+    let said = match admit(request, body, host.c.host_url.as_str(), door, now) {
+        Err(why) => return not_let_in(why),
+        Ok(said) => said,
+    };
+    // Nobody is let in while the door is not known.
+    let Some(door) = door else { return Answer::error(401, "not_door"); };
+    if rest.len() == 0 {
+        return leasing::open(host, &said, now);
+    }
+    let (id, name) = match cut(rest, b'/') {
+        Some((id, name)) => (id, name),
+        None => (rest, b"".as_slice()),
+    };
+    // An unknown lease is refused before anything else is said of the request, so it never asks for a payment.
+    let Ok(id) = str::from_utf8(id) else { return Answer::error(404, "not_found"); };
+    let Some(price) = host.records.with(|r| r.lease(id).map(|l| lease_tick_price(l, host.c.tick_price))) else {
+        return Answer::error(404, "not_found");
+    };
+    match name {
+        b"" => leasing::status(host, id),
+        b"ticks" => {
+            if let Some(answer) = leasing::refuse_tick(host, id) {
+                return answer;
+            }
+            let index = leasing::index_of(&said);
+            paid(
+                &host.c,
+                &host.place,
+                door,
+                price,
+                request,
+                || leasing::credit(host, id, index),
+                || leasing::charged(host, id, index),
+                || leasing::take_back(host, id, index),
+            )
+        }
+        b"web" => leasing::web(host, id, &said),
+        b"sleep" => leasing::sleep(host, id, &said),
+        b"wake" => leasing::wake(host, id),
+        _ => match name.strip_prefix(b"output/") {
+            Some(part) => match str::from_utf8(part) {
+                Ok(part) => leasing::output(host, id, part),
+                Err(_) => Answer::error(404, "not_found"),
+            },
+            None => Answer::error(404, "not_found"),
+        },
+    }
+}
+
+// ---- What is paid
+
+/// Answers a tick of a lease that is there, from the door, for `price` micro-USDC: nothing, 402, or what `credit` answers once it is paid.
+///
+/// `credit` gives the interval, and is called once at most, when the payment is judged and holds its channel. If it answers 400 or
+/// more it must have given nothing, and nothing is charged. After any other answer one of the two others is called, once: `charged` if the payment was
+/// charged, and `take_back` if not, which undoes what `credit` gave.
+/// None may hold a lock when it returns, since the facilitator may be asked for up to 3 minutes after `credit`: twice 90 seconds. A
+/// reservation lasts 5 minutes, and the charge may wait 5 seconds for a lock, so `credit` has to be done within about 110 seconds. After a
+/// longer one the channel can go to another payment, also one for the same tick, and then nothing is charged for this one: tries.rt says what
+/// `take_back` does then.
+///
+/// The order is that of "A paid tick" in docs/superpowers/specs/2026-12-23-rattle-stage-3-host-design.md. No contract says it. Once
+/// `credit` is called all of the rest is done, whether or not the door still waits: nothing here looks at the connection.
+#[unconfined]
+pub fn paid<C, D, T>(
+    c: &Config,
+    place: &Place,
+    door: Address,
+    price: u64,
+    request: &Request,
+    credit: C,
+    charged: D,
+    take_back: T,
+) -> Answer
+where
+    C: FnOnce() -> Answer + Unconditional + Drop,
+    D: FnOnce() + Unconditional + Drop,
+    T: FnOnce() + Unconditional + Drop,
+    requires credit_never_panics { (call : _) → C-FnOnce.call_once-allows call credit tt panic → ⊥ }
+    requires credit_drops { (call : _) → C-Drop.drop-allows call credit panic → ⊥ }
+    requires charged_never_panics { (call : _) → D-FnOnce.call_once-allows call charged tt panic → ⊥ }
+    requires charged_drops { (call : _) → D-Drop.drop-allows call charged panic → ⊥ }
+    requires take_back_never_panics { (call : _) → T-FnOnce.call_once-allows call take_back tt panic → ⊥ }
+    requires take_back_drops { (call : _) → T-Drop.drop-allows call take_back panic → ⊥ }
+    panics_only_if { ⊥ }
+{
+    let Some(terms) = Terms::new(door, c.pay_to.as_str(), c.claim_address, price) else { return internal(); };
+    let headers = request.headers.as_slice();
+    let header = only(headers, b"payment-signature");
+    // As `paymentIdOf` of src/x402/seller.ts: with both, two programs might each read another one.
+    if admit::count(headers, b"payment-signature") > 0 && admit::count(headers, b"x-payment") > 0 {
+        return Answer::error(403, "not_door");
+    }
+    let payment = match header {
+        Some(it) => payment::read(it),
+        None => None,
+    };
+    let Some(payment) = payment else { return wanted(request, "Payment required", requirements(&terms)); };
+    let reservation = match hold(c, place, &terms, request, &payment) {
+        Ok(it) => it,
+        Err(answer) => return answer,
+    };
+
+    let answer = credit();
+    if answer.status >= 400 {
+        free(place, reservation);
+        return answer;
+    }
+    match charge(c, place, &reservation, &terms, &payment) {
+        Ok((booked, deposited)) => {
+            charged();
+            with_receipt(answer, &terms, &reservation.channel, booked, deposited)
+        }
+        Err(why) => {
+            failed(&reservation.channel, why);
+            take_back();
+            free(place, reservation);
+            internal()
+        }
+    }
+}
+
+/// Judges a payment, with the facilitator where it has to be asked, and holds its channel for it. The error is what to answer.
+#[unconfined]
+fn hold(c: &Config, place: &Place, terms: &Terms, request: &Request, payment: &Payment) -> Result<Reservation, Answer> {
+    let id = channel_id(&payment.channel);
+    let mut seen: Option<Verified> = None;
+    let mut left = TRIES;
+    while left > 0 {
+        left -= 1;
+        let record = match channels::load(place, &id) {
+            Ok(it) => it,
+            Err(trouble) => return Err(broken(&id, trouble)),
+        };
+        let standing = match &record {
+            Some(it) => Some(it.standing),
+            None => None,
+        };
+        let Some(now) = crate::now() else { return Err(internal()); };
+        match judge(terms, payment, standing, seen, now) {
+            Ok(Verdict::Charge(_)) => {}
+            Ok(Verdict::Ask) => match facilitator::verify(c.egress_facilitator_port, terms, payment) {
+                Ok(it) => seen = Some(it),
+                Err(PayBad::No(reason)) => return Err(wanted(request, reason.as_str(), requirements(terms))),
+                Err(PayBad::Failed(why)) => {
+                    failed(&id, why);
+                    return Err(internal());
+                }
+            },
+            // A reserved record has the balance from before what it is reserved for, and that may be a deposit which is on the chain by now.
+            Err(Refusal::Balance) if is_reserved(record.as_ref(), now) => return Err(wanted(request, BUSY, requirements(terms))),
+            Err(refusal) => return Err(refused(request, terms, refusal, &id, record.as_ref())),
+        }
+        // The question may have taken long.
+        let Some(now) = crate::now() else { return Err(internal()); };
+        match channels::reserve(place, terms, payment, record.is_some(), seen, now) {
+            Ok(it) => return Ok(it),
+            Err(Trouble::Busy) => return Err(wanted(request, BUSY, requirements(terms))),
+            // The record is another one by now.
+            Err(Trouble::Changed) | Err(Trouble::Ask) => {}
+            Err(Trouble::Refused(refusal)) => {
+                return Err(match channels::load(place, &id) {
+                    Ok(record) => refused(request, terms, refusal, &id, record.as_ref()),
+                    Err(trouble) => broken(&id, trouble),
+                });
+            }
+            Err(trouble) => return Err(broken(&id, trouble)),
+        }
+    }
+    failed(&id, "its record kept changing");
+    Err(internal())
+}
+
+fn is_reserved(record: Option<&Record>, now: u64) -> bool {
+    match record {
+        Some(it) => match &it.pending {
+            Some(pending) => pending.expires_at > now,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Puts a deposit on the chain, if the payment is one, and charges what was reserved. The error says why nothing is charged. A deposit
+/// may be on the chain after it: it stays in the channel, and the facilitator sees it when it is asked about the next payment.
+#[unconfined]
+fn charge(c: &Config, place: &Place, reservation: &Reservation, terms: &Terms, payment: &Payment) -> Result<(Charged, Option<Deposited>), &'static str> {
+    let deposited = match payment.kind {
+        Kind::Voucher => None,
+        Kind::Deposit { .. } => match facilitator::settle(c.egress_facilitator_port, terms, payment) {
+            Ok(it) => Some(it),
+            Err(PayBad::No(reason)) => {
+                failed(&reservation.channel, reason.as_str());
+                return Err("the facilitator did not settle the deposit");
+            }
+            Err(PayBad::Failed(why)) => return Err(why),
+        },
+    };
+    let settled = match &deposited {
+        Some(it) => it.settled,
+        None => None,
+    };
+    let Some(now) = crate::now() else { return Err("can't read the clock"); };
+    match channels::commit(place, reservation, terms, payment, settled, now) {
+        Ok(charged) => Ok((charged, deposited)),
+        Err(trouble) => Err(name_of(trouble)),
+    }
+}
+
+/// Ends a reservation with nothing charged. If that fails, a thread goes on trying: a lock that a dead program left goes with the sweep,
+/// and until the reservation is ended the channel takes no other payment. The thread stops when the reservation has run out, 5 minutes
+/// after it was made. So there is at most one for a channel, but for the seconds of a last try, since nothing else is reserved there before.
+#[unconfined]
+fn free(place: &Place, reservation: Reservation) {
+    let Err(why) = try_to_free(place, &reservation) else { return; };
+    let mut after = ", so it takes no payment until it is freed, for up to 5 minutes: ".to_string();
+    after.push_str(why);
+    crate::say("can't free channel ", &reservation.channel, after.as_str());
+    let place = place.another();
+    // If no thread can be had, or the clock can't be read, the reservation still runs out, or ends when the host starts again.
+    let _ = Builder::new().spawn(move || {
+        loop {
+            let _ = thread::try_sleep(Duration::from_millis(FREE_EVERY_MS));
+            let Some(now) = crate::now() else { return; };
+            if now >= reservation.expires_at {
+                crate::say("stopped trying to free channel ", &reservation.channel, ": the reservation has run out");
+                return;
+            }
+            if try_to_free(&place, &reservation).is_ok() {
+                crate::say("freed channel ", &reservation.channel, "");
+                return;
+            }
+        }
+    });
+}
+
+#[unconfined]
+fn try_to_free(place: &Place, reservation: &Reservation) -> Result<(), &'static str> {
+    let Some(now) = crate::now() else { return Err("can't read the clock"); };
+    match channels::clear(place, reservation, now) {
+        // Without a reservation there is nothing to end.
+        Ok(()) | Err(Trouble::NotReserved) => Ok(()),
+        Err(trouble) => Err(name_of(trouble)),
+    }
+}
+
+// ---- Answers
+
+fn internal() -> Answer {
+    Answer::error(500, "internal")
+}
+
+#[unconfined]
+fn broken(id: &[u8; 32], trouble: Trouble) -> Answer {
+    failed(id, name_of(trouble));
+    internal()
+}
+
+#[unconfined]
+fn failed(id: &[u8; 32], why: &str) {
+    let mut after = ": ".to_string();
+    after.push_str(why);
+    crate::say("a paid tick failed on channel ", id, after.as_str());
+}
+
+fn name_of(trouble: Trouble) -> &'static str {
+    match trouble {
+        Trouble::Busy => "another payment holds it",
+        Trouble::Ask => "its numbers are too old",
+        Trouble::Refused(_) => "the payment does not pay any more",
+        Trouble::Changed => "its record came or went",
+        Trouble::OtherPayment => "another payment is in its record",
+        Trouble::NotReserved => "the reservation is gone",
+        Trouble::Locked => "its record stayed locked",
+        Trouble::Unreadable => "its record can't be read",
+        Trouble::File(_) => "its record's file failed",
+    }
+}
+
+/// 402, with what a payment has to be: the `PAYMENT-REQUIRED` of the library, and `error` is why this one was not taken.
+fn wanted(request: &Request, error: &str, accepts: Json) -> Answer {
+    let mut url = "http://".to_string();
+    // The server takes no request of HTTP/1.1 without one. The door does not read this address.
+    url.push_str(only(request.headers.as_slice(), b"host").unwrap_or(""));
+    url.push_str(request.target.as_str());
+    let mut resource: Vec<(String, Json)> = Vec::new();
+    add(&mut resource, "url", Json::Str(url));
+    add(&mut resource, "description", Json::Str("One paid interval of a Charter lease, sold to the door only.".to_string()));
+    add(&mut resource, "mimeType", Json::Str("application/json".to_string()));
+    add(&mut resource, "serviceName", Json::Str("charter-host".to_string()));
+    let mut options: Vec<Json> = Vec::new();
+    options.push(accepts);
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "x402Version", number(2));
+    add(&mut out, "error", Json::Str(error.to_string()));
+    add(&mut out, "resource", Json::Obj(resource));
+    add(&mut out, "accepts", Json::Arr(options));
+    let mut answer = Answer::json(402, &Json::Obj(Vec::new()));
+    answer.headers.push(("PAYMENT-REQUIRED".to_string(), packed(&Json::Obj(out))));
+    answer.headers.push(("Cache-Control".to_string(), "no-store".to_string()));
+    answer
+}
+
+/// The answer to a payment that does not pay, for the library's reasons. To one for another total it adds what the host has on record: with
+/// the total and the voucher for it, which it signed itself, the door's client finds back to the host's total.
+fn refused(request: &Request, terms: &Terms, refusal: Refusal, id: &[u8; 32], record: Option<&Record>) -> Answer {
+    let error = match refusal {
+        Refusal::Terms => "No matching payment requirements",
+        Refusal::Channel => "invalid_batch_settlement_evm_channel_id_mismatch",
+        Refusal::Receiver => "invalid_batch_settlement_evm_receiver_mismatch",
+        Refusal::Claimer => "invalid_batch_settlement_evm_receiver_authorizer_mismatch",
+        Refusal::Token => "invalid_batch_settlement_evm_token_mismatch",
+        Refusal::Delay => "invalid_batch_settlement_evm_withdraw_delay_mismatch",
+        Refusal::Signature => "invalid_batch_settlement_evm_voucher_signature",
+        Refusal::Balance => "invalid_batch_settlement_evm_cumulative_exceeds_balance",
+        Refusal::Claimed => "invalid_batch_settlement_evm_cumulative_below_claimed",
+        Refusal::Payer => return Answer::error(403, "not_door"),
+        Refusal::Amount => {
+            let accepts = match record {
+                Some(it) => with_states(requirements(terms), id, it),
+                None => requirements(terms),
+            };
+            return wanted(request, MISMATCH, accepts);
+        }
+    };
+    wanted(request, error, requirements(terms))
+}
+
+fn with_states(accepts: Json, id: &[u8; 32], record: &Record) -> Json {
+    let mut voucher: Vec<(String, Json)> = Vec::new();
+    for name in ["signedMaxClaimable", "signature"] {
+        let Some(it) = payment::text(&record.whole, name) else { return accepts; };
+        add(&mut voucher, name, Json::Str(it.to_string()));
+    }
+    let state = channel_state(id, record.standing.numbers, record.standing.charged);
+    let Json::Obj(members) = accepts else { return accepts; };
+    let mut out: Vec<(String, Json)> = Vec::new();
+    let mut left = Some((state, Json::Obj(voucher)));
+    for (name, value) in members {
+        match value {
+            Json::Obj(mut extra) if name.as_str() == "extra" => {
+                if let Some((state, voucher)) = left.take() {
+                    add(&mut extra, "channelState", state);
+                    add(&mut extra, "voucherState", voucher);
+                }
+                out.push((name, Json::Obj(extra)));
+            }
+            value => out.push((name, value)),
+        }
+    }
+    Json::Obj(out)
+}
+
+fn channel_state(id: &[u8; 32], numbers: Numbers, charged: u64) -> Json {
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "channelId", Json::Str(write_id(id)));
+    add(&mut out, "balance", Json::Str(numbers.balance.to_string()));
+    add(&mut out, "totalClaimed", Json::Str(numbers.claimed.to_string()));
+    add(&mut out, "withdrawRequestedAt", number(numbers.withdraw_requested_at));
+    add(&mut out, "refundNonce", Json::Str(numbers.refund_nonce.to_string()));
+    add(&mut out, "chargedCumulativeAmount", Json::Str(charged.to_string()));
+    Json::Obj(out)
+}
+
+/// What the lease answered, with the library's `PAYMENT-RESPONSE`: the door books a charge by this header alone.
+fn with_receipt(mut answer: Answer, terms: &Terms, id: &[u8; 32], charged: Charged, deposited: Option<Deposited>) -> Answer {
+    // The library writes the payer in lower case, but for a deposit as the facilitator does.
+    let (payer, transaction, amount) = match deposited {
+        Some(it) => (checksummed(&terms.door), it.transaction, it.amount),
+        None => {
+            let mut payer = "0x".to_string();
+            payer.push_str(hex(&terms.door).as_str());
+            (payer, String::new(), Some(String::new()))
+        }
+    };
+    let mut extra: Vec<(String, Json)> = Vec::new();
+    add(&mut extra, "channelState", channel_state(id, charged.numbers, charged.total));
+    add(&mut extra, "chargedAmount", Json::Str(terms.price.to_string()));
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "success", Json::Bool(true));
+    add(&mut out, "payer", Json::Str(payer));
+    add(&mut out, "transaction", Json::Str(transaction));
+    add(&mut out, "network", Json::Str(NETWORK.to_string()));
+    if let Some(amount) = amount {
+        add(&mut out, "amount", Json::Str(amount));
+    }
+    add(&mut out, "extra", Json::Obj(extra));
+    answer.headers.push(("PAYMENT-RESPONSE".to_string(), packed(&Json::Obj(out))));
+    answer.headers.push(("Cache-Control".to_string(), "private".to_string()));
+    answer
+}
+
+fn packed(v: &Json) -> String {
+    let mut bytes: Vec<u8> = Vec::new();
+    json::write(v, &mut bytes);
+    base64::encode(bytes.as_slice())
+}
+
+/// Whether a lease has this route, by what follows `/v1/leases/`: an id, and maybe a name. The id may be any text here.
+fn is_lease_route(request: &Request, rest: &[u8]) -> bool {
+    let Some((id, name)) = cut(rest, b'/') else { return is_get(request) && rest.len() > 0; };
+    if id.len() == 0 {
+        return false;
+    }
+    if is_get(request) {
+        let Some(part) = name.strip_prefix(b"output/") else { return false; };
+        return part.len() > 0 && cut(part, b'/').is_none();
+    }
+    request.method.as_str() == "POST" && (name == b"ticks" || name == b"web" || name == b"sleep" || name == b"wake")
+}

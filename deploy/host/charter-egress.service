@@ -1,0 +1,25 @@
+# systemd --user unit for the way out of the Rattle host, which speaks plain HTTP only: Caddy on 127.0.0.1, ports 3781 (the door) and
+# 3782 (the facilitator), which passes each call on over HTTPS and checks the certificate (deploy/egress/Caddyfile). It listens on no public address.
+# charter-host-rattle.service wants it. Install: cp deploy/egress/Caddyfile ~/.config/charter/egress.Caddyfile
+# Its settings are no settings of the host, which would refuse them: they go in ~/.config/charter/egress.env (mode 600), and none is needed
+# for the usual door and facilitator. If you set a port there, set the same name in ~/.config/charter/env, where the host reads it.
+[Unit]
+Description=Charter way out: Caddy, from plain HTTP on the loopback to the door and the facilitator
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=-%h/.config/charter/egress.env
+TimeoutStartSec=150
+ExecStartPre=/bin/sh -c 'for i in $$(seq 1 60); do [ -S /var/run/docker.sock ] && docker info >/dev/null 2>&1 && exit 0; sleep 2; done; exit 1'
+ExecStartPre=-/usr/bin/docker rm -f charter-egress
+# The image of charter-caddy.service, by its digest. NET_BIND_SERVICE because the program in it asks for that, or it does not start.
+# The settings go in by name, so that no value is in the list of processes.
+# --mount and not -v, which makes a folder of root's where the file is missing.
+ExecStart=/usr/bin/docker run --rm --name charter-egress --network host --read-only --tmpfs /data --tmpfs /config --cap-drop ALL --cap-add NET_BIND_SERVICE --memory 256m --pids-limit 200 --mount type=bind,src=%h/.config/charter/egress.Caddyfile,dst=/etc/caddy/Caddyfile,ro -e CHARTER_EGRESS_DOOR -e CHARTER_EGRESS_FACILITATOR -e CHARTER_EGRESS_DOOR_PORT -e CHARTER_EGRESS_FACILITATOR_PORT caddy:2.10.2@sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb
+# It counts as started once the port of the door answers, so a host that starts after it reaches its door at once, also at a boot. Not longer than a minute: then
+# this start has failed and the host starts all the same. What answers does not matter, so only curl's 7, that nothing listens, is a no.
+ExecStartPost=/bin/sh -c 'for i in $$(seq 1 120); do curl -s -m 2 "http://127.0.0.1:$${CHARTER_EGRESS_DOOR_PORT:-3781}/" >/dev/null; [ $$? = 7 ] || exit 0; sleep 0.5; done; echo "nothing answers on the port of the door" >&2; exit 1'
+ExecStop=/usr/bin/docker stop charter-egress
+Restart=always
+RestartSec=5

@@ -1,0 +1,586 @@
+//! What a payment says, and whether it may be charged. All of it is pure: the time and the channel's record are given, and no file or
+//! socket is opened here (channels.rt has the files).
+//!
+//! A door pays each host on one channel of x402's `batch-settlement`, with vouchers that it signs for a running total. A wrong yes
+//! gives time away or charges the door twice. What `charge` promises is specs/Charge.antt. That a payment is read rightly, that a
+//! channel's id and a voucher's signer are found rightly, and that `judge` puts these together is tested against @x402/evm
+//! 2.28.0 (src/rattle-host/payment.test.ts), and no contract says it. rattle/README.md lists where the two differ.
+
+use crate::base::base64;
+use crate::base::json::{self, Json, get};
+use crate::base::keccak::keccak256;
+use crate::base::sha256::{hex, unhex};
+use crate::base::signer::{Address, checksummed, of_digest, parse_address};
+use crate::offer::{add, number};
+
+const SCHEME: &str = "batch-settlement";
+/// Base, as x402 names it and as typed data does.
+pub const NETWORK: &str = "eip155:8453";
+const CHAIN: u64 = 8453;
+
+/// USDC on Base, and x402's `x402BatchSettlement`.
+const USDC: Address = [0x83, 0x35, 0x89, 0xfc, 0xd6, 0xed, 0xb6, 0xe0, 0x8f, 0x4c, 0x7c, 0x32, 0xd4, 0xf7, 0x1b, 0x54, 0xbd, 0xa0, 0x29, 0x13];
+const SETTLEMENT: Address = [0x40, 0x20, 0x07, 0x4e, 0x9d, 0xf2, 0xce, 0x1d, 0xee, 0x5a, 0x9c, 0x1b, 0x5c, 0x3f, 0x54, 0x1d, 0x02, 0xa1, 0x00, 0x03];
+
+/// How long the door has to wait for a withdrawal of its own: `WITHDRAW_DELAY_SECONDS` of src/x402/seller.ts.
+const WITHDRAW_DELAY: u64 = 3600;
+/// How long a payment may take, in seconds: `MAX_TIMEOUT_SECONDS` there. A reservation lasts as long.
+pub const MAX_TIMEOUT: u64 = 300;
+/// How long a channel's numbers from the chain are good for a voucher with no question to the facilitator. The library takes a third of the
+/// withdraw delay, but at least 30 seconds and at most 5 minutes.
+const FRESH_MS: u64 = 300000;
+
+/// The most bytes in a payment's header: no head of a request is longer (`LONGEST` of base/src/http/head.rt).
+const LONGEST: usize = 16384;
+
+// ---- The rule
+
+#[derive(Clone, Copy)]
+pub enum Charge {
+    /// The channel's new total.
+    To(u64),
+    /// It is not signed for exactly the old total and one price.
+    Mismatch,
+    /// The channel holds less.
+    OverBalance,
+    /// The host has collected as much already.
+    BelowClaimed,
+}
+
+/// Whether a voucher that is signed for `signed` pays `price`, when `old` was charged on its channel before, which holds `balance`, and of
+/// which `claimed` is collected.
+#[total]
+pub fn charge(old: u64, price: u64, signed: u64, balance: u64, claimed: u64) -> Charge
+    ensures decides { result ≡ specs.decide_charge old price signed balance claimed }
+    ensures charges { (total : ℕ) → result ≡ types.To total → specs.Charges old price signed balance claimed total }
+{
+    let Some(total) = old.checked_add(price) else { return Charge::Mismatch; };
+    if signed != total {
+        return Charge::Mismatch;
+    }
+    if signed > balance {
+        return Charge::OverBalance;
+    }
+    if signed <= claimed {
+        return Charge::BelowClaimed;
+    }
+    Charge::To(signed)
+}
+
+// ---- What a payment says
+
+#[derive(Drop)]
+pub struct Payment {
+    pub kind: Kind,
+    pub channel: ChannelConfig,
+    /// The channel that the voucher names. It is only ever compared with `channel_id`.
+    pub named: [u8; 32],
+    /// The running total that the voucher is signed for, in micro-USDC.
+    pub signed: u64,
+    /// `0x` and 130 hex digits, or what is not a signature at all: `voucher_signer` says.
+    pub signature: String,
+    /// All of it, as the facilitator is to have it.
+    pub whole: Json,
+}
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Voucher,
+    /// It also brings `amount` micro-USDC to the channel, by an EIP-3009 authorization. What that authorization is worth only the
+    /// facilitator can say.
+    Deposit { amount: u64 },
+}
+
+/// The settings of a channel. Its id is their digest, so another setting is another channel.
+#[derive(Clone, Copy)]
+pub struct ChannelConfig {
+    pub payer: Address,
+    pub payer_authorizer: Address,
+    pub receiver: Address,
+    pub receiver_authorizer: Address,
+    pub token: Address,
+    pub withdraw_delay: u64,
+    pub salt: [u8; 32],
+}
+
+/// The payment in a `PAYMENT-SIGNATURE` header: a voucher, or a deposit by EIP-3009 with a voucher, in the shape that the door sends.
+/// None for anything else: a refund, a Permit2 deposit, an `authorization` beside a voucher, a member that is not known, that is
+/// missing, or that comes twice in any object, also in one that is not looked at otherwise.
+///
+/// What this gives was only read. `judge` says whether it pays.
+pub fn read(header: &str) -> Option<Payment> {
+    if header.len() > LONGEST {
+        return None;
+    }
+    let bytes = base64::decode(header)?;
+    let Ok(whole) = json::read(bytes.as_slice()) else { return None; };
+    if repeats(&whole) || !has_only(&whole, &["x402Version", "payload", "accepted"], &["resource", "extensions"]) {
+        return None;
+    }
+    let Json::Int(2) = get(&whole, "x402Version")? else { return None; };
+    if let Some(extensions) = get(&whole, "extensions") {
+        // This host offers none.
+        let Json::Obj(members) = extensions else { return None; };
+        if members.len() > 0 {
+            return None;
+        }
+    }
+    let payload = get(&whole, "payload")?;
+    let kind = match text(payload, "type")? {
+        "voucher" => {
+            if !has_only(payload, &["type", "channelConfig", "voucher"], &[]) {
+                return None;
+            }
+            Kind::Voucher
+        }
+        "deposit" => {
+            if !has_only(payload, &["type", "channelConfig", "voucher", "deposit"], &[]) {
+                return None;
+            }
+            Kind::Deposit { amount: deposit(get(payload, "deposit")?)? }
+        }
+        _ => return None,
+    };
+    let voucher = get(payload, "voucher")?;
+    if !has_only(voucher, &["channelId", "maxClaimableAmount", "signature"], &[]) {
+        return None;
+    }
+    let named = parse_id(text(voucher, "channelId")?)?;
+    let signed = amount(text(voucher, "maxClaimableAmount")?)?;
+    let signature = text(voucher, "signature")?.to_string();
+    let channel = channel_config(get(payload, "channelConfig")?)?;
+    Some(Payment { kind, channel, named, signed, signature, whole })
+}
+
+/// How much a deposit brings. Its authorization has to be one of EIP-3009 and in form.
+fn deposit(v: &Json) -> Option<u64> {
+    if !has_only(v, &["amount", "authorization"], &[]) {
+        return None;
+    }
+    let authorization = get(v, "authorization")?;
+    if !has_only(authorization, &["erc3009Authorization"], &[]) {
+        return None;
+    }
+    let it = get(authorization, "erc3009Authorization")?;
+    if !has_only(it, &["validAfter", "validBefore", "salt", "signature"], &[]) {
+        return None;
+    }
+    for name in ["validAfter", "validBefore"] {
+        let seconds = text(it, name)?;
+        // As many digits as `SECONDS` of src/x402/seller.ts takes.
+        if seconds.len() > 15 || amount(seconds).is_none() {
+            return None;
+        }
+    }
+    let _ = parse_id(text(it, "salt")?)?;
+    let signature = text(it, "signature")?;
+    if signature.len() != 132 || unhex(signature.strip_prefix("0x")?).is_none() {
+        return None;
+    }
+    amount(text(v, "amount")?)
+}
+
+/// The settings of a channel, from an object with these seven members and no other.
+pub fn channel_config(v: &Json) -> Option<ChannelConfig> {
+    if !has_only(v, &["payer", "payerAuthorizer", "receiver", "receiverAuthorizer", "token", "withdrawDelay", "salt"], &[]) {
+        return None;
+    }
+    let Json::Int(delay) = get(v, "withdrawDelay")? else { return None; };
+    let Ok(withdraw_delay) = u64::try_from(*delay) else { return None; };
+    // It is a `uint40` in the digest.
+    if withdraw_delay >= 1 << 40 {
+        return None;
+    }
+    Some(ChannelConfig {
+        payer: parse_address(text(v, "payer")?)?,
+        payer_authorizer: parse_address(text(v, "payerAuthorizer")?)?,
+        receiver: parse_address(text(v, "receiver")?)?,
+        receiver_authorizer: parse_address(text(v, "receiverAuthorizer")?)?,
+        token: parse_address(text(v, "token")?)?,
+        withdraw_delay,
+        salt: parse_id(text(v, "salt")?)?,
+    })
+}
+
+/// Whether any object in it has two members of the same name. Another reader might take the other one.
+fn repeats(v: &Json) -> bool {
+    match v {
+        Json::Arr(items) => {
+            for item in items {
+                if repeats(item) {
+                    return true;
+                }
+            }
+            false
+        }
+        Json::Obj(members) => {
+            for (name, value) in members {
+                if count(members.as_slice(), name.as_str()) != 1 || repeats(value) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether an object has each of `needed` once, each of `others` at most once, and no other member.
+fn has_only(v: &Json, needed: &[&str], others: &[&str]) -> bool {
+    let Json::Obj(members) = v else { return false; };
+    for (name, _) in members {
+        let name = name.as_str();
+        if count(members.as_slice(), name) != 1 || (!is_among(name, needed) && !is_among(name, others)) {
+            return false;
+        }
+    }
+    for name in needed {
+        if count(members.as_slice(), name) != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn count(members: &[(String, Json)], wanted: &str) -> usize {
+    let mut n: usize = 0;
+    for (name, _) in members {
+        if name.as_str() == wanted {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+fn is_among(name: &str, names: &[&str]) -> bool {
+    for &it in names {
+        if it == name {
+            return true;
+        }
+    }
+    false
+}
+
+/// The text that a member is.
+pub fn text<'a>(v: &'a Json, key: &str) -> Option<&'a str> {
+    let Json::Str(it) = get(v, key)? else { return None; };
+    Some(it.as_str())
+}
+
+/// The number that a text of digits writes, with no zero before it, if it fits 64 bits.
+pub fn amount(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 || bytes.len() > 20 || (bytes.len() > 1 && bytes.starts_with(b"0")) {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &byte in bytes {
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add((byte - b'0') as u64)?;
+    }
+    Some(n)
+}
+
+/// 32 bytes, from `0x` and 64 hex digits in lower case.
+pub fn parse_id(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 66 {
+        return None;
+    }
+    let bytes = unhex(text.strip_prefix("0x")?)?;
+    let (id, _) = bytes.as_slice().split_first_chunk::<32>()?;
+    Some(*id)
+}
+
+/// `0x` and 64 hex digits in lower case, which is how the library names a channel's file.
+pub fn write_id(id: &[u8; 32]) -> String {
+    let mut out = "0x".to_string();
+    out.push_str(hex(id).as_str());
+    out
+}
+
+// ---- Typed data (EIP-712)
+
+/// The id of the channel with these settings: `computeChannelId` of the library, on Base.
+pub fn channel_id(config: &ChannelConfig) -> [u8; 32] {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&keccak256(b"ChannelConfig(address payer,address payerAuthorizer,address receiver,address receiverAuthorizer,address token,uint40 withdrawDelay,bytes32 salt)"));
+    for address in [&config.payer, &config.payer_authorizer, &config.receiver, &config.receiver_authorizer, &config.token] {
+        put_address(&mut out, address);
+    }
+    put_number(&mut out, config.withdraw_delay);
+    out.extend_from_slice(&config.salt);
+    typed(out.as_slice())
+}
+
+/// Whose key signed a voucher for the total `max` on this channel. None if nobody's did, or if the signature is not in the form that viem
+/// writes (base/src/signer.rt). **An address is no yes**: the caller compares it with the door's.
+pub fn voucher_signer(channel: &[u8; 32], max: u64, signature: &str) -> Option<Address> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&keccak256(b"Voucher(bytes32 channelId,uint128 maxClaimableAmount)"));
+    out.extend_from_slice(channel);
+    put_number(&mut out, max);
+    of_digest(&typed(out.as_slice()), signature)
+}
+
+/// The digest that is signed for a struct, given its type's digest and its members, in the domain of the library.
+fn typed(members: &[u8]) -> [u8; 32] {
+    let mut domain: Vec<u8> = Vec::new();
+    domain.extend_from_slice(&keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"));
+    domain.extend_from_slice(&keccak256(b"x402 Batch Settlement"));
+    domain.extend_from_slice(&keccak256(b"1"));
+    put_number(&mut domain, CHAIN);
+    put_address(&mut domain, &SETTLEMENT);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"\x19\x01");
+    out.extend_from_slice(&keccak256(domain.as_slice()));
+    out.extend_from_slice(&keccak256(members));
+    keccak256(out.as_slice())
+}
+
+fn put_address(out: &mut Vec<u8>, address: &Address) {
+    out.extend_from_slice(&[0; 12]);
+    out.extend_from_slice(address);
+}
+
+fn put_number(out: &mut Vec<u8>, n: u64) {
+    out.extend_from_slice(&[0; 24]);
+    out.extend_from_slice(&n.to_be_bytes());
+}
+
+// ---- What this host asks for
+
+/// What a tick has to be paid with.
+#[derive(Drop)]
+pub struct Terms {
+    /// The door's address: the only one that may pay, and the only one that may sign.
+    pub door: Address,
+    /// `Config::pay_to` as it was written, and what it says.
+    pay_to: String,
+    receiver: Address,
+    /// The claim key's address.
+    pub claim: Address,
+    /// In micro-USDC, at least 1.
+    pub price: u64,
+}
+
+impl Terms {
+    /// None for a price of 0, which would let one voucher pay any number of times, or if `pay_to` is no address.
+    pub fn new(door: Address, pay_to: &str, claim: Address, price: u64) -> Option<Terms> {
+        if price == 0 {
+            return None;
+        }
+        let receiver = parse_address(pay_to.to_ascii_lowercase().as_str())?;
+        Some(Terms { door, pay_to: pay_to.to_string(), receiver, claim, price })
+    }
+}
+
+/// The one entry of `accepts` in the 402 of a tick, as the library writes it. A payment has to name the same in its `accepted`.
+pub fn requirements(terms: &Terms) -> Json {
+    let mut extra: Vec<(String, Json)> = Vec::new();
+    add(&mut extra, "name", Json::Str("USD Coin".to_string()));
+    add(&mut extra, "version", Json::Str("2".to_string()));
+    add(&mut extra, "receiverAuthorizer", Json::Str(checksummed(&terms.claim)));
+    add(&mut extra, "withdrawDelay", number(WITHDRAW_DELAY));
+    // A hint, which nothing enforces.
+    add(&mut extra, "minDeposit", Json::Str((terms.price as u128 * 10).to_string()));
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "scheme", Json::Str(SCHEME.to_string()));
+    add(&mut out, "network", Json::Str(NETWORK.to_string()));
+    add(&mut out, "amount", Json::Str(terms.price.to_string()));
+    add(&mut out, "asset", Json::Str(checksummed(&USDC)));
+    add(&mut out, "payTo", Json::Str(terms.pay_to.as_str().to_string()));
+    add(&mut out, "maxTimeoutSeconds", number(MAX_TIMEOUT));
+    add(&mut out, "extra", Json::Obj(extra));
+    Json::Obj(out)
+}
+
+/// Whether `accepted` has each member that is wanted, with the same value, and no other. Its `extra` may have more.
+fn agrees(accepted: &Json, wanted: &Json) -> bool {
+    let (Json::Obj(given), Json::Obj(members)) = (accepted, wanted) else { return false; };
+    for (name, _) in given {
+        if get(wanted, name.as_str()).is_none() {
+            return false;
+        }
+    }
+    for (name, value) in members {
+        let Some(it) = get(accepted, name.as_str()) else { return false; };
+        let is_same = match value {
+            Json::Obj(inner) => has_each(it, inner.as_slice()),
+            _ => is_equal(it, value),
+        };
+        if !is_same {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_each(v: &Json, members: &[(String, Json)]) -> bool {
+    for (name, value) in members {
+        let Some(it) = get(v, name.as_str()) else { return false; };
+        if !is_equal(it, value) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether two texts or two whole numbers are the same. Nothing else is equal to anything.
+fn is_equal(a: &Json, b: &Json) -> bool {
+    match (a, b) {
+        (Json::Str(a), Json::Str(b)) => a.as_bytes() == b.as_bytes(),
+        (Json::Int(a), Json::Int(b)) => *a == *b,
+        _ => false,
+    }
+}
+
+// ---- Whether it pays
+
+/// What the chain says of a channel, as its record or the facilitator has it.
+#[derive(Clone, Copy)]
+pub struct Numbers {
+    pub balance: u64,
+    pub claimed: u64,
+    pub withdraw_requested_at: u64,
+    pub refund_nonce: u64,
+}
+
+/// What the facilitator's `verify` said with its yes. For a deposit that is the channel **before** it.
+#[derive(Clone, Copy)]
+pub struct Verified {
+    pub numbers: Numbers,
+}
+
+/// What its `settle` said once a deposit was settled: the channel **after** it.
+#[derive(Clone, Copy)]
+pub struct Settled {
+    pub numbers: Numbers,
+}
+
+/// What a channel's record says.
+#[derive(Clone, Copy)]
+pub struct Standing {
+    /// All that was charged on it.
+    pub charged: u64,
+    pub numbers: Numbers,
+    /// When the numbers came from the chain, in milliseconds. None if that is not known, and then they are stale.
+    pub synced_at: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Verdict {
+    /// It pays, and this is the channel's new total.
+    Charge(u64),
+    /// Nothing is wrong with it here, and the facilitator has to say yes too, with the channel's numbers: `judge` again with those.
+    Ask,
+}
+
+/// Why a payment does not pay.
+#[derive(Clone, Copy)]
+pub enum Refusal {
+    /// It accepts other terms than this host's.
+    Terms,
+    /// The channel it names is not the one with these settings.
+    Channel,
+    /// It is not for the earlier total and one price.
+    Amount,
+    /// The channel pays another host.
+    Receiver,
+    /// Another key than this host's collects from it.
+    Claimer,
+    Token,
+    Delay,
+    /// Somebody other than the door pays, or signs the vouchers of this channel.
+    Payer,
+    /// The door did not sign this voucher.
+    Signature,
+    /// The channel does not hold that much.
+    Balance,
+    /// That much is collected already.
+    Claimed,
+}
+
+/// Whether a payment pays for one tick. `standing` is what the channel's record says, and None if there is **no record**: one that can't
+/// be read must not come here. `seen` is what the facilitator said with its yes, and None before it was asked. `now` is in milliseconds.
+///
+/// Everything that can be judged here is judged each time, also when the facilitator is asked. With no record the earlier total is
+/// the voucher's less the price, as in the library.
+pub fn judge(terms: &Terms, payment: &Payment, standing: Option<Standing>, seen: Option<Verified>, now: u64) -> Result<Verdict, Refusal> {
+    match get(&payment.whole, "accepted") {
+        Some(accepted) if agrees(accepted, &requirements(terms)) => {}
+        _ => return Err(Refusal::Terms),
+    }
+    let config = &payment.channel;
+    let id = channel_id(config);
+    if id != payment.named {
+        return Err(Refusal::Channel);
+    }
+    let old = match standing {
+        Some(it) => it.charged,
+        None => match payment.signed.checked_sub(terms.price) {
+            Some(it) => it,
+            None => return Err(Refusal::Amount),
+        },
+    };
+    // Before anybody is asked, so with no look at the balance.
+    if let Charge::Mismatch = charge(old, terms.price, payment.signed, u64::MAX, 0) {
+        return Err(Refusal::Amount);
+    }
+    if config.receiver != terms.receiver {
+        return Err(Refusal::Receiver);
+    }
+    if config.receiver_authorizer != terms.claim {
+        return Err(Refusal::Claimer);
+    }
+    if config.token != USDC {
+        return Err(Refusal::Token);
+    }
+    if config.withdraw_delay != WITHDRAW_DELAY {
+        return Err(Refusal::Delay);
+    }
+    if config.payer != terms.door || config.payer_authorizer != terms.door {
+        return Err(Refusal::Payer);
+    }
+    match voucher_signer(&id, payment.signed, payment.signature.as_str()) {
+        Some(signer) if signer == terms.door => {}
+        _ => return Err(Refusal::Signature),
+    }
+    let numbers = match (seen, standing, payment.kind) {
+        (Some(it), _, _) => it.numbers,
+        (None, Some(it), Kind::Voucher) if is_fresh(it.synced_at, now) => it.numbers,
+        _ => return Ok(Verdict::Ask),
+    };
+    // Before a deposit is settled the chain does not count it.
+    let Some(balance) = numbers.balance.checked_add(brings(payment)) else { return Err(Refusal::Balance); };
+    match charge(old, terms.price, payment.signed, balance, numbers.claimed) {
+        Charge::To(total) => Ok(Verdict::Charge(total)),
+        refused => Err(because(refused)),
+    }
+}
+
+/// What a payment adds to the channel's balance once it is settled.
+pub fn brings(payment: &Payment) -> u64 {
+    match payment.kind {
+        Kind::Voucher => 0,
+        Kind::Deposit { amount } => amount,
+    }
+}
+
+/// `isOnchainStateFresh` of the library.
+fn is_fresh(synced_at: Option<u64>, now: u64) -> bool {
+    match synced_at {
+        Some(at) => now.saturating_sub(at) <= FRESH_MS,
+        None => false,
+    }
+}
+
+/// The refusal that `charge` gave.
+pub fn because(charge: Charge) -> Refusal {
+    match charge {
+        Charge::OverBalance => Refusal::Balance,
+        Charge::BelowClaimed => Refusal::Claimed,
+        _ => Refusal::Amount,
+    }
+}

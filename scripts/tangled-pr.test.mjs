@@ -8,7 +8,7 @@ const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
 const body = 'Closes https://github.com/drew-dot-com/charter/issues/5';
 
-function world({ forks = [{ did: FORK, owner: account.did }], state = 'open', pulls = [], refuse, files = 'src/a.ts', pushed = HEAD, branch = 'fix/a' } = {}) {
+function world({ forks = [{ did: FORK, owner: account.did }], state = 'open', pulls = [], refuse, files = 'src/a.ts\0', pushed = HEAD, branch = 'fix/a' } = {}) {
   const writes = [];
   const sentPasswordTo = [];
   const answers = {
@@ -71,7 +71,10 @@ for (const [name, setup, title, text, pattern] of [
   ['the fork holds an older commit', { pushed: BASE }, 'fix: a', body, /not pushed/],
   ['the branch is main', { branch: 'main' }, 'fix: a', body, /branch of your own/],
   ['nothing changed', { files: '' }, 'fix: a', body, /changes nothing/],
-  ['a workflow changed', { files: 'src/a.ts\n.github/workflows/ci.yml' }, 'fix: a', body, /ci\.yml/],
+  ['a workflow changed', { files: 'src/a.ts\0.github/workflows/ci.yml\0' }, 'fix: a', body, /ci\.yml/],
+  // git quotes non-ASCII paths in plain --name-only output, hiding the .github/ prefix;
+  // -z output is raw and NUL-separated, so this name must still be refused.
+  ['a workflow with a non-ASCII name changed', { files: 'src/a.ts\0.github/workflows/ci-\u00e9.yml\0' }, 'fix: a', body, /ci-\u00e9\.yml/],
   [
     'the same pull request is already open',
     { pulls: [{ author: account.did, state: 'open', uri: 'at://x/y/4', value: { title: { text: 'fix: a' } } }] },

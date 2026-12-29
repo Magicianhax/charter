@@ -51,7 +51,7 @@ const STATES: Record<string, string> = {
 };
 
 export function stateWords(state: string): string {
-  return STATES[state] ?? 'Charter reported a state this page does not know.';
+  return Object.hasOwn(STATES, state) ? STATES[state]! : 'Charter reported a state this page does not know.';
 }
 
 const ERRORS: Record<string, string> = {
@@ -63,5 +63,5 @@ const ERRORS: Record<string, string> = {
 
 /** A door error code or message as a sentence a person can act on. */
 export function errorWords(error: string): string {
-  return ERRORS[error] ?? `Charter did not accept the approval (${error}). Nothing was charged. Try again, or ask the agent for a new link.`;
+  return Object.hasOwn(ERRORS, error) ? ERRORS[error]! : `Charter did not accept the approval (${error}). Nothing was charged. Try again, or ask the agent for a new link.`;
 }

@@ -149,7 +149,7 @@ function parseRecent(body: unknown): RecentLease[] {
     if (!r || typeof r.id !== 'string' || typeof r.createdAt !== 'number' || typeof r.ticks !== 'number') continue;
     const row: RecentLease = { id: r.id, createdAt: r.createdAt, ticks: r.ticks };
     if (typeof r.payer === 'string' && /^0x[0-9a-fA-F]{40}$/.test(r.payer)) row.payer = r.payer;
-    if (typeof r.state === 'string' && r.state in STATE_LABEL) row.state = r.state as Lease['state'];
+    if (typeof r.state === 'string' && Object.hasOwn(STATE_LABEL, r.state)) row.state = r.state as Lease['state'];
     if (r.landing && typeof r.landing.chain === 'string' && typeof r.landing.tx === 'string') row.landing = { chain: r.landing.chain, tx: r.landing.tx, shared: r.landing.shared === true };
     out.push(row);
   }
@@ -890,7 +890,7 @@ function render(p: LeasePage): void {
   const lease = p.t.lease;
   const now = Date.now();
   if (lease) {
-    ui.state.textContent = STATE_LABEL[lease.state];
+    ui.state.textContent = Object.hasOwn(STATE_LABEL, lease.state) ? STATE_LABEL[lease.state] : 'Unknown';
     ui.state.className = lease.state === 'done' ? 'value ok' : 'value';
     ui.stateChip.hidden = false;
     ui.stateChip.textContent = lease.state === 'running' ? (asleep(lease) ? 'asleep' : 'live') : lease.state === 'done' ? 'paid · done' : lease.state === 'closed' ? 'closed' : 'opening';
@@ -934,7 +934,7 @@ function render(p: LeasePage): void {
   ui.legendRight.textContent = next;
   ui.throughSub.textContent = lease && lease.state === 'awaiting_first_tick' && next ? next : ui.throughSub.textContent;
 
-  const closed = lease?.state === 'closed' ? (lease.closedReason ? CLOSE_REASON[lease.closedReason] : undefined) ?? 'The lease closed.' : '';
+  const closed = lease?.state === 'closed' ? (lease.closedReason && Object.hasOwn(CLOSE_REASON, lease.closedReason) ? CLOSE_REASON[lease.closedReason] : undefined) ?? 'The lease closed.' : '';
   const asksToPay = !p.mayPay && !!lease && !isFinal(lease);
   const needsWallet = !asksToPay && !dev && !wallet && !!lease && !isFinal(lease);
   const each = p.offer ? `${formatUsdc(BigInt(p.offer.tickPrice))} per ${duration(p.offer.intervalSeconds)}` : undefined;

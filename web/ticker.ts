@@ -53,6 +53,9 @@ const isFinal = (l: Lease | undefined): boolean => l?.state === 'done' || l?.sta
 /** How far a lease has come: the state never goes back, and `done` and `closed` are both final. */
 const RANK: Record<Lease['state'], number> = { booting: 0, awaiting_first_tick: 1, running: 2, done: 3, closed: 3 };
 
+/** A host-fed state that is not one of RANK's own keys (e.g. `constructor`) has no rank: it is behind every known state. */
+const rank = (state: Lease['state']): number => (Object.hasOwn(RANK, state) ? RANK[state] : -1);
+
 /**
  * A stale status (the door caches it for a few seconds) never takes back what this page has already seen.
  * A final status is taken whole; otherwise the furthest state and the most paid intervals are kept, whichever
@@ -60,7 +63,7 @@ const RANK: Record<Lease['state'], number> = { booting: 0, awaiting_first_tick: 
  */
 function merge(local: Lease | undefined, polled: Lease): Lease {
   if (!local || isFinal(polled)) return polled;
-  const state = RANK[polled.state] >= RANK[local.state] ? polled : local;
+  const state = rank(polled.state) >= rank(local.state) ? polled : local;
   const paid = polled.paidIntervals >= local.paidIntervals ? polled : local;
   if (state === polled && paid === polled) return polled;
   return { ...state, paidIntervals: paid.paidIntervals, paidThrough: paid.paidThrough };
@@ -125,7 +128,10 @@ export async function runTick(s: TickState, deps: TickDeps): Promise<void> {
       switch (out.kind) {
         case 'paid': {
           s.resyncs = 0;
-          s.nextIndex = index + 1;
+          // A duplicate answer (another payer already paid this index, and more since) names a paid
+          // count past index + 1: the next tick is that count, as in run-lease, or this page sends
+          // already-paid indexes until a status read happens to heal it.
+          s.nextIndex = Math.max(index + 1, out.paidIntervals);
           const l = s.lease!;
           // An accepted tick names the new paid time. A running lease with no paid time is never scheduled,
           // so an answer without one stops the ticks until the next status.

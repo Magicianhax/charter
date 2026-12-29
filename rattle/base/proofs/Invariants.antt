@@ -9,15 +9,17 @@ from Rattle.job.crate.given use
     base-http-head-is_target-given, base-http-head-is_text-given, base-http-head-is_token-given,
     base-http-head-line-given, base-http-head-write_headers-given,
     base-http-socket-take_chunks-given,
-    base-json-array-given, base-json-object-given, base-json-is_number-given, base-json-run-given,
+    base-json-array-given, base-json-get-given, base-json-object-given, base-json-is_number-given, base-json-run-given,
     base-json-skip-given, base-json-string-given, base-json-write_items-given, base-json-write_members-given,
     base-json-write_string-given,
-    base-lines-parse-given, base-lines-run-given, base-lines-split-given
-from Rattle.job.crate.proofs.Base.Values use ItemsFit, ItemsLeft, MembersFit, MembersLeft
+    base-lines-parse-given, base-lines-run-given, base-lines-split-given,
+    base-secp256k1-combine-given, base-secp256k1-power-given
+from Rattle.job.crate.proofs.Base.Values use ItemsFit, ItemsLeft, MembersFit, MembersLeft, Settles
 from Rattle.core.specs.Numbers.Decimal use AreDigits
 from Rattle.job.specs.Base.Http use
     AreFine, Clean, Fits, IsName, codings, found, header_lines, is_called, joined, lengths
-from Rattle.job.specs.Base.Json use escapes, later_items, later_members, steps, written_items, written_members
+from Rattle.job.specs.Base.Json use
+    escapes, later_items, later_members, members, steps, written_items, written_members
 from Rattle.job.specs.Base.Lines use
     AreLines, AreRecords, held, joined as joined_lines, run as run_of_line, texts
 from Rattle.job.specs.Base.Reading use IsText, closed, run, skip
@@ -25,6 +27,11 @@ from Rattle.job.types use
     Start, base-json-Json as Json, base-json-Json-Obj-pair-list as Members, base-json-Json-list as Items,
     base-json-Json-Obj-pair-list-back as back_members, base-json-Json-list-back as back_items
 from RattleGenerated.Prelude use List, None, cond, length, ℕ, ◌+◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+abbrev pub base-json-get {𝓁} : base-json-get-given {𝓁, _}
+base-json-get = record {
+  loop-name = λ now. Settles now.args.key.now now.found (back_members now.name-iterator) (members now.args.v.now);
+}
 
 abbrev pub base-json-skip {𝓁} : base-json-skip-given {𝓁, _}
 base-json-skip = record {
@@ -171,4 +178,16 @@ base-lines-parse = record {
   loop-line = λ now. (all : List Json) → AreRecords all → now.args.text.now ≡ joined_lines (texts all)
       → (left : List Json) × (all ≡ now.records ++ left) × AreRecords left × (held now.line-iterator ≡ texts left)
         × (now.lost ≡ 0);
+}
+
+-- ---- secp256k1
+
+abbrev pub base-secp256k1-combine {𝓁} : base-secp256k1-combine-given {𝓁, _}
+base-secp256k1-combine = record {
+  loop-i = λ now. now.i ≤ 256;
+}
+
+abbrev pub base-secp256k1-power {𝓁} : base-secp256k1-power-given {𝓁, _}
+base-secp256k1-power = record {
+  loop-i = λ now. now.i ≤ 256;
 }

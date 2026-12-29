@@ -100,3 +100,11 @@ test('the cancel status strings carry no em dash', () => {
   assert.match(src, /Nothing to cancel from this page/);
   assert.match(src, /Nothing to cancel yet/);
 });
+
+test('a state or error named like an Object.prototype member reads the fallback copy (#627)', () => {
+  for (const k of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+    assert.equal(stateWords(k), 'Charter reported a state this page does not know.', k);
+    assert.match(errorWords(k), /Charter did not accept the approval/, k);
+  }
+  assert.equal(stateWords('active'), 'On. Charter pays for the home hour by hour from your allowance.', 'control: a known state');
+});

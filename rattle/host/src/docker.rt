@@ -1,0 +1,512 @@
+//! Docker, by its socket. The host in TypeScript runs the `docker` command, which speaks to the same socket.
+//!
+//! Every call has a connection of its own, so one that waits for a box to end holds nobody else up. Each has a limit on its time and on the
+//! size of its answer. `docker` in TypeScript has 64 MiB for an answer and no limit of time, but for `ready` and for the copy of a
+//! home's files.
+//!
+//! **`Missing` is said only for Docker's own 404, in its own words, for the very container or volume that was asked for.** A 404 for
+//! a path or a version that Docker does not have says something else, and so does everything that is no answer. The host closes a paid
+//! home when its box is gone, so nothing else may look like that.
+//!
+//! No contract speaks of any of this: that it does not panic is proved, and the rest is tested against a stand-in and against Docker
+//! (src/rattle-host/boxes.test.ts, inspect.test.ts).
+
+use std::time::{Duration, Instant};
+
+use crate::base::http::client::{CallBad, To, call};
+use crate::base::http::server::Answer;
+use crate::base::json::{self, Json};
+use crate::offer::add;
+
+pub const SOCKET: &str = "/var/run/docker.sock";
+
+/// The version of Docker's API that is spoken, whatever newer ones Docker has: 1.45, of Docker 26, is the first that mounts a folder of
+/// a volume. The path of every call but `/version` starts with it.
+const VERSION: (u64, u64) = (1, 45);
+
+/// To ask what is there. The same as `READY_TIMEOUT_MS`.
+const ASK_MS: u64 = 30000;
+/// To make, start or remove. A lease that takes longer than this to boot is closed (`BOOT_TIMEOUT_MS`).
+const DO_MS: u64 = 120000;
+/// The most bytes of an answer. What Docker says of one container has its variables in it, which may have 64 KiB, and up to six bytes for
+/// each of theirs.
+const LONGEST: usize = 4194304;
+/// The most bytes of what `run_once` gives of a program's output.
+const LONGEST_LOG: usize = 1048576;
+/// The most bytes of Docker's own words that are kept.
+const LONGEST_WORDS: usize = 500;
+
+/// Why Docker did not do it.
+#[derive(Drop)]
+pub enum DockerBad {
+    /// It gave no answer, or not a whole one, or one that says that it failed (5xx), or one that is not understood. **It may have done
+    /// it.** The text says which, for the log.
+    Unavailable(String),
+    /// It says no, and why.
+    Refused(String),
+    /// It says that there is no such container, or volume.
+    Missing,
+}
+
+/// What a program did that ran once.
+#[derive(Drop)]
+pub struct Once {
+    pub code: i64,
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+}
+
+/// What came of a copy.
+#[derive(Drop)]
+pub enum Copied {
+    /// A tar, as Docker sent it. The renter had a say in all of it.
+    Tar(Vec<u8>),
+    NoFile,
+    TooBig,
+}
+
+// ---- Containers
+
+/// Makes a container and does not start it.
+#[unconfined]
+pub fn create(socket: &str, name: &str, spec: &Json) -> Result<(), DockerBad> {
+    is_named(name)?;
+    let mut path = "/containers/create?name=".to_string();
+    path.push_str(name);
+    post(socket, path.as_str(), Some(spec), None)
+}
+
+/// Starts it. One that runs already is no error.
+#[unconfined]
+pub fn start(socket: &str, name: &str) -> Result<(), DockerBad> {
+    post(socket, container(name, "/start")?.as_str(), None, Some(no_container(name)))
+}
+
+/// Waits at most `ms` until it does not run, and gives the status that it ended with. None if it still runs then. **One that was made and
+/// never started does not run**, so its status comes at once.
+///
+/// None needs the head of Docker's answer, which comes at once, and the rest is still to come when the time is over. Without a head, or when
+/// Docker stops while this waits, it is `Unavailable`, and says nothing of the container.
+#[unconfined]
+pub fn wait(socket: &str, name: &str, ms: u64) -> Result<Option<i64>, DockerBad> {
+    let path = container(name, "/wait")?;
+    let began = Instant::try_now();
+    let answer = match send(socket, "POST", path.as_str(), None, ms, LONGEST) {
+        Ok(answer) => judged(answer, Some(no_container(name)))?,
+        Err(bad) => {
+            // An answer that was cut gives `Body` too. Only the time tells the two apart.
+            if let (CallBad::Body, Ok(began)) = (bad, began) {
+                if left(began, ms) == 0 {
+                    return Ok(None);
+                }
+            }
+            return Err(DockerBad::Unavailable(unanswered(bad).to_string()));
+        }
+    };
+    let v = value(&answer)?;
+    if let Some(error) = json::get(&v, "Error") {
+        if let Some(Json::Str(why)) = json::get(error, "Message") {
+            return Err(DockerBad::Refused(clean(why.as_bytes())));
+        }
+    }
+    match json::get(&v, "StatusCode") {
+        Some(Json::Int(code)) => Ok(Some(*code)),
+        _ => Err(strange()),
+    }
+}
+
+/// Stops it if it runs, and removes it. One that is not there is no error. Its volumes stay.
+#[unconfined]
+pub fn remove(socket: &str, name: &str) -> Result<(), DockerBad> {
+    let path = container(name, "?force=1")?;
+    match ask(socket, "DELETE", path.as_str(), None, DO_MS, LONGEST, Some(no_container(name))) {
+        Ok(_) | Err(DockerBad::Missing) => Ok(()),
+        Err(bad) => Err(bad),
+    }
+}
+
+/// Whether it runs. `Missing` if Docker says that there is none, and `Unavailable` for anything else that is no yes and no no.
+#[unconfined]
+pub fn running(socket: &str, name: &str) -> Result<bool, DockerBad> {
+    let path = container(name, "/json")?;
+    let answer = match ask(socket, "GET", path.as_str(), None, ASK_MS, LONGEST, Some(no_container(name))) {
+        Err(DockerBad::Refused(why)) => return Err(DockerBad::Unavailable(why)),
+        other => other?,
+    };
+    let v = value(&answer)?;
+    let Some(state) = json::get(&v, "State") else { return Err(strange()); };
+    match json::get(state, "Running") {
+        Some(Json::Bool(it)) => Ok(*it),
+        _ => Err(strange()),
+    }
+}
+
+/// The names of all containers that have one of ours, whether they run or not. `Unavailable` for anything that is no whole list.
+#[unconfined]
+pub fn boxes(socket: &str) -> Result<Vec<String>, DockerBad> {
+    let answer = match ask(socket, "GET", "/containers/json?all=1", None, ASK_MS, LONGEST, None) {
+        Err(DockerBad::Refused(why)) => return Err(DockerBad::Unavailable(why)),
+        other => other?,
+    };
+    let Json::Arr(all) = value(&answer)? else { return Err(strange()); };
+    let mut out: Vec<String> = Vec::new();
+    for it in all.as_slice() {
+        let Some(Json::Arr(names)) = json::get(it, "Names") else { return Err(strange()); };
+        for name in names.as_slice() {
+            let Json::Str(name) = name else { return Err(strange()); };
+            // Docker puts a slash before each.
+            if let Some(name) = name.as_str().strip_prefix("/charter-") {
+                let mut ours = "charter-".to_string();
+                ours.push_str(name);
+                out.push(ours);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Makes a container, runs it to its end, and gives its status and what it wrote. `ms` is for the run. The container is removed whatever
+/// happened, and so is one that was left with this name, so two runs at once need two names. What it wrote is asked for once it has
+/// ended, so its log has to be one that Docker can read, and may have at most 1 MiB.
+///
+/// `docker run --rm` has Docker remove it, and with it the log. Here a host that is stopped in the middle leaves the container, until the
+/// next run with its name.
+#[unconfined]
+pub fn run_once(socket: &str, name: &str, spec: &Json, ms: u64) -> Result<Once, DockerBad> {
+    remove(socket, name)?;
+    let done = run_through(socket, name, spec, ms);
+    // One that stays holds the volumes that it has, so this is no success.
+    match (done, remove(socket, name)) {
+        (Ok(_), Err(bad)) => Err(bad),
+        (done, _) => done,
+    }
+}
+
+#[unconfined]
+fn run_through(socket: &str, name: &str, spec: &Json, ms: u64) -> Result<Once, DockerBad> {
+    create(socket, name, spec)?;
+    start(socket, name)?;
+    let Some(code) = wait(socket, name, ms)? else {
+        return Err(DockerBad::Unavailable("it did not end in time".to_string()));
+    };
+    let path = container(name, "/logs?stdout=1&stderr=1")?;
+    let answer = ask(socket, "GET", path.as_str(), None, ASK_MS, LONGEST_LOG, Some(no_container(name)))?;
+    let Some((out, err)) = streams(answer.body.as_slice()) else { return Err(strange()); };
+    Ok(Once { code, out, err })
+}
+
+/// What was written to the output and to the error output. Docker sends both in pieces: a byte that says which, three zeros, the length of
+/// the piece in four bytes, and the piece.
+fn streams(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut err: Vec<u8> = Vec::new();
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        let (&[which, 0, 0, 0, a, b, c, d], after) = rest.split_first_chunk::<8>()? else { return None; };
+        let (piece, after) = after.split_at_checked(u32::from_be_bytes([a, b, c, d]) as usize)?;
+        match which {
+            1 => out.extend_from_slice(piece),
+            2 => err.extend_from_slice(piece),
+            _ => return None,
+        }
+        rest = after;
+    }
+    Some((out, err))
+}
+
+/// Copies a file or a folder out of a container as a tar of at most `limit` bytes, in at most `ms`. A link at the end of `path` is copied
+/// as a link. The path is one that the host chose, of letters, digits and `. _ - /`.
+#[unconfined]
+pub fn copy_out(socket: &str, name: &str, path: &str, limit: usize, ms: u64) -> Result<Copied, DockerBad> {
+    for &byte in path.as_bytes() {
+        if !byte.is_ascii_alphanumeric() && !matches!(byte, b'.' | b'_' | b'-' | b'/') {
+            return Err(DockerBad::Refused("not a path to copy".to_string()));
+        }
+    }
+    if !path.starts_with("/") {
+        return Err(DockerBad::Refused("not a path to copy".to_string()));
+    }
+    let mut target = container(name, "/archive?path=")?;
+    target.push_str(path);
+    let answer = match send(socket, "GET", target.as_str(), None, ms, limit) {
+        Ok(answer) => answer,
+        Err(CallBad::Over) => return Ok(Copied::TooBig),
+        Err(bad) => return Err(DockerBad::Unavailable(unanswered(bad).to_string())),
+    };
+    if answer.status >= 400 {
+        let said = message(&answer).to_ascii_lowercase();
+        if said.as_str().contains("could not find the file") || said.as_str().contains("no such file or directory") {
+            return Ok(Copied::NoFile);
+        }
+    }
+    Ok(Copied::Tar(judged(answer, Some(no_container(name)))?.body))
+}
+
+// ---- Volumes
+
+/// Makes a volume that is the ext4 file system on this device. **If there is one with this name Docker says yes and leaves it as it is**, so
+/// ask `volume_device` after this.
+#[unconfined]
+pub fn volume_make(socket: &str, name: &str, device: &str) -> Result<(), DockerBad> {
+    is_named(name)?;
+    let mut options: Vec<(String, Json)> = Vec::new();
+    add(&mut options, "type", Json::Str("ext4".to_string()));
+    add(&mut options, "device", Json::Str(device.to_string()));
+    let mut body: Vec<(String, Json)> = Vec::new();
+    add(&mut body, "Name", Json::Str(name.to_string()));
+    add(&mut body, "Driver", Json::Str("local".to_string()));
+    add(&mut body, "DriverOpts", Json::Obj(options));
+    post(socket, "/volumes/create", Some(&Json::Obj(body)), None)
+}
+
+/// The device that a volume was made with, or an empty text for one that was made with none. `Missing` if there is no such volume.
+#[unconfined]
+pub fn volume_device(socket: &str, name: &str) -> Result<String, DockerBad> {
+    let answer = ask(socket, "GET", volume(name, "")?.as_str(), None, ASK_MS, LONGEST, Some(no_volume(name)))?;
+    let v = value(&answer)?;
+    let Some(Json::Str(_)) = json::get(&v, "Name") else { return Err(strange()); };
+    let Some(options) = json::get(&v, "Options") else { return Ok(String::new()); };
+    match json::get(options, "device") {
+        Some(Json::Str(device)) => Ok(device.as_str().to_string()),
+        _ => Ok(String::new()),
+    }
+}
+
+/// Removes a volume. One that is not there is no error, and one that a container has is `Refused`.
+#[unconfined]
+pub fn volume_remove(socket: &str, name: &str) -> Result<(), DockerBad> {
+    match ask(socket, "DELETE", volume(name, "?force=1")?.as_str(), None, DO_MS, LONGEST, Some(no_volume(name))) {
+        Ok(_) | Err(DockerBad::Missing) => Ok(()),
+        Err(bad) => Err(bad),
+    }
+}
+
+// ---- Images
+
+/// Whether there is an image with this name of ours, with the tag `latest`: `Missing` if Docker says that there is none.
+#[unconfined]
+pub fn has_image(socket: &str, name: &str) -> Result<(), DockerBad> {
+    is_named(name)?;
+    let missing = three("No such image: ", name, ":latest");
+    ask(socket, "GET", three("/images/", name, "/json").as_str(), None, ASK_MS, LONGEST, Some(missing))?;
+    Ok(())
+}
+
+// ---- Docker itself
+
+/// Whether Docker is up, as `docker info` says, within 30 seconds in all. `Refused` if it does not speak the version that this host does, and
+/// then waiting does not help.
+#[unconfined]
+pub fn ready(socket: &str) -> Result<(), DockerBad> {
+    let Ok(began) = Instant::try_now() else { return Err(DockerBad::Unavailable("no clock".to_string())); };
+    speaks(socket, ASK_MS)?;
+    match ask(socket, "GET", "/info", None, left(began, ASK_MS), LONGEST, None) {
+        Ok(_) => Ok(()),
+        Err(DockerBad::Refused(why)) => Err(DockerBad::Unavailable(why)),
+        Err(bad) => Err(bad),
+    }
+}
+
+/// `Refused` if Docker is too old for this host, or so new that it dropped the version that this host speaks.
+#[unconfined]
+pub fn speaks(socket: &str, ms: u64) -> Result<(), DockerBad> {
+    // The one path that has no version in it.
+    let answer = match send(socket, "GET", "/version", None, ms, LONGEST) {
+        Ok(answer) if answer.status == 200 => answer,
+        Ok(answer) => return Err(DockerBad::Unavailable(message(&answer))),
+        Err(bad) => return Err(DockerBad::Unavailable(unanswered(bad).to_string())),
+    };
+    let v = value(&answer)?;
+    let (Some(Json::Str(newest)), Some(Json::Str(oldest))) = (json::get(&v, "ApiVersion"), json::get(&v, "MinAPIVersion")) else {
+        return Err(strange());
+    };
+    let (Some(most), Some(least)) = (version(newest.as_str()), version(oldest.as_str())) else { return Err(strange()); };
+    if is_before(most, VERSION) || is_before(VERSION, least) {
+        let mut why = "Docker speaks API ".to_string();
+        why.push_str(oldest.as_str());
+        why.push_str(" to ");
+        why.push_str(newest.as_str());
+        why.push_str(", and this host needs 1.45, which is Docker 26 or later");
+        return Err(DockerBad::Refused(why));
+    }
+    Ok(())
+}
+
+/// `1.45` as its two numbers.
+fn version(text: &str) -> Option<(u64, u64)> {
+    let (major, minor) = text.split_once('.')?;
+    if major.len() == 0 || minor.len() == 0 {
+        return None;
+    }
+    Some((crate::config::digits(major)?, crate::config::digits(minor)?))
+}
+
+fn is_before(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+// ---- Names and paths
+
+/// Nothing but a name of ours, or what this file writes itself, goes in a path. All of ours start with `charter-`, and have only
+/// letters, digits, `-`, `_` and `.` after it.
+fn is_named(name: &str) -> Result<(), DockerBad> {
+    let no = || DockerBad::Refused("not a name of this host".to_string());
+    if !name.starts_with("charter-") || name.len() > 128 {
+        return Err(no());
+    }
+    for &byte in name.as_bytes() {
+        if !byte.is_ascii_alphanumeric() && !matches!(byte, b'-' | b'_' | b'.') {
+            return Err(no());
+        }
+    }
+    Ok(())
+}
+
+fn container(name: &str, rest: &str) -> Result<String, DockerBad> {
+    is_named(name)?;
+    Ok(three("/containers/", name, rest))
+}
+
+fn volume(name: &str, rest: &str) -> Result<String, DockerBad> {
+    is_named(name)?;
+    Ok(three("/volumes/", name, rest))
+}
+
+fn three(a: &str, b: &str, c: &str) -> String {
+    let mut out = a.to_string();
+    out.push_str(b);
+    out.push_str(c);
+    out
+}
+
+/// What Docker says when there is no such container, and no such volume.
+fn no_container(name: &str) -> String {
+    three("No such container: ", name, "")
+}
+
+fn no_volume(name: &str) -> String {
+    three("get ", name, ": no such volume")
+}
+
+// ---- One call
+
+#[unconfined]
+fn post(socket: &str, path: &str, body: Option<&Json>, missing: Option<String>) -> Result<(), DockerBad> {
+    let _ = ask(socket, "POST", path, body, DO_MS, LONGEST, missing)?;
+    Ok(())
+}
+
+/// One call to the version of the API that this host speaks. `missing` is what Docker says if the thing that was asked for is not there.
+#[unconfined]
+fn ask(
+    socket: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Json>,
+    ms: u64,
+    limit: usize,
+    missing: Option<String>,
+) -> Result<Answer, DockerBad> {
+    match send(socket, method, path, body, ms, limit) {
+        Ok(answer) => judged(answer, missing),
+        Err(bad) => Err(DockerBad::Unavailable(unanswered(bad).to_string())),
+    }
+}
+
+#[unconfined]
+fn send(socket: &str, method: &str, path: &str, body: Option<&Json>, ms: u64, limit: usize) -> Result<Answer, CallBad> {
+    let mut target = String::new();
+    if path != "/version" {
+        target.push_str("/v");
+        target.push_str(VERSION.0.to_string().as_str());
+        target.push('.');
+        target.push_str(VERSION.1.to_string().as_str());
+    }
+    target.push_str(path);
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(v) = body {
+        json::write(v, &mut bytes);
+        headers.push(("Content-Type", "application/json"));
+    }
+    call(To::Unix(socket), "docker", method, target.as_str(), headers.as_slice(), bytes.as_slice(), ms, limit)
+}
+
+/// What an answer means. 304 is Docker's word for what is so already.
+fn judged(answer: Answer, missing: Option<String>) -> Result<Answer, DockerBad> {
+    if matches!(answer.status, 200 | 201 | 204 | 304) {
+        return Ok(answer);
+    }
+    let said = message(&answer);
+    if answer.status == 404 {
+        if let Some(missing) = missing {
+            if is_said(&answer, missing.as_str()) {
+                return Err(DockerBad::Missing);
+            }
+        }
+    }
+    if answer.status >= 400 && answer.status < 500 { Err(DockerBad::Refused(said)) } else { Err(DockerBad::Unavailable(said)) }
+}
+
+/// Whether the message of the answer is this and nothing else.
+fn is_said(answer: &Answer, wanted: &str) -> bool {
+    let Ok(v) = json::read(answer.body.as_slice()) else { return false; };
+    match json::get(&v, "message") {
+        Some(Json::Str(said)) => said.as_str().eq_ignore_ascii_case(wanted),
+        _ => false,
+    }
+}
+
+/// Docker's words for what went wrong, or the status if it has none.
+fn message(answer: &Answer) -> String {
+    if let Ok(v) = json::read(answer.body.as_slice()) {
+        if let Some(Json::Str(said)) = json::get(&v, "message") {
+            return clean(said.as_bytes());
+        }
+    }
+    let mut out = "Docker answered ".to_string();
+    out.push_str((answer.status as u64).to_string().as_str());
+    out
+}
+
+fn value(answer: &Answer) -> Result<Json, DockerBad> {
+    match json::read(answer.body.as_slice()) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(strange()),
+    }
+}
+
+fn strange() -> DockerBad {
+    DockerBad::Unavailable("Docker's answer is not understood".to_string())
+}
+
+fn unanswered(bad: CallBad) -> &'static str {
+    match bad {
+        CallBad::Connect => "Docker can't be reached",
+        CallBad::NotSent => "the call could not be sent",
+        CallBad::NoAnswer => "Docker did not answer",
+        CallBad::Head => "what came is no answer of Docker",
+        CallBad::Body => "Docker's answer was cut short",
+        CallBad::Over => "Docker's answer is too long",
+    }
+}
+
+/// How much of `ms` is left since then.
+#[unconfined]
+fn left(began: Instant, ms: u64) -> u64 {
+    let Ok(now) = Instant::try_now() else { return 0; };
+    let left = Duration::from_millis(ms).saturating_sub(now.saturating_duration_since(began));
+    u64::try_from(left.as_millis()).unwrap_or(0)
+}
+
+/// The start of a text of somebody else, on one line, for the log.
+pub fn clean(text: &[u8]) -> String {
+    let mut out = String::new();
+    for c in String::from_utf8_lossy(text.trim_ascii()).chars() {
+        if out.len() >= LONGEST_WORDS {
+            return out;
+        }
+        out.push(if c.is_control() { ' ' } else { c });
+    }
+    out
+}

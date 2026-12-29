@@ -136,7 +136,8 @@ export async function residentTick(deps: ResidentDeps, sleep: (ms: number) => Pr
 
     // 7. The comments on each post, oldest first.
     let sends = 0;
-    // The full read is done when every post was read or answered with a 4xx (one that will not change by retrying).
+    // The full read is done when every post was read or answered with a 4xx that will not change by retrying.
+    // A 408 or 429 is transient (the send path treats a 429 the same way), so it leaves the full read unfinished.
     let complete = true;
     for (const postId of [...new Set(postIds)]) {
       let all: MbComment[];
@@ -145,7 +146,7 @@ export async function residentTick(deps: ResidentDeps, sleep: (ms: number) => Pr
       } catch (e) {
         // One post failing never stops the posts after it.
         if (!(e instanceof MoltbookError)) throw e;
-        if (!(e.status >= 400 && e.status < 500)) complete = false;
+        if (!(e.status >= 400 && e.status < 500) || e.status === 408 || e.status === 429) complete = false;
         log('error', `post ${postId} skipped: Moltbook ${e.message}`);
         continue;
       }

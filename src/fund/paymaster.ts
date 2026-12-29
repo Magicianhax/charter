@@ -191,8 +191,9 @@ function approvedAt(g: DoorGrant): number {
  */
 export function makeJudgeOne(d: {
   door: DoorClient;
-  judge: (p: PitchIn, ctx: { live: number; slots: number }) => Promise<Verdict>;
-  slots: () => Promise<number>;
+  judge: (p: PitchIn, ctx: { grantsLeft: number }) => Promise<Verdict>;
+  /** The number the public page shows (main.ts fundLeft). Unknown (undefined or a throw): the pitch waits, not counted against it. */
+  grantsLeft: () => Promise<number | undefined>;
   state?: FundState;
   save?: () => void;
   transient?: (e: unknown) => boolean;
@@ -222,10 +223,11 @@ export function makeJudgeOne(d: {
       verdict = unreadable;
     } else {
       const pitch: PitchIn = { name: p.name, ...(typeof p.link === 'string' ? { link: p.link } : {}), image: p.image, pitch: p.pitch };
-      const live = isCount(q.body.live) ? q.body.live : 0;
+      const grantsLeft = await d.grantsLeft();
+      if (grantsLeft === undefined) throw new Error(`grant ${id}: the grants left are unknown (no home offer the fund can pay); the pitch stays queued`);
       let v: Verdict;
       try {
-        v = await d.judge(pitch, { live, slots: await d.slots() });
+        v = await d.judge(pitch, { grantsLeft });
       } catch (e) {
         // The full id, so Drew can `stop` a pitch that keeps failing without being counted.
         if (!d.state || d.transient?.(e)) throw new Error(`grant ${id}: the judge call failed, not counted against the pitch, which stays queued: ${errText(e)}`);
@@ -606,7 +608,10 @@ class Pass {
   /** `POST /v1/rent` for `g`'s home on `offer`. Answers the door's answer, or the error a request threw. */
   private async rent(g: FundGrant, offer: Offer, home: { sshKeys: string[]; image: string }): Promise<Answer | Error> {
     try {
-      return await this.d.door.pay('/v1/rent', { offerId: offer.offerId, home: { sshKeys: home.sshKeys, image: home.image } });
+      // Capped at the checked offer's tick: the door prices the rent from its offers as they stand
+      // when the call lands (for a home, the holder's offer), so a price above the checked one signs
+      // nothing and answers as the 402 the re-open already waits on.
+      return await this.d.door.pay('/v1/rent', { offerId: offer.offerId, home: { sshKeys: home.sshKeys, image: home.image } }, offer.tick);
     } catch (e) {
       return e instanceof Error ? e : new Error(String(e));
     }
@@ -808,7 +813,7 @@ class Pass {
     this.d.save();
     let a: Answer;
     try {
-      a = await this.d.door.pay(`/v1/leases/${leaseId}/ticks`, { index });
+      a = await this.d.door.pay(`/v1/leases/${leaseId}/ticks`, { index }, offer.tick);
     } catch (e) {
       this.backOff(g);
       return this.problem('tick', `grant ${short(g.grantId)} tick ${index}: no answer (${errText(e)}); the host's count decides at the next read, in 5 minutes`);

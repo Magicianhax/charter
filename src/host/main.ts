@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { BatchSettlementChannelManager } from '@x402/evm/batch-settlement/server';
 import { execBytes, execFileExec } from '../exec.js';
 import { offerToJson } from '../offer.js';
+import { checkClaimAddress, claimAddressOf, readClaimKey, startCollector } from './collect.js';
 import type { Offer } from '../types.js';
 import { COLLECT_AT_LEAST_MS, hostX402Command, idleMsFor, REFUND_IDLE_HOST_MS, startClaims } from '../x402/claims.js';
 import { BASE_USDC, buildSchemes, facilitatorOffersBatch, parseClaimKey, type X402Config } from '../x402/seller.js';
@@ -23,7 +24,7 @@ import { PAID, paidCore } from './paid-rule.js';
 /** How often the host checks whether its free home slots changed, to register again. */
 const OFFER_FREE_CHECK_MS = 60_000;
 
-const USAGE = 'usage: charter-host run | offer --print | x402 status | claim';
+const USAGE = 'usage: charter-host run | collect | claim-address | offer --print | x402 status | claim';
 
 function every(ms: number, fn: () => Promise<unknown>, what: string): NodeJS.Timeout {
   let busy = false;
@@ -55,9 +56,13 @@ function claimManager(cfg: ReturnType<typeof loadConfig>, x402: X402Config, sche
 
 async function main(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
-  if (cmd !== 'run' && cmd !== 'offer' && cmd !== 'x402') {
+  if ((cmd !== 'run' && cmd !== 'collect' && cmd !== 'claim-address' && cmd !== 'offer' && cmd !== 'x402') || ((cmd === 'collect' || cmd === 'claim-address') && rest.length > 0)) {
     console.error(USAGE);
     return 2;
+  }
+  if (cmd === 'claim-address') {
+    console.log(claimAddressOf(readClaimKey(process.env.CHARTER_CLAIM_KEY_FILE)));
+    return 0;
   }
   const cfg = loadConfig(process.env);
   const now = () => Date.now();
@@ -66,6 +71,19 @@ async function main(argv: string[]): Promise<number> {
     const x402 = x402ConfigOf(cfg);
     const schemes = buildSchemes(x402);
     return hostX402Command(rest, claimManager(cfg, x402, schemes), schemes.batch.getStorage(), now, (m) => console.log(m));
+  }
+
+  if (cmd === 'collect') {
+    checkClaimAddress(process.env.CHARTER_CLAIM_ADDRESS, readClaimKey(cfg.claimKeyFile));
+    const x402 = x402ConfigOf(cfg);
+    const stop = startCollector({ claims: claimManager(cfg, x402, buildSchemes(x402)), channelDir: x402.channelDir, intervalSeconds: cfg.offer.intervalSeconds, log: (m) => console.log(m) });
+    const stopped = new Promise<void>((resolve) => {
+      for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => resolve());
+    });
+    console.log(`charter-host is collecting as ${claimAddressOf(x402.claimKey)}, to ${cfg.payTo}`);
+    await stopped;
+    await stop();
+    return 0;
   }
 
   if (cmd === 'offer') {
@@ -150,7 +168,7 @@ async function main(argv: string[]): Promise<number> {
   await readDisks();
 
   const offerNow = (): Offer => {
-    const free = cfg.offer.home ? homesFree(store, cfg.maxHomes, disksFit) : undefined;
+    const free = cfg.offer.home ? homesFree(store, cfg.maxHomes, cfg.maxLeases, disksFit) : undefined;
     const base = { ...cfg.offer, expiresAt: now() + OFFER_LIFETIME_MS };
     return cfg.offer.home && free !== undefined ? { ...base, home: { ...cfg.offer.home, free } } : base;
   };
@@ -186,12 +204,12 @@ async function main(argv: string[]): Promise<number> {
   startClaims(claims, { log: (m) => console.log(m), idleMs: () => idleMsFor([cfg.offer.intervalSeconds]), refundIdleMs: () => REFUND_IDLE_HOST_MS, collectAtLeastMs: COLLECT_AT_LEAST_MS });
 
   const registrar = hostRegistrar({ doorUrl: cfg.doorUrl, hostUrl: cfg.hostUrl, log });
-  let lastFree = cfg.offer.home ? homesFree(store, cfg.maxHomes, disksFit) : undefined;
+  let lastFree = cfg.offer.home ? homesFree(store, cfg.maxHomes, cfg.maxLeases, disksFit) : undefined;
   // Free home slots change when a home opens or closes, or a kept disk is removed: the door is told at once, not at its next refresh.
   const registerIfFreeChanged = async () => {
     if (!cfg.offer.home) return;
     await readDisks();
-    const free = homesFree(store, cfg.maxHomes, disksFit);
+    const free = homesFree(store, cfg.maxHomes, cfg.maxLeases, disksFit);
     if (free === lastFree) return;
     lastFree = free;
     await registrar.register();

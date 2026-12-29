@@ -40,6 +40,13 @@ export const PERIOD_EDGE_MS = 5 * 60_000;
 const READ_EVERY_MS = 3_600_000;
 /** A tick or re-open with no answer whose lease or home cannot be read is dropped (booked as spent) after this. */
 export const IN_FLIGHT_GIVE_UP_MS = 3_600_000;
+/**
+ * How long a tick or re-open with no answer may still land. The door sends the host nothing later than 285 s after the
+ * payment was signed (MAX_TIMEOUT_SECONDS less SETTLE_MARGIN_SECONDS) and waits at most 60 s for its answer. A lease or
+ * home that reads as not counted after this was never paid: the record is dropped with nothing booked. Well under the
+ * half interval a tick is due ahead, so a lost answer leaves time to pay again before the home closes.
+ */
+export const IN_FLIGHT_LAND_MS = 6 * 60_000;
 /** The door record's reason while the home's price is above what the person approved. */
 export const PRICE_ROSE = 'price rose above what was approved';
 /** The operator's commands, run on the box. */
@@ -57,6 +64,14 @@ const isCount = (x: unknown): x is number => typeof x === 'number' && Number.isS
 const errText = (e: unknown): string => String((e as Error)?.message ?? e).slice(0, 300);
 const errOf = (a: Answer): string => (isObj(a.body) && typeof a.body.error === 'string' ? a.body.error.slice(0, 64) : 'no error field');
 const short = (id: string): string => id.slice(0, 8);
+/**
+ * The send time an in-flight record is judged by. A missing, non-finite, non-positive or future `at`
+ * (a legacy record, clock skew, or a hand-edited state file) is stamped with the time it is first seen:
+ * judged as written it would either hold the allowance for as long as it lies ahead (future) or give up at
+ * once on a send that may still land (missing or invalid). The wait then runs from first sight.
+ */
+const saneAt = (at: number | undefined, now: number): number =>
+  typeof at === 'number' && Number.isFinite(at) && at > 0 && at <= now ? at : now;
 
 /** A tick price the biller will pay: a decimal string, more than 0, at most MAX_TICK_MICRO. */
 export function billablePrice(x: unknown): bigint | undefined {
@@ -232,10 +247,24 @@ class One {
     }
     const stopping = this.a.state === 'stopping';
     // An end is pending: a send whose answer was lost and cannot be read back is given up rather than holding
-    // the end up (a dead host or an exhausted read budget would otherwise wedge the stop for good).
+    // the end up (a dead host or an exhausted read budget would otherwise wedge the stop for good). One that reads
+    // as not counted yet holds everything, an end too, for the few minutes it can still land (IN_FLIGHT_LAND_MS):
+    // a pull, a price or a refund decided before it settles would be decided on a credit about to change.
     const endPending = this.e.ending !== undefined || stopping || this.d.stops.has(this.id) || st.isRevoked || st.isExpired;
-    await this.settleTick(endPending);
-    await this.settleOpen(endPending);
+    const tick = this.e.tickInFlight;
+    if ((await this.settleTick(endPending)) && tick) {
+      return this.problem(
+        'tick',
+        `allowance ${short(this.id)}: a tick of ${tick.micro} micro-USDC sent at ${new Date(tick.at ?? this.t).toISOString()} got no answer and the lease has not counted it yet; nothing more until it is, or until ${IN_FLIGHT_LAND_MS / 60_000} minutes pass`,
+      );
+    }
+    const open = this.e.openInFlight;
+    if ((await this.settleOpen(endPending)) && open) {
+      return this.problem(
+        'open',
+        `allowance ${short(this.id)}: a re-open of ${open.micro} micro-USDC sent at ${new Date(open.at).toISOString()} got no answer and the home has no paid lease yet; nothing more until it is, or until ${IN_FLIGHT_LAND_MS / 60_000} minutes pass`,
+      );
+    }
     // An end already decided: finish it, and pay, open or pull nothing more.
     if (this.e.ending) return this.finish(this.e.ending, st);
 
@@ -379,17 +408,27 @@ class One {
     return true;
   }
 
-  /** A tick sent last time whose answer never came: counted once the host's count passed its index. */
-  private async settleTick(endPending: boolean): Promise<void> {
+  /**
+   * A tick sent last time whose answer never came: counted once the host's count passes its index. The lease read is
+   * not queued while the tick goes through the door's queue for that host, so a count that is not there yet may still
+   * come: until IN_FLIGHT_LAND_MS the record is kept and nothing more is sent for this allowance, and after it the tick
+   * never landed, so the record is dropped and nothing is booked. True while it may still land.
+   */
+  private async settleTick(endPending: boolean): Promise<boolean> {
     const f = this.e.tickInFlight;
-    if (!f) return;
+    if (!f) return false;
+    const at = saneAt(f.at, this.t);
+    if (at !== f.at) {
+      f.at = at;
+      this.save();
+    }
     if (ID.test(f.leaseId)) {
       let lease: Record<string, any>;
       try {
         ({ lease } = await this.readLease(f.leaseId));
       } catch (e) {
         if (this.unreadable('tick', f.micro, f.at, endPending, e)) await this.post({ creditMicro: this.e.creditMicro });
-        return;
+        return false;
       }
       if (lease.paidIntervals > f.index) {
         this.spend(BigInt(f.micro));
@@ -401,17 +440,38 @@ class One {
           hoursPaid: this.hours,
           creditMicro: this.e.creditMicro,
         });
-        return;
+        return false;
       }
+      if (this.t - at < IN_FLIGHT_LAND_MS) return true;
+      delete this.e.tickInFlight;
+      this.save();
+      return false;
     }
+    // An unusable leaseId can never be read back, so the send can never be reconciled either: book it as
+    // spent with a problem entry, like every other give-up here, never silently dropped unbooked.
+    this.spend(BigInt(f.micro));
     delete this.e.tickInFlight;
     this.save();
+    this.problem(
+      'tick',
+      `allowance ${short(this.id)}: a tick of ${f.micro} micro-USDC got no answer and its record names no usable lease id, so it can never be checked; booked as spent`,
+    );
+    await this.post({ creditMicro: this.e.creditMicro });
+    return false;
   }
 
-  /** A re-open sent last time whose answer never came: counted when the home's newest lease is a new, paid one. */
-  private async settleOpen(endPending: boolean): Promise<void> {
+  /**
+   * A re-open sent last time whose answer never came: counted when the home's newest lease is a new, paid one. Kept
+   * while it may still land and then dropped with nothing booked, as a tick is. True while it may still land.
+   */
+  private async settleOpen(endPending: boolean): Promise<boolean> {
     const f = this.e.openInFlight;
-    if (!f) return;
+    if (!f) return false;
+    const at = saneAt(f.at, this.t);
+    if (at !== f.at) {
+      f.at = at;
+      this.save();
+    }
     let h: Home;
     let lease: Record<string, any> | undefined;
     try {
@@ -419,7 +479,7 @@ class One {
       if (h.leaseId !== null && h.leaseId !== f.prevLeaseId) ({ lease } = await this.readLease(h.leaseId));
     } catch (e) {
       if (this.unreadable('open', f.micro, f.at, endPending, e)) await this.post({ creditMicro: this.e.creditMicro });
-      return;
+      return false;
     }
     if (lease && lease.paidIntervals >= 1) {
       this.spend(BigInt(f.micro));
@@ -433,10 +493,12 @@ class One {
         hoursPaid: this.hours,
         creditMicro: this.e.creditMicro,
       });
-      return;
+      return false;
     }
+    if (this.t - at < IN_FLIGHT_LAND_MS) return true;
     delete this.e.openInFlight;
     this.save();
+    return false;
   }
 
   /**
@@ -593,7 +655,7 @@ class One {
       this.save();
     }
     if (body.stopped === true) return this.backOff('tick', `the door stopped lease ${short(leaseId)}; no tick until it closes`);
-    if (tick === undefined) return this.backOff('price', `lease ${short(leaseId)} has no usable tick price; nothing paid`);
+    if (tick === undefined || approved === undefined) return this.backOff('price', `lease ${short(leaseId)} has no usable tick price; nothing paid`);
     if (!tickDue(lease as { state: string; paidThrough?: number }, interval, this.t)) {
       // Someone else paid the tick that answered busy: a later busy run starts its own clock.
       delete this.e.busySince;
@@ -609,7 +671,7 @@ class One {
       this.save();
       return;
     }
-    await this.payTick(leaseId, lease.paidIntervals, tick, interval);
+    await this.payTick(leaseId, lease.paidIntervals, tick, interval, approved);
   }
 
   private backOff(key: string, msg: string): void {
@@ -699,13 +761,14 @@ class One {
     return true;
   }
 
-  private async payTick(leaseId: string, index: number, tick: bigint, interval: number): Promise<void> {
+  private async payTick(leaseId: string, index: number, tick: bigint, interval: number, approved: bigint): Promise<void> {
     // Saved before the send: if the answer is lost, the host's count settles it next cycle.
-    this.e.tickInFlight = { leaseId, index, micro: tick.toString(), at: this.t };
+    // The time of the send, not of the cycle: a pull before it can take minutes.
+    this.e.tickInFlight = { leaseId, index, micro: tick.toString(), at: this.d.now() };
     this.save();
     let a: Answer;
     try {
-      a = await this.d.door.pay(`/v1/leases/${leaseId}/ticks`, { index });
+      a = await this.d.door.pay(`/v1/leases/${leaseId}/ticks`, { index }, approved);
     } catch (e) {
       this.e.nextReadAt = this.t + BACKOFF_MS;
       this.save();
@@ -771,11 +834,14 @@ class One {
       return;
     }
     // Saved before the send: if the answer is lost, the home's newest lease settles it next cycle.
-    this.e.openInFlight = { offerId, prevLeaseId, micro: tick.toString(), at: this.t };
+    this.e.openInFlight = { offerId, prevLeaseId, micro: tick.toString(), at: this.d.now() };
     this.save();
     let a: Answer;
     try {
-      a = await this.d.door.pay('/v1/rent', { offerId, home: { sshKeys: this.a.sshKeys, image: this.a.image } });
+      // Capped at the approved price, not just checked against the listing: the door prices the rent
+      // from its offers as they stand when the call lands, and a price that rose since the listing read
+      // must sign nothing of the person's credit.
+      a = await this.d.door.pay('/v1/rent', { offerId, home: { sshKeys: this.a.sshKeys, image: this.a.image } }, approved);
     } catch (e) {
       this.e.nextReadAt = this.t + BACKOFF_MS;
       this.save();

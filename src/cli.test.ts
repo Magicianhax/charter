@@ -138,6 +138,27 @@ test('CHARTER_OFFER_JSON, --relay and `charter payer` are gone too: usage and ex
   }
 });
 
+test('a repeated flag exits 2 before any door is called, never last-wins', async () => {
+  const ref = '0xab5801a7d398351b8be11c439e05c5b3259aec9b';
+  const other = '0x0000000000000000000000000000000000000001';
+  for (const argv of [
+    ['rent', '--urls', 'https://e.com', '--max-intervals', '1', '--referral', ref, '--referral', other],
+    ['rent', '--urls', 'https://e.com', '--max-intervals', '1', '--max-intervals', '9'],
+    ['renew', '--lease', LEASE, '--lease', LEASE, '--max-intervals', '1'],
+    ['grant', 'pitch', '--name', 'Ada', '--keys', 'mine.pub', '--keys', 'theirs.pub', '--pitch-file', 'pitch.txt'],
+    ['offers', '--door', 'https://a.example', '--door=https://b.example'],
+    ['status', LEASE, '--json', '--json'],
+  ]) {
+    const door = fakeDoor({ clock: { t: 0 } });
+    const r = await cli(argv, { CHARTER_KEY_FILE: keyFile() }, door);
+    assert.equal(r.code, 2, argv.join(' '));
+    assert.match(r.err, /given more than once/, argv.join(' '));
+    assert.match(r.err, /^usage:/m);
+    assert.deepEqual(door.calls, []);
+    assert.deepEqual(door.built, []);
+  }
+});
+
 test('renew pays from the host\'s paid count', async () => {
   const clock = { t: 1_000_000 };
   const door = fakeDoor({ paidIntervals: 3, clock });
@@ -707,6 +728,8 @@ test('grant pitch refuses a malformed key file, an empty pitch and a non-https l
     { argv: ['grant', 'pitch', '--name', 'Ada', '--keys', textFile('keys.pub', `${PUBKEY}\n`), '--pitch-file', textFile('pitch.txt', 'x'.repeat(2001))], says: /the pitch is 1 to 2000/ },
     { argv: pitchArgs(['--link', 'http://example.com/work']), says: /https:\/\/ only/ },
     { argv: pitchArgs(['--link', 'notaurl']), says: /https:\/\/ only/ },
+    { argv: pitchArgs(['--link', 'https://user:secret@example.com/work']), says: /no username or password/ },
+    { argv: pitchArgs(['--link', 'https://charterhome.dev@evil.example/work']), says: /no username or password/ },
     { argv: pitchArgs(['--image', 'charter-job-fetch']), says: /--image must be a home image/ },
     { argv: ['grant', 'pitch', '--name', 'x'.repeat(81), '--keys', textFile('keys.pub', `${PUBKEY}\n`), '--pitch-file', textFile('pitch.txt', 'hi')], says: /the name is 1 to 80/ },
   ];

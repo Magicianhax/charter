@@ -1,0 +1,577 @@
+//! What the door may ask of a lease: to open one, to count a tick, to change its web address, to sleep, to wake, how it stands, and what
+//! its job gave. It is src/host/server.ts, handler for handler, for requests that `admit` let in (routes.rt).
+//!
+//! No contract speaks of these. The rules that they call have theirs (lease.rt, sleep.rt, slots.rt).
+
+use std::fs::File;
+use std::io::Read;
+
+use crate::base::base64;
+use crate::base::http::server::Answer;
+use crate::base::json::{Json, get};
+use crate::base::sha256::hex;
+use crate::boxes::{self, BoxCode, are_whole_keys, code_name, home_id_of};
+use crate::config::{LARGEST, digits};
+use crate::homes::NO_PORT;
+use crate::host::{Host, Needs, Pending, about, log};
+use crate::lease::{Access, CloseReason, Job, Lease, Refused, State, Tick, arg, forget_args, is_home, is_home_image, is_live, new_lease, on_booted, on_tick};
+use crate::offer::{add, number};
+use crate::records::Unsaved;
+use crate::shapes::{lease_json, reason_name};
+use crate::sleep::{Phase, Schedule, asleep, fall_asleep, parse_sleep, reschedule, ticks_needed, without_interval};
+use crate::slots::refusal;
+use crate::tries::After;
+
+/// The bytes of a job's output that one answer has: 48 KiB.
+pub const PART: u64 = 49152;
+
+fn internal() -> Answer {
+    Answer::error(500, "internal")
+}
+
+fn bad_request() -> Answer {
+    Answer::error(400, "bad_request")
+}
+
+fn not_found() -> Answer {
+    Answer::error(404, "not_found")
+}
+
+/// The answer to a change of the records that did not happen: the function's own, or 500 if they could not be written.
+#[unconfined]
+fn unsaved(lease_id: &str, why: Unsaved<Answer>) -> Answer {
+    match why {
+        Unsaved::Declined(answer) => answer,
+        Unsaved::Unwritten(_) => {
+            about(lease_id, "the records can't be written", "");
+            internal()
+        }
+    }
+}
+
+// ---- Opening
+
+/// `{"job": {"image": "..", "args": {"NAME": "..", ..}}}`. What else is there is not kept.
+fn job_of(said: &Json) -> Option<Job> {
+    let job = get(said, "job")?;
+    let Json::Str(image) = get(job, "image")? else { return None; };
+    let Json::Obj(members) = get(job, "args")? else { return None; };
+    if image.len() == 0 {
+        return None;
+    }
+    let mut args: Vec<(String, String)> = Vec::new();
+    for (name, value) in members.as_slice() {
+        let Json::Str(value) = value else { return None; };
+        let mut is_new = true;
+        for (old, kept) in args.as_mut_slice() {
+            // Of two with one name the last counts, in the place of the first.
+            if old.as_str() == name.as_str() {
+                *kept = value.clone();
+                is_new = false;
+            }
+        }
+        if is_new {
+            args.push((name.clone(), value.clone()));
+        }
+    }
+    Some(Job { image: image.clone(), args, other: Vec::new() })
+}
+
+/// 16 bytes that nobody can guess, in hex.
+#[unconfined]
+fn new_id() -> Option<String> {
+    let mut bytes = [0; 16];
+    let mut file = File::open("/dev/urandom").ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    Some(hex(&bytes))
+}
+
+/// Takes a place, makes the box, and does not start it. **The place is counted and taken in one change of the records**, so of two at once for the last
+/// one gets it. That a lease got none, or no box, is an answer with 200 too, and such a lease is on record as closed.
+#[unconfined]
+pub fn open(host: &Host, said: &Json, now: u64) -> Answer {
+    let Some(job) = job_of(said) else { return bad_request(); };
+    let mut home_id = None;
+    if is_home_image(job.image.as_str()) {
+        let keys = arg(&job, "SSH_KEYS").unwrap_or("");
+        home_id = home_id_of(keys);
+        if home_id.is_none() || !are_whole_keys(keys) {
+            return bad_request();
+        }
+    }
+    if let Some(length) = host.records.too_long() {
+        let mut why = "an open is refused: leases.json has ".to_string();
+        why.push_str((length / 1048576).to_string().as_str());
+        why.push_str(" MiB");
+        log(why.as_str());
+        return Answer::error(503, "records_full");
+    }
+    let c = &host.c;
+    let Some(id) = new_id() else { return internal(); };
+    let id = id.as_str();
+    let Some(mut lease) = new_lease(id.to_string(), c.offer_id.as_str(), c.tick_price, job, now, home_id) else { return internal(); };
+    let max_homes = host.max_homes();
+    let placed: Result<Option<CloseReason>, Unsaved<Answer>> = host.records.change(|r| {
+        let refused = refusal(r.leases(), &lease, now, c.max_leases, max_homes);
+        if let Some(reason) = refused {
+            lease.state = State::Closed;
+            lease.closed_reason = Some(reason);
+            forget_args(&mut lease);
+        }
+        r.put_lease(lease);
+        Ok(refused)
+    });
+    match placed {
+        Ok(None) => {}
+        Ok(Some(reason)) => return closed(id, reason, None),
+        Err(why) => return unsaved(id, why),
+    }
+
+    match host.make_box(id, |l: &Lease| matches!(l.state, State::Booting)) {
+        Ok(true) => {}
+        Ok(false) => return too_late(host, id),
+        Err(why) => {
+            about(id, "no box: ", why.why.as_str());
+            // Full, like a host with no place: `boot_failed` would count against the host at the door.
+            let (reason, error) = match why.code {
+                BoxCode::NoDisk => (CloseReason::Busy, code_name(why.code)),
+                // The door does not know this one.
+                BoxCode::DiskMissing => (CloseReason::BootFailed, code_name(BoxCode::NoBoot)),
+                BoxCode::NoBoot if why.why.as_str() == NO_PORT => (CloseReason::BootFailed, NO_PORT),
+                code => (CloseReason::BootFailed, code_name(code)),
+            };
+            let _ = host.close(id, reason, |l: &mut Lease| matches!(l.state, State::Booting));
+            return closed(id, reason, Some(error));
+        }
+    }
+    let booted: Result<(), Unsaved<Answer>> = host.records.change(|r| {
+        let Some(l) = r.lease_mut(id) else { return Err(internal()); };
+        if !matches!(l.state, State::Booting) {
+            return Err(internal());
+        }
+        on_booted(l, crate::now().unwrap_or(now));
+        Ok(())
+    });
+    match booted {
+        Ok(()) => {
+            let mut out: Vec<(String, Json)> = Vec::new();
+            add(&mut out, "leaseId", Json::Str(id.to_string()));
+            add(&mut out, "state", Json::Str("awaiting_first_tick".to_string()));
+            Answer::json(200, &Json::Obj(out))
+        }
+        Err(Unsaved::Declined(_)) => too_late(host, id),
+        // It stays `booting`, and is closed when its time for that is over.
+        Err(why) => unsaved(id, why),
+    }
+}
+
+/// The rounds closed it while its box was being made.
+#[unconfined]
+fn too_late(host: &Host, id: &str) -> Answer {
+    let _ = host.stop(id);
+    closed(id, CloseReason::BootFailed, Some("boot_timeout"))
+}
+
+fn closed(id: &str, reason: CloseReason, error: Option<&str>) -> Answer {
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "leaseId", Json::Str(id.to_string()));
+    add(&mut out, "state", Json::Str("closed".to_string()));
+    add(&mut out, "closedReason", Json::Str(reason_name(reason).to_string()));
+    if let Some(error) = error {
+        add(&mut out, "error", Json::Str(error.to_string()));
+    }
+    Answer::json(200, &Json::Obj(out))
+}
+
+// ---- Ticks
+
+/// The index of a tick: a whole number from 0 to 2^53 - 1.
+pub fn index_of(said: &Json) -> Option<u64> {
+    let Some(Json::Int(n)) = get(said, "index") else { return None; };
+    let n = u64::try_from(*n).ok()?;
+    if n > LARGEST { None } else { Some(n) }
+}
+
+/// The answer to a tick of a lease that is not up. The door books no loss, since nobody was charged, and the renter may pay the same tick later.
+/// The log has a line of it, which the operator's watch looks for (deploy/host/charter-host-watch.sh).
+#[unconfined]
+fn not_up(id: &str) -> Answer {
+    about(id, "a tick is refused: it is not up", "");
+    Answer::error(503, "not_up")
+}
+
+/// Refuses a tick of a lease that is not up (`Host::is_down`), before anything is said of money.
+#[unconfined]
+pub fn refuse_tick(host: &Host, id: &str) -> Option<Answer> {
+    if host.records.with(|r| r.lease(id).map(|l| host.is_down(l)).unwrap_or(false)) { Some(not_up(id)) } else { None }
+}
+
+/// Counts a tick before it is charged, and with the first starts the box. **With 400 or more it gave nothing.** With less a try of this tick has begun
+/// (tries.rt), which `charged` or `take_back` has to end.
+#[unconfined]
+pub fn credit(host: &Host, id: &str, index: Option<u64>) -> Answer {
+    let Some(index) = index else { return bad_request(); };
+    let Some(now) = crate::now() else { return internal(); };
+    let interval = host.interval();
+    // What the tick did, whether it is the first, and the lease after it.
+    let counted: Result<(Tick, bool, Lease), Unsaved<Answer>> = {
+        let mut tries = host.tries.lock();
+        let counted = host.records.change(|r| {
+            let Some(l) = r.lease_mut(id) else { return Err(not_found()); };
+            // A job runs only once its first tick is paid, so one that is done owes nothing.
+            if matches!(l.state, State::Done) {
+                return Err(Answer::error(409, "lease_done"));
+            }
+            // `refuse_tick` looked before the payment was judged, and that may have taken long. Nobody puts a lease on that list between a tick that was counted
+            // here and its charge, but a first tick that could not start its box: tries.rt has what becomes of the others then.
+            if host.is_down(l) {
+                return Err(not_up(id));
+            }
+            let is_first = matches!(l.state, State::AwaitingFirstTick);
+            match on_tick(l, index, now, interval) {
+                Ok(it) => Ok((it, is_first, l.clone())),
+                Err(Refused::NotRunning) => Err(Answer::error(409, "not_running")),
+                Err(Refused::OutOfOrder) => Err(Answer::error(409, "out_of_order")),
+                Err(Refused::NoTime) => Err(internal()),
+            }
+        });
+        if let Ok((it, _, _)) = &counted {
+            tries.begin(id, index, matches!(it, Tick::Added));
+        }
+        counted
+    };
+    let (tick, is_first, lease) = match counted {
+        Ok(it) => it,
+        Err(why) => return unsaved(id, why),
+    };
+    let is_repeat = matches!(tick, Tick::Counted);
+    if !is_repeat {
+        host.tell_paid(id);
+    }
+    if is_first {
+        // The first interval is paid for in a moment: only now does anything of the renter's run.
+        if let Err(why) = host.start_box(id) {
+            about(id, "not started: ", why.why.as_str());
+            if why.may_pass {
+                host.expect_late(id);
+            }
+            if matches!(end_unpaid(host, id, index, CloseReason::BootFailed), Undone::Kept) {
+                // Another try of it was charged, or may be. That interval stays, but there is no box, so the lease is over too.
+                close_unstarted(host, id);
+            }
+            return Answer::error(409, "not_running");
+        }
+        let started: Result<(), Unsaved<Answer>> = host.records.change(|r| {
+            let Some(l) = r.lease_mut(id) else { return Err(not_found()); };
+            if !matches!(l.state, State::Running) {
+                return Err(Answer::error(409, "not_running"));
+            }
+            l.started_at = Some(crate::now().unwrap_or(now));
+            Ok(())
+        });
+        if let Err(why) = started {
+            let is_over = matches!(&why, Unsaved::Declined(_));
+            let answer = unsaved(id, why);
+            let undone = end_unpaid(host, id, index, CloseReason::MissedTick);
+            if is_over {
+                let _ = host.stop(id);
+            } else if matches!(undone, Undone::Kept) {
+                // Another try was charged, or may be, and its box runs. That is written down as soon as it can be.
+                put_pending(host, id, Needs::Look);
+            }
+            return answer;
+        }
+    }
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "paidIntervals", number(lease.paid_intervals));
+    if let Some(time) = lease.paid_through {
+        add(&mut out, "paidThrough", number(time));
+    }
+    add(&mut out, "duplicate", Json::Bool(is_repeat));
+    Answer::json(200, &Json::Obj(out))
+}
+
+/// Closes a lease that was paid for and whose box did not start. No tick of it is taken from here on, and if the close can't be saved the rounds go on trying.
+#[unconfined]
+fn close_unstarted(host: &Host, id: &str) {
+    let reason = CloseReason::BootFailed;
+    put_pending(host, id, Needs::Close { reason, is_unpaid: false });
+    if host.close_and_stop(id, reason, |l: &mut Lease| matches!(l.state, State::Running) && l.started_at.is_none()) {
+        host.not_pending(id);
+    }
+}
+
+/// Puts a lease on the list of those that are not up. The rounds see to it from the next second on.
+#[unconfined]
+fn put_pending(host: &Host, id: &str, needs: Needs) {
+    let home_id = host.records.with(|r| match r.lease(id) {
+        Some(l) => l.home_id.clone(),
+        None => None,
+    });
+    let at = crate::now().unwrap_or(0).saturating_add(crate::host::STOP_AGAIN_MS);
+    host.put_pending(Pending { lease_id: id.to_string(), home_id, needs, at });
+}
+
+/// A try of a tick ends, and its payment was charged.
+pub fn charged(host: &Host, id: &str, index: Option<u64>) {
+    if let Some(index) = index {
+        host.tries.lock().charged(id, index);
+    }
+}
+
+/// A try of a tick ends, and its payment was not charged.
+#[unconfined]
+pub fn take_back(host: &Host, id: &str, index: Option<u64>) {
+    if let Some(index) = index {
+        let _ = end_unpaid(host, id, index, CloseReason::MissedTick);
+    }
+}
+
+/// What came of the interval of a try that was not charged.
+#[derive(Drop)]
+enum Undone {
+    /// It stays: it is paid for by another try, or may be, or the lease went on or ended meanwhile.
+    Kept,
+    /// It is taken back, and the lease runs on.
+    Back,
+    /// It was the first, so the lease is closed with nothing paid, as if the tick had never come.
+    Closed(Lease),
+    /// The records can't be written. If it was the first, the lease is on the list of those that are not up, until it is closed. A later one stays, and the
+    /// door's next try is charged for it.
+    Unwritten,
+}
+
+/// Ends a try that was not charged: `undoTick` of src/host/server.ts, but for the rule of tries.rt. `reason` is for a lease whose first interval
+/// is taken back.
+#[unconfined]
+fn end_unpaid(host: &Host, id: &str, index: u64, reason: CloseReason) -> Undone {
+    let interval = host.interval();
+    let undone = {
+        // Held until the change is saved. Or another try could find the interval counted, right before it goes.
+        let mut tries = host.tries.lock();
+        match tries.failed(id, index) {
+            After::Nothing => Undone::Kept,
+            After::TakeBack => {
+                let done: Result<Option<Lease>, Unsaved<()>> = host.records.change(|r| {
+                    let Some(l) = r.lease_mut(id) else { return Err(()); };
+                    if matches!(l.state, State::Closed) || l.paid_intervals != index.saturating_add(1) {
+                        return Err(());
+                    }
+                    if index == 0 {
+                        // `without_interval` would leave the time that the tick started from.
+                        l.paid_intervals = 0;
+                        l.paid_through = None;
+                        l.state = State::Closed;
+                        l.closed_reason = Some(reason);
+                        forget_args(l);
+                        return Ok(Some(l.clone()));
+                    }
+                    if without_interval(l, interval) { Ok(None) } else { Err(()) }
+                });
+                match done {
+                    Ok(Some(closed)) => Undone::Closed(closed),
+                    Ok(None) => Undone::Back,
+                    Err(Unsaved::Declined(())) => Undone::Kept,
+                    Err(Unsaved::Unwritten(_)) => {
+                        if index == 0 {
+                            // Under the lock, so that no other try finds the interval counted before this is on the list.
+                            put_pending(host, id, Needs::Close { reason, is_unpaid: true });
+                        }
+                        Undone::Unwritten
+                    }
+                }
+            }
+        }
+    };
+    match &undone {
+        Undone::Kept => {}
+        Undone::Back => {
+            about(id, "a tick was not charged, and is taken back", "");
+            host.tell_paid(id);
+        }
+        Undone::Closed(lease) => {
+            about(id, "the first tick was not charged: closed as ", reason_name(reason));
+            host.clear_closed(lease);
+        }
+        Undone::Unwritten => about(id, "a tick was not charged, and can't be taken back: the records can't be written", ""),
+    }
+    undone
+}
+
+// ---- Its web address, sleep and waking
+
+/// `{"web": true | false | "static"}`: the web address of a home is on, off, or serves its published files only. The stored way in is
+/// dropped, and the rounds write it again.
+#[unconfined]
+pub fn web(host: &Host, id: &str, said: &Json) -> Answer {
+    let (value, word) = match get(said, "web") {
+        Some(Json::Bool(true)) => (Json::Bool(true), None),
+        Some(Json::Bool(false)) => (Json::Bool(false), Some("0")),
+        Some(Json::Str(it)) if it.as_str() == "static" => (Json::Str("static".to_string()), Some("static")),
+        _ => return bad_request(),
+    };
+    let done: Result<(), Unsaved<Answer>> = host.records.change(|r| {
+        let Some(l) = r.lease_mut(id) else { return Err(not_found()); };
+        if !is_live(l) {
+            return Err(Answer::error(409, "not_live"));
+        }
+        let mut args: Vec<(String, String)> = Vec::new();
+        for (name, value) in l.job.args.as_slice() {
+            if name.as_str() != "WEB" {
+                args.push((name.clone(), value.clone()));
+            }
+        }
+        if let Some(word) = word {
+            args.push(("WEB".to_string(), word.to_string()));
+        }
+        l.job.args = args;
+        l.access = Access::Unsaid;
+        Ok(())
+    });
+    if let Err(why) = done {
+        return unsaved(id, why);
+    }
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "web", value);
+    Answer::json(200, &Json::Obj(out))
+}
+
+/// Puts a home to sleep, or gives one that sleeps another schedule. Only the record changes, and the rounds remove the box. `allowShort: true` in the
+/// body is the door's word that somebody else pays the lease on.
+#[unconfined]
+pub fn sleep(host: &Host, id: &str, said: &Json) -> Answer {
+    let Json::Obj(members) = said else { return bad_request(); };
+    let mut rest: Vec<(String, Json)> = Vec::new();
+    for (name, value) in members.as_slice() {
+        if name.as_str() != "allowShort" {
+            rest.push((name.clone(), value.clone()));
+        }
+    }
+    let allows_short = matches!(get(said, "allowShort"), Some(Json::Bool(true)));
+    let Some(asked) = parse_sleep(&Json::Obj(rest)) else { return bad_request(); };
+    let most = match &host.c.home {
+        Some(it) => it.sleepers,
+        None => 0,
+    };
+    let interval = host.interval();
+    let no = |why: &str| Err(Answer::error(409, why));
+    let done: Result<Lease, Unsaved<Answer>> = host.records.change(|r| {
+        let mut sleepers: u64 = 0;
+        for l in r.leases() {
+            if is_live(l) && l.sleep.is_some() {
+                sleepers = sleepers.saturating_add(1);
+            }
+        }
+        let Some(l) = r.lease_mut(id) else { return Err(not_found()); };
+        if most == 0 {
+            return no("sleep_off");
+        }
+        if !is_home(l) {
+            return no("not_a_home");
+        }
+        let Some(now) = crate::now() else { return Err(internal()); };
+        if !matches!(l.state, State::Running) || l.started_at.is_none() || l.paid_through.unwrap_or(0) <= now {
+            return no("not_running");
+        }
+        match &l.sleep {
+            Some(it) if matches!(it.phase, Phase::Waking) => return no("waking"),
+            None if sleepers >= most => return no("sleep_full"),
+            _ => {}
+        }
+        // `{}` keeps the schedule that it has.
+        let schedule = if asked.wake_at.is_some() { Some(asked) } else { None };
+        if !asleep(l) {
+            fall_asleep(l, now, schedule);
+        } else if let Some(schedule) = schedule {
+            reschedule(l, schedule);
+        }
+        // Only a schedule that is set now is judged. A home that goes back to sleep is better off asleep, however little is left.
+        if schedule.is_some() && !allows_short {
+            let missing = ticks_needed(l, now, interval);
+            if missing > 0 {
+                let mut out: Vec<(String, Json)> = Vec::new();
+                add(&mut out, "error", Json::Str("not_enough_paid".to_string()));
+                add(&mut out, "ticksNeeded", number(missing));
+                return Err(Answer::json(409, &Json::Obj(out)));
+            }
+        }
+        Ok(l.clone())
+    });
+    match done {
+        Ok(lease) => standing(&lease),
+        Err(why) => unsaved(id, why),
+    }
+}
+
+/// Makes a home that sleeps due to wake now, and ends its schedule. Only the record changes, and the rounds start the box.
+#[unconfined]
+pub fn wake(host: &Host, id: &str) -> Answer {
+    let done: Result<Lease, Unsaved<Answer>> = host.records.change(|r| {
+        let Some(l) = r.lease_mut(id) else { return Err(not_found()); };
+        if !matches!(l.state, State::Running) {
+            return Err(Answer::error(409, "not_running"));
+        }
+        let Some(now) = crate::now() else { return Err(internal()); };
+        if asleep(l) {
+            reschedule(l, Schedule { wake_at: Some(now), repeat: None });
+        } else {
+            l.sleep = None;
+        }
+        Ok(l.clone())
+    });
+    match done {
+        Ok(lease) => standing(&lease),
+        Err(why) => unsaved(id, why),
+    }
+}
+
+// ---- What there is to read
+
+/// `{"lease": ..}`.
+fn standing(lease: &Lease) -> Answer {
+    let Some(lease) = lease_json(lease) else { return internal(); };
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "lease", lease);
+    Answer::json(200, &Json::Obj(out))
+}
+
+pub fn status(host: &Host, id: &str) -> Answer {
+    match host.records.with(|r| r.lease(id).cloned()) {
+        Some(lease) => standing(&lease),
+        None => not_found(),
+    }
+}
+
+/// One part of what a job gave, in base64, from 0.
+#[unconfined]
+pub fn output(host: &Host, id: &str, part: &str) -> Answer {
+    let Some(lease) = host.records.with(|r| r.lease(id).cloned()) else { return not_found(); };
+    let (Some(parts), Some(part)) = (lease.output_parts, digits(part)) else { return not_found(); };
+    if lease.paid_intervals == 0 {
+        return Answer::error(409, "unpaid");
+    }
+    if part >= parts {
+        return not_found();
+    }
+    let bytes = match boxes::output(host.c.data_dir.as_str(), id) {
+        Ok(it) => it,
+        Err(why) => {
+            about(id, "output: ", why.why.as_str());
+            return Answer::error(500, "output_unreadable");
+        }
+    };
+    let start = usize::try_from(part.saturating_mul(PART)).unwrap_or(usize::MAX);
+    let rest = match bytes.as_slice().split_at_checked(start) {
+        Some((_, rest)) => rest,
+        None => &[],
+    };
+    let slice = match rest.split_at_checked(PART as usize) {
+        Some((slice, _)) => slice,
+        None => rest,
+    };
+    let mut out: Vec<(String, Json)> = Vec::new();
+    add(&mut out, "part", number(part));
+    add(&mut out, "parts", number(parts));
+    add(&mut out, "data", Json::Str(base64::encode(slice)));
+    Answer::json(200, &Json::Obj(out))
+}
