@@ -257,6 +257,7 @@ test('fetchCard stops a body that only returns empty reads instead of spinning',
   const original = globalThis.fetch;
   globalThis.fetch = (async () => ({
     ok: true,
+    headers: new Headers(),
     body: {
       getReader: () => ({
         read: async () => {
@@ -293,6 +294,111 @@ test('fetchCard gives nothing when the card body breaks mid-read', async () => {
   globalThis.fetch = (async () => new Response(body, { status: 200 })) as typeof fetch;
   try {
     assert.equal(await fetchCard(CARD_URL), undefined);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+/** A body that is not a byte stream, as in Firefox and Safari, and what became of it. */
+function defaultBody(chunks: Uint8Array[]): { body: ReadableStream<Uint8Array>; seen: { pulls: number; cancelled: boolean } } {
+  const seen = { pulls: 0, cancelled: false };
+  const left = [...chunks];
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      seen.pulls += 1;
+      const next = left.shift();
+      if (next) controller.enqueue(next);
+      else controller.close();
+    },
+    cancel() {
+      seen.cancelled = true;
+    },
+  }, { highWaterMark: 0 });
+  return { body, seen };
+}
+
+test('fetchCard decodes no more than the cap from one oversized chunk of a default reader', async () => {
+  const { body, seen } = defaultBody([new TextEncoder().encode('x'.repeat(1_000_000))]);
+  const original = globalThis.fetch;
+  const decode = TextDecoder.prototype.decode;
+  let decoded = 0;
+  globalThis.fetch = (async () => new Response(body, { status: 200 })) as typeof fetch;
+  TextDecoder.prototype.decode = function (this: TextDecoder, input, options) {
+    decoded += input?.byteLength ?? 0;
+    return decode.call(this, input, options);
+  };
+  try {
+    assert.equal(await fetchCard(CARD_URL), undefined);
+    assert.equal(seen.cancelled, true);
+    assert.ok(decoded <= 16_385, `decoded ${decoded} bytes of a 1,000,000-byte chunk`);
+  } finally {
+    TextDecoder.prototype.decode = decode;
+    globalThis.fetch = original;
+  }
+});
+
+test('fetchCard reads a multibyte card at the cap from one chunk of a default reader', async () => {
+  const head = '{"name":"N","about":"A","services":[],"p":"';
+  const text = `${head}${'€'.repeat(16_384 - head.length - 2)}"}`;
+  assert.equal(text.length, 16_384);
+  const bytes = new TextEncoder().encode(text);
+  const { body } = defaultBody([bytes]);
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(body, { status: 200, headers: { 'content-length': String(bytes.byteLength) } })) as typeof fetch;
+  try {
+    assert.deepEqual(await fetchCard(CARD_URL), { name: 'N', about: 'A', services: [] });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('fetchCard refuses a card whose declared size cannot fit the cap, without reading it', async () => {
+  const { body, seen } = defaultBody([new TextEncoder().encode(JSON.stringify(CARD))]);
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(body, { status: 200, headers: { 'content-length': '1000000' } })) as typeof fetch;
+  try {
+    assert.equal(await fetchCard(CARD_URL), undefined);
+    assert.deepEqual(seen, { pulls: 0, cancelled: true });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('fetchCard still stops at the cap when the declared size is too small', async () => {
+  const chunk = new TextEncoder().encode('x'.repeat(8192));
+  const { body, seen } = defaultBody(Array.from({ length: 8 }, () => chunk));
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(body, { status: 200, headers: { 'content-length': '10' } })) as typeof fetch;
+  try {
+    assert.equal(await fetchCard(CARD_URL), undefined);
+    assert.deepEqual(seen, { pulls: 3, cancelled: true });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('fetchCard does not follow a redirect', async () => {
+  const original = globalThis.fetch;
+  let redirect: RequestRedirect | undefined;
+  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+    redirect = init?.redirect;
+    throw new TypeError('redirect mode is set to error');
+  }) as typeof fetch;
+  try {
+    assert.equal(await fetchCard(CARD_URL), undefined);
+    assert.equal(redirect, 'error');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('fetchCard cancels the body of an error response instead of leaving it to download', async () => {
+  const { body, seen } = defaultBody([new TextEncoder().encode('x'.repeat(8192))]);
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(body, { status: 500 })) as typeof fetch;
+  try {
+    assert.equal(await fetchCard(CARD_URL), undefined);
+    assert.deepEqual(seen, { pulls: 0, cancelled: true });
   } finally {
     globalThis.fetch = original;
   }

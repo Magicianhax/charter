@@ -22,6 +22,8 @@ export interface Card {
 }
 
 const MAX_CARD_CHARS = 16_384;
+/** The most UTF-8 bytes a card of MAX_CARD_CHARS can take: 3 for each UTF-16 unit, and a byte order mark. */
+const MAX_CARD_BYTES = MAX_CARD_CHARS * 3 + 3;
 
 export function cutCard(raw: unknown): Card | undefined {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
@@ -99,7 +101,13 @@ async function readCardText(r: Response): Promise<string | undefined> {
         : await reader.read();
       if (value && value.byteLength) {
         emptyReads = 0;
-        text += decoder.decode(value, { stream: true });
+        // A default reader hands over whatever chunk arrived, so decode it a slice at a time: no more
+        // than remaining+1 bytes, and nothing after the cap is crossed.
+        for (let at = 0; at < value.byteLength && text.length <= MAX_CARD_CHARS;) {
+          const slice = value.subarray(at, at + MAX_CARD_CHARS - text.length + 1);
+          text += decoder.decode(slice, { stream: true });
+          at += slice.byteLength;
+        }
       } else if (!done) {
         // Empty reads resolve in microtasks: yield so timers run, and bound them so an
         // endless-empty body fails instead of spinning.
@@ -139,8 +147,14 @@ export async function fetchCard(url: string): Promise<Card | undefined> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 5000);
   try {
-    const r = await fetch(url, { signal: ctl.signal });
-    if (!r.ok) return undefined;
+    // The door reads a card without following redirects, so a listed card never needs one.
+    const r = await fetch(url, { signal: ctl.signal, redirect: 'error' });
+    // A declared size only ever refuses early: it can be missing or wrong, so the read below still counts.
+    if (!r.ok || Number(r.headers.get('content-length')) > MAX_CARD_BYTES) {
+      // Unread, the body would keep downloading, and the timeout is cleared on the way out.
+      r.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
     const text = await readCardText(r);
     if (text === undefined) return undefined;
     try {
